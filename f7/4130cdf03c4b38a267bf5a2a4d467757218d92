@@ -1,0 +1,24 @@
+__tests__/memory-budget.test.ts
+  s_0e9c026b71d0d5::t_2bc0174f6adf3e 27-29,31,33-35
+  s_0e9c026b71d0d5::t_0d17bb83f2ee91 43-47,50-56
+  s_0e9c026b71d0d5::t_1663cbac5d2dbf 1-26,30,32,36-42,48-49,57-58
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.1",
+  "base_commit_sha": "f74130cdf03c4b38a267bf5a2a4d467757218d92",
+  "prompts": {},
+  "sessions": {
+    "s_0e9c026b71d0d5": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "99e30a7b-49c0-4389-aab2-23e697b5faa6",
+        "model": "GLM-5.2-WX"
+      },
+      "human_author": "l00906073 <liqingyu14@huawei.com>",
+      "custom_attributes": {
+        "snap_trace_ids": "[\"22a6701e-8c67-455b-bb68-825d91902b5f\",\"6a079853-00f6-49d5-9baf-f840c224312c\",\"4d0340a1-6814-4197-85e6-2da784cfd9a1\"]"
+      }
+    }
+  }
+}
