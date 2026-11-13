@@ -1,0 +1,22 @@
+__tests__/context-markers.test.ts
+  s_0e9c026b71d0d5::t_110599a636d83d 1-29
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.1",
+  "base_commit_sha": "f412da0e16a034e9329e76dfc715f69b26f0653b",
+  "prompts": {},
+  "sessions": {
+    "s_0e9c026b71d0d5": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "99e30a7b-49c0-4389-aab2-23e697b5faa6",
+        "model": "GLM-5.2-WX"
+      },
+      "human_author": "l00906073 <liqingyu14@huawei.com>",
+      "custom_attributes": {
+        "snap_trace_ids": "[\"fefb6d8d-1488-4ccd-9ab6-a0905fe9761c\"]"
+      }
+    }
+  }
+}
