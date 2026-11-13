@@ -1,0 +1,24 @@
+__tests__/extraction-size.test.ts
+  s_0e9c026b71d0d5::t_45e13c60d7405e 1-91,95,98-131,133,136-175
+  s_0e9c026b71d0d5::t_121bb753199625 132,134-135
+  s_0e9c026b71d0d5::t_59491656006423 92-94,96-97
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.1",
+  "base_commit_sha": "30ea91f78131cbec66b8e4a8d23c1a9566445f3f",
+  "prompts": {},
+  "sessions": {
+    "s_0e9c026b71d0d5": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "99e30a7b-49c0-4389-aab2-23e697b5faa6",
+        "model": "GLM-5.2-WX"
+      },
+      "human_author": "l00906073 <liqingyu14@huawei.com>",
+      "custom_attributes": {
+        "snap_trace_ids": "[\"67679e6d-0a5a-4fad-9d66-dbaa2737cc59\",\"1e0dc289-15fa-411c-b4bf-e644aed4ae4a\",\"736bf8ff-a6a3-4010-a7dc-42e5e094bffc\"]"
+      }
+    }
+  }
+}
