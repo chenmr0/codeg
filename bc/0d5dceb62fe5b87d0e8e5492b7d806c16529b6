@@ -1,0 +1,26 @@
+src/extraction/cpp-macro-config.ts
+  h_9eb8977ed06d91 1-92
+src/extraction/index.ts
+  h_9eb8977ed06d91 26-27,1133-1138,1288,1390,1485,1619,1674-1675,2327-2328,3049
+src/extraction/languages/c-cpp.ts
+  h_9eb8977ed06d91 4,1552-1717,1885,2019
+src/extraction/parse-pool.ts
+  h_9eb8977ed06d91 11,93-94,122,134,234
+src/extraction/parse-worker.ts
+  h_9eb8977ed06d91 24,80-81,83,96,102,122-123
+src/extraction/tree-sitter-types.ts
+  h_9eb8977ed06d91 10,90
+src/extraction/tree-sitter.ts
+  h_9eb8977ed06d91 21,1008-1009,1018,1029,1148-1161,1173,1281,9087,9137
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.3",
+  "base_commit_sha": "bc0d5dceb62fe5b87d0e8e5492b7d806c16529b6",
+  "prompts": {},
+  "humans": {
+    "h_9eb8977ed06d91": {
+      "author": "j30027483 <jiangjun50@h-partners.com>"
+    }
+  }
+}
