@@ -1,0 +1,14 @@
+package.json
+  h_9eb8977ed06d91 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.3",
+  "base_commit_sha": "3bd4e269ad8b9b09069cee95fec2280b48ec7edb",
+  "prompts": {},
+  "humans": {
+    "h_9eb8977ed06d91": {
+      "author": "j30027483 <jiangjun50@h-partners.com>"
+    }
+  }
+}
