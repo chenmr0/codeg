@@ -1,0 +1,43 @@
+src/extraction/parse-pool.ts
+  s_7f23d4a53c16dc::t_21df2f3897db1a 11
+  s_7f23d4a53c16dc::t_df34152a4a5472 93-94
+  s_7f23d4a53c16dc::t_78bd804b942227 122,134
+  s_7f23d4a53c16dc::t_aab071664e2068 234
+src/extraction/parse-worker.ts
+  s_7f23d4a53c16dc::t_20e01128269aa4 23-24
+  s_7f23d4a53c16dc::t_d3511990b23d8e 82
+  s_7f23d4a53c16dc::t_cf37787b78e81c 95,101
+src/extraction/cpp-macro-config.ts
+  s_7f23d4a53c16dc::t_f94dd549bf6abd 1-4,6-7,23-33,36-46,49-51,55-81,91-92,97,122-150,464
+  s_7f23d4a53c16dc::t_f2efe0c5e7b324 5,8-22,34-35,47-48,52-54,82-90,93-96,98-121,151-463
+src/extraction/tree-sitter.ts
+  s_7f23d4a53c16dc::t_d12f1393f5b4e9 45-46
+  s_7f23d4a53c16dc::t_f05dd559a6a691 1009-1016,1036-1052
+  s_7f23d4a53c16dc::t_789a280bf655ed 1116-1127
+  s_7f23d4a53c16dc::t_ac7f9673a262ae 1388-1404
+src/extraction/index.ts
+  s_7f23d4a53c16dc::t_cfddb37b9890ae 39
+  s_7f23d4a53c16dc::t_9cc27fb6f47dac 1281-1285
+  s_7f23d4a53c16dc::t_5543034091a4e5 1481
+  s_7f23d4a53c16dc::t_ff684889a0451d 1615
+  s_7f23d4a53c16dc::t_659e12d50e2801 3041
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.3",
+  "base_commit_sha": "6091d2be69e81e43729961610e3041474e502760",
+  "prompts": {},
+  "sessions": {
+    "s_7f23d4a53c16dc": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "400f23dd-6c2a-4545-815e-1d7d4a960822",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": null,
+      "custom_attributes": {
+        "snap_trace_ids": "[\"6e27db41-1ce2-49f1-a031-900ed02fd92e\",\"cbec4f62-074b-44d2-8dbf-ccf786360410\",\"1fdb02a6-fe3b-4fdf-9383-90fba89fe4a7\",\"91a6c040-aac1-4753-8e5c-c1fa39a7e537\",\"1ab55a65-2a5b-471f-b2db-bc8a348d4423\",\"30105dbd-0179-49b7-b31a-4c0f40a21fdb\",\"ec2de3ad-ea94-4a76-a0a0-34e69425a8ac\",\"15281172-9b48-4928-810f-a813551cf072\",\"efaca820-64e2-4218-868a-30b50b0bb8ae\",\"678a09e5-0fde-42b0-9d3b-5025d28ea78a\",\"deabd3ec-9b16-43b6-b8b6-c1a044fa33a7\",\"2c57987c-cb91-4c6d-9b5f-b0d73ab1a638\",\"6358bfa0-5a91-405d-9ebb-76940d7ad1ae\",\"b1886b56-d766-47c0-8741-93f223bc2e88\",\"316d3266-f1df-41dd-bd2d-e284a43746cf\",\"b5515353-0233-4d10-af20-376cbd8d0060\",\"4027ff11-b881-4241-aca6-527735f4633e\",\"00bfc261-d573-4755-9c51-8ba2b0e69e60\",\"c850ddf0-dcf4-4331-bdf0-6ad965ebff20\",\"e304ebb9-15e2-4023-8e0f-2d53b3e0e334\",\"f5c3b9c4-3198-4299-8ca8-49379d40cee0\"]"
+      }
+    }
+  }
+}
