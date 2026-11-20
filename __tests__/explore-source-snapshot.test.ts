@@ -20,8 +20,9 @@ describe('explore source snapshots against an extracted C++ index', () => {
     vi.restoreAllMocks();
     fs.writeFileSync(path.join(root, 'worker.cpp'), original);
   });
-  afterAll(() => {
+  afterAll(async () => {
     cg?.close();
+    await cg?.whenIdle();
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(outside, { recursive: true, force: true });
   });

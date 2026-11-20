@@ -21,6 +21,15 @@ import {
 
 export { SqliteDatabase, SqliteBackend } from './sqlite-adapter';
 
+/** Read settings are connection-local and also apply to published read-only graphs. */
+function configureReadConnection(db: SqliteDatabase, backend: SqliteBackend): void {
+  db.pragma('cache_size = -64000');      // 62.5 MiB page cache
+  db.pragma('temp_store = MEMORY');      // temp tables in memory
+  if (backend === 'node-sqlite') {
+    db.pragma('mmap_size = 268435456');  // 256 MiB mapping limit
+  }
+}
+
 /**
  * Apply connection-level PRAGMAs. Shared by `initialize` and `open` so the two
  * paths can't drift.
@@ -40,11 +49,7 @@ function configureConnection(db: SqliteDatabase, backend: SqliteBackend): void {
   db.pragma('foreign_keys = ON');
   db.pragma('journal_mode = WAL');       // silently ignored by sql.js (stays delete)
   db.pragma('synchronous = NORMAL');     // safe with WAL mode
-  db.pragma('cache_size = -64000');      // 64 MB page cache
-  db.pragma('temp_store = MEMORY');      // temp tables in memory
-  if (backend === 'node-sqlite') {
-    db.pragma('mmap_size = 268435456');  // 256 MB memory-mapped I/O — WASM can't do this
-  }
+  configureReadConnection(db, backend);
 }
 
 /** A factory failed and its native handle remains open. Lease owners must retain
@@ -203,7 +208,7 @@ export class DatabaseConnection {
       // The native readOnly open flag is the main-database write fence.
       // query_only would also forbid connection-local TEMP vocabulary used
       // by Explore, even though it cannot modify the published index.
-      db.pragma('temp_store = MEMORY');
+      configureReadConnection(db, backend);
       if (getCurrentVersion(db) !== CURRENT_SCHEMA_VERSION) {
         throw new Error('Read-only generation requires the current schema version');
       }

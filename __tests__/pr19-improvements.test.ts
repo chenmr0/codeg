@@ -434,6 +434,47 @@ describe('Database Layer Improvements', () => {
     db.close();
   });
 
+  it.skipIf(!HAS_SQLITE)('should tune read-only connections while preserving the main database and releasing mappings', async () => {
+    const { DatabaseConnection } = await import('../src/db');
+    const dbPath = path.join(testDir, 'codegraph.db');
+    const writer = DatabaseConnection.initialize(dbPath);
+    try {
+      writer.getDb().pragma('journal_mode = DELETE');
+    } finally {
+      writer.close();
+    }
+    const original = fs.readFileSync(dbPath);
+
+    const reader = DatabaseConnection.openReadOnly(dbPath);
+    try {
+      const db = reader.getDb();
+      expect(db.pragma('cache_size', { simple: true })).toBe(-64000);
+      expect(db.pragma('mmap_size', { simple: true })).toBe(268435456);
+      expect(db.pragma('temp_store', { simple: true })).toBe(2);
+      expect(db.pragma('journal_mode', { simple: true })).toBe('delete');
+      expect(() => db.exec('CREATE TABLE main.readonly_probe(value TEXT)')).toThrow(/readonly|read-only/i);
+      db.exec('CREATE TEMP TABLE readonly_probe(value TEXT)');
+      db.prepare('INSERT INTO temp.readonly_probe(value) VALUES (?)').run('local');
+      expect(db.prepare('SELECT value FROM temp.readonly_probe').get()).toEqual({ value: 'local' });
+      expect(db.prepare('SELECT COUNT(*) AS count FROM schema_versions').get().count).toBeGreaterThan(0);
+    } finally {
+      reader.close();
+      await reader.whenIdle();
+    }
+
+    expect(fs.readFileSync(dbPath)).toEqual(original);
+    const copiedPath = path.join(testDir, 'copied.db');
+    fs.renameSync(dbPath, copiedPath);
+    const copiedReader = DatabaseConnection.openReadOnly(copiedPath);
+    try {
+      expect(copiedReader.getDb().pragma('cache_size', { simple: true })).toBe(-64000);
+      expect(copiedReader.getDb().pragma('journal_mode', { simple: true })).toBe('delete');
+    } finally {
+      copiedReader.close();
+      await copiedReader.whenIdle();
+    }
+  });
+
   it.skipIf(!HAS_SQLITE)('should handle empty batch insert gracefully', async () => {
     const { DatabaseConnection } = await import('../src/db');
     const { QueryBuilder } = await import('../src/db/queries');

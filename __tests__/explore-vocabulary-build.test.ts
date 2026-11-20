@@ -12,6 +12,7 @@ import { splitIdentifierSegments } from '../src/upstream-explore/search/identifi
 const roots: string[] = [];
 const graphs: CodeGraph[] = [];
 const writers: SqliteDatabase[] = [];
+const handlers: ToolHandler[] = [];
 let nextId = 0;
 
 beforeEach(() => {
@@ -19,10 +20,18 @@ beforeEach(() => {
   vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'explore');
   vi.stubEnv('CODEGRAPH_EXPLORE_DEDUP', '0');
 });
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks();
+  for (const handler of handlers.splice(0)) {
+    handler.closeAll();
+    await handler.whenIdle();
+  }
   for (const db of writers.splice(0)) if (db.open) db.close();
-  for (const cg of graphs.splice(0)) cg.close();
+  for (const cg of graphs.splice(0)) {
+    await cg.whenIdle();
+    cg.close();
+    await cg.whenIdle();
+  }
   for (const root of roots.splice(0)) {
     const absolute = path.resolve(root);
     if (!absolute.startsWith(path.resolve(os.tmpdir()) + path.sep)) throw new Error('Unsafe fixture cleanup');
@@ -42,9 +51,8 @@ function fixture() {
   graphs.push(cg);
   const db = cg.getExploreQueryConnection();
   const api = createUpstreamExploreGraph(cg);
-  // The public adapter's beforeQuery guard executes even for an empty probe;
-  // no ranking/BFS or test-only product hook is needed to exercise the build.
-  const build = () => api.getSegmentMatches([], 1);
+  // A real segment lookup exercises preparation through the public adapter.
+  const build = () => api.getSegmentMatches(['order', 'store'], 1);
   return { root, cg, db, api, build };
 }
 
@@ -118,6 +126,89 @@ function assertIndexedPages(db: SqliteDatabase) {
     expect(details).not.toMatch(/TEMP B-TREE/i);
   }
 }
+
+describe('vocabulary preparation on demand', () => {
+  it('keeps empty segment queries and diagnostics free of vocabulary construction', async () => {
+    const { db, api } = fixture();
+    seed(db, ['OrderStateMachine']);
+    const counts = buildCounter();
+    expect(api.getSegmentMatches([], 1)).toEqual([]);
+    expect((await api.findRelevantContext('')).nodes.size).toBe(0);
+    expect(api.getExploreMissDiagnostics('  ...  ')).toEqual({
+      matched: [], unmatched: [], candidates: [], limited: false,
+    });
+    expect(api.getExploreMissDiagnostics('x'.repeat(65))).toEqual({
+      matched: [], unmatched: [], candidates: [], limited: true,
+    });
+    expect(counts.builds).toBe(0);
+    expect(db.prepare("SELECT name FROM temp.sqlite_master WHERE name='name_segment_vocab'").get()).toBeUndefined();
+  });
+
+  it.each([{ seedNames: [] }, { seedNames: ['OrderStateMachine'] }])('uses supplied seed names without constructing a vocabulary ($seedNames)', async ({ seedNames }) => {
+    const { db, api } = fixture();
+    seed(db, ['OrderStateMachine']);
+    const counts = buildCounter();
+    const result = await api.findRelevantContext('OrderStateMachine', { seedNames });
+    expect([...result.nodes.values()].some(node => node.name === 'OrderStateMachine')).toBe(true);
+    expect(counts.builds).toBe(0);
+    expect(db.prepare("SELECT name FROM temp.sqlite_master WHERE name='name_segment_vocab'").get()).toBeUndefined();
+  });
+
+  it('prepares the first diagnostic lookup and reuses it on the same connection', () => {
+    const { db, api } = fixture();
+    seed(db, ['OrderStateMachine']);
+    const counts = buildCounter();
+    const first = api.getExploreMissDiagnostics('machine');
+    expect(first.matched).toEqual(['machine']);
+    expect(first.candidates).toContain('OrderStateMachine');
+    expect(counts.builds).toBe(1);
+    expect(api.getExploreMissDiagnostics('machine')).toEqual(first);
+    expect(counts.builds).toBe(1);
+    expect(vocab(db)).toEqual(expectedVocab(db));
+  });
+
+  it.each(['native', 'wasm'])('prepares once across co-occurrence and rarity lookups on %s', async backend => {
+    const { db, api } = backend === 'wasm' ? await wasmFixture() : fixture();
+    seed(db, ['CheckoutCart', 'CheckoutLedger']);
+    const counts = buildCounter();
+    expect(api.getSegmentMatches(['checkout'], 6).map(match => match.name).sort()).toEqual([
+      'CheckoutCart', 'CheckoutLedger',
+    ]);
+    expect(counts.builds).toBe(1);
+    expect(vocab(db)).toEqual(expectedVocab(db));
+  });
+
+  it('starts preparing only when a file query also asks for symbols through the MCP handler', async () => {
+    const state = fixture();
+    state.cg.close();
+    const cg = CodeGraph.openSync(state.root);
+    graphs.push(cg);
+    fs.writeFileSync(path.join(state.root, 'service.ts'),
+      'export function loadOrder() { return saveOrder(); }\nexport function saveOrder() { return 1; }\n');
+    await cg.indexAll();
+    const counts = buildCounter();
+    const handler = new ToolHandler(cg);
+    handlers.push(handler);
+    for (const query of ['service.ts', 'service.ts:1-2']) {
+      const result = await handler.execute('explore', { query, maxFiles: 2 });
+      expect(result.isError).not.toBe(true);
+      expect(result.content[0]!.text).toContain('return saveOrder();');
+      expect(counts.builds).toBe(0);
+    }
+    const mixed = await handler.execute('explore', {
+      query: 'service.ts loadOrder saveOrder', maxFiles: 2,
+    });
+    expect(mixed.isError).not.toBe(true);
+    expect(mixed.content[0]!.text).toContain('return saveOrder();');
+    expect(mixed.content[0]!.text).toContain('return 1;');
+    expect(counts.builds).toBe(1);
+    const repeated = await handler.execute('explore', {
+      query: 'service.ts loadOrder saveOrder', maxFiles: 2,
+    });
+    expect(repeated).toEqual(mixed);
+    expect(counts.builds).toBe(1);
+  });
+});
 
 describe('keyset name pages', () => {
   it.each([1, 2, 7, 2000])('matches one full DISTINCT BINARY scan for page size %i', limit => {
@@ -358,7 +449,7 @@ describe('atomic request-time vocabulary', () => {
     expect(vocab(a.db)).toEqual(expectedVocab(a.db));
     const b = fixture(); seed(b.db, ['SecondConnectionStore']);
     vi.spyOn(a.cg, 'getExploreQueryConnection').mockReturnValue(b.db);
-    createUpstreamExploreGraph(a.cg).getSegmentMatches([], 1);
+    createUpstreamExploreGraph(a.cg).getSegmentMatches(['connection', 'store'], 1);
     expect(vocab(b.db)).toEqual(expectedVocab(b.db));
     expect(vocab(b.db).some(r => r.name === 'FirstConnectionStore')).toBe(false);
   });
@@ -372,6 +463,7 @@ describe('atomic request-time vocabulary', () => {
     await cg.indexAll();
     const db = cg.getExploreQueryConnection();
     const counts = buildCounter(); const handler = new ToolHandler(cg);
+    handlers.push(handler);
     const explore = () => handler.execute('explore', { query: 'loadOrder saveOrder', maxFiles: 2 });
     const first = await explore(); expect(first.isError).not.toBe(true); expect(counts.builds).toBe(1);
     const second = await explore(); expect(second).toEqual(first); expect(counts.builds).toBe(1);

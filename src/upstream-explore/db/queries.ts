@@ -2036,13 +2036,14 @@ export class QueryBuilder {
   }
 
   /** Bounded miss diagnostics, independent of relevance filters and ranking. */
-  getExploreMissDiagnostics(query: string): {
+  getExploreMissDiagnostics(query: string, beforeVocabularyRead?: () => void): {
     matched: string[]; unmatched: string[]; candidates: string[]; limited: boolean;
   } {
     const words = [...new Set((query.match(/[\p{L}\p{N}]+/gu) ?? []).map(w => w.toLowerCase()))];
     const checked = words.filter(w => w.length <= 64).slice(0, 16);
     const limited = checked.length !== words.length;
     if (checked.length === 0) return { matched: [], unmatched: [], candidates: [], limited };
+    beforeVocabularyRead?.();
 
     // EXISTS uses FTS postings and the segment primary key, never source scans.
     // Vocab rows can outlive deleted definitions, so verify them against nodes.

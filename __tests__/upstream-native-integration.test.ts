@@ -11,13 +11,22 @@ import { ExploreSessionState } from '../src/upstream-explore/mcp/explore-session
 
 let root: string;
 const opened: CodeGraph[] = [];
+const handlers: ToolHandler[] = [];
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'native-upstream-adapter-'));
   vi.stubEnv('CODEGRAPH_ENABLE_EXPLORE', '1');
   vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'explore,node,search,context');
 });
-afterEach(() => {
-  for (const cg of opened.splice(0)) cg.close();
+afterEach(async () => {
+  for (const handler of handlers.splice(0)) {
+    handler.closeAll();
+    await handler.whenIdle();
+  }
+  for (const cg of opened.splice(0)) {
+    await cg.whenIdle();
+    cg.close();
+    await cg.whenIdle();
+  }
   fs.rmSync(root, { recursive: true, force: true }); vi.unstubAllEnvs();
 });
 async function index(files: Record<string, string>) {
@@ -37,7 +46,8 @@ describe('official Explore hosted on the native graph', () => {
     expect(api.getNodesByName('LIMIT').some(n => n.kind === 'macro')).toBe(true);
     expect(nodes.flatMap(n => api.getOutgoingEdges(n.id)).some(e => e.kind === 'defines')).toBe(true);
     const before = cg.getStats();
-    const result = await new ToolHandler(cg).execute('explore', { query: 'Worker run', maxFiles: 2 });
+    const handler = new ToolHandler(cg); handlers.push(handler);
+    const result = await handler.execute('explore', { query: 'Worker run', maxFiles: 2 });
     expect(result.isError).not.toBe(true);
     expect(result.content[0]!.text).toContain('worker.cpp');
     const after = cg.getStats();
@@ -74,7 +84,8 @@ describe('official Explore hosted on the native graph', () => {
   it('routes natural-language queries and keeps session emission metadata off the wire', async () => {
     const cg = await index({ 'service.ts': 'export function loadOrder() { return saveOrder(); }\nfunction saveOrder() { return 1; }\n' });
     const session = new ExploreSessionState();
-    const result = await new ToolHandler(cg).execute('explore',
+    const handler = new ToolHandler(cg); handlers.push(handler);
+    const result = await handler.execute('explore',
       { query: '解释 loadOrder saveOrder 的调用关系', maxFiles: 2 },
       { exploreSession: session });
     expect(result.isError).not.toBe(true);
