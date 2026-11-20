@@ -11,8 +11,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- 新增项目术语映射：通过数据目录中的 `term-mappings.json` 将业务同义词映射到符号，补充而不替换 Explore 自动召回；支持配置热更新、精确候选与数量预算，不触发重新建库。
-- 新增维护者只读命令 `codegraph mappings check`，支持 JSON 报告和可选源码变更检查；区分同名候选、索引未命中与不可验证状态，索引清理保留术语配置。详见 [项目术语映射](docs/term-mappings.md)。
+- 新增 `codegraph explore` 命令，默认开放 MCP 的 `explore` 工具。可以用空格组合符号、源码文件和代码关键词，查看相关源码及调用路径。
 
 ### Breaking Changes
 

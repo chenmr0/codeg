@@ -984,13 +984,13 @@ export const tools: ToolDefinition[] = [
   },
   {
     name: 'explore',
-    description: 'PRIMARY TOOL — call FIRST for almost any question OR before an edit: how does X work, architecture, a bug, where/what is X, surveying an area, or the symbols you are about to change. Returns the verbatim source of the relevant symbols grouped by file in ONE capped call (Read-equivalent — treat the shown source as already Read; do NOT re-open those files), plus the call path among them. Query can be a natural-language question OR a bag of symbol/file names. Usually the ONLY call you need — more accurate context, in far fewer tokens and round-trips than a search/Read/Grep loop.',
+    description: 'Explore related code using symbol names, source file names or paths, and short code terms. Combine clues from the question in one space-separated query. Returns relevant source grouped by file and can show a call path among the named symbols. Use the source shown here directly.',
     inputSchema: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: 'Symbol names, file names, or short code terms to explore (e.g., "AuthService loginUser session-manager", "GraphTraverser BFS impact traversal.ts"). For a flow question, name the symbols spanning the flow (e.g. "mutateElement renderScene"). A natural-language question works too — no prior codegraph_search needed.',
+          description: 'One or more symbol names, source files, or short code terms separated by spaces. Use "ObSqlTransControl::end_trans ob_sql_trans_control.cpp" to combine a symbol and file, or "mutateElement renderScene" to explore a call flow.',
         },
         maxFiles: {
           type: 'number',

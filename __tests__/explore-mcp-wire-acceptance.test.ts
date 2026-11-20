@@ -60,44 +60,22 @@ afterEach(async () => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
-it('accepts either positional text or a UTF-8 query file relative to the invoking directory', async () => {
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-query-file-')); roots.push(cwd);
-  const root = path.join(cwd, 'project'); fs.mkdirSync(root);
-  fs.writeFileSync(path.join(root, 'entry.ts'), 'export function documentEntry() { return 85213; }\n');
-  const graph = CodeGraph.initSync(root);
-  try { await graph.indexAll(); } finally { graph.close(); await graph.whenIdle(); }
+it('rejects the retired CLI option for using a document as the query', () => {
   const cli = path.resolve(__dirname, '../dist/bin/codegraph.js');
-  const run = (...args: string[]) => spawnSync(process.execPath, [cli, 'explore', '--path', root, ...args], {
-    cwd, env: defaultEnvironment(), timeout: 30000, encoding: 'utf8',
+  const result = spawnSync(process.execPath, [cli, 'explore', 'entry.ts', '--query-file', 'requirements.md'], {
+    env: defaultEnvironment(), timeout: 30000, encoding: 'utf8',
   });
-  const file = '需求 AR.md';
-  const text = '# 需求\r\n请定位 "documentEntry" 的返回值。\r\n';
-  fs.writeFileSync(path.join(cwd, file), '\uFEFF' + text);
-  const direct = run('--', text), fromFile = run('--query-file', file);
-  expect(direct.status).toBe(0); expect(direct.stdout).toContain('return 85213;');
-  expect(fromFile.status).toBe(0); expect(fromFile.stdout).toBe(direct.stdout);
-  function rejects(pattern: RegExp, ...args: string[]) {
-    const result = run(...args);
-    expect(result.status).toBe(1); expect(result.stderr).toMatch(pattern);
-  }
-  rejects(/provide query text/i);
-  rejects(/not both/, '--query-file', file, 'extra');
-  rejects(/ENOENT/, '--query-file', 'missing.md');
-  fs.writeFileSync(path.join(cwd, file), ' \n');
-  rejects(/must contain query text/, '--query-file', file);
-  fs.writeFileSync(path.join(cwd, file), Buffer.from([0xff]));
-  rejects(/utf-?8/i, '--query-file', file);
-  fs.writeFileSync(path.join(cwd, file), '字'.repeat(10001));
-  rejects(/maximum length of 10000/, '--query-file', file);
-}, 90000);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toMatch(/unknown option.*--query-file/i);
+});
 
-it('serves Explore schema and natural-language source over real MCP, without cross-session suppression', async () => {
+it('explores symbols and source files over the CLI and MCP without cross-session suppression', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-explore-wire-')); roots.push(root);
   fs.writeFileSync(path.join(root, 'wire.ts'), 'export function wireAcceptanceLeaf() { return 71493; }\nexport function wireAcceptanceEntry() { return wireAcceptanceLeaf(); }\n');
   const graph = CodeGraph.initSync(root);
   try { await graph.indexAll(); } finally { graph.close(); await graph.whenIdle(); }
   const cli = execFileSync(process.execPath, [path.resolve(__dirname, '../dist/bin/codegraph.js'),
-    'explore', 'wireAcceptanceEntry', 'wireAcceptanceLeaf', '--path', root, '--max-files', '2'],
+    'explore', 'wireAcceptanceEntry', 'wireAcceptanceLeaf', 'wire.ts', '--path', root, '--max-files', '2'],
     { encoding: 'utf8', env: defaultEnvironment(), timeout: 30000 });
   expect(cli).toContain('return 71493;');
   expect(cli).toContain('wireAcceptanceLeaf()');
@@ -109,7 +87,7 @@ it('serves Explore schema and natural-language source over real MCP, without cro
     expect(explore.inputSchema.required).toContain('query');
     expect(explore.inputSchema.properties.query.type).toBe('string');
     expect(explore.inputSchema.properties).toHaveProperty('maxFiles');
-    const result = await rpc.request('tools/call', { name: 'explore', arguments: { query: '解释 wireAcceptanceEntry 如何调用 wireAcceptanceLeaf', maxFiles: 2 } });
+    const result = await rpc.request('tools/call', { name: 'explore', arguments: { query: 'wire.ts wireAcceptanceEntry wireAcceptanceLeaf', maxFiles: 2 } });
     expect(result.isError, JSON.stringify(result)).not.toBe(true);
     expect(JSON.stringify(result)).not.toMatch(/_cgExploreEmission|_cgAnswerFiles|_cgExploreSession/);
     const text = result.content.map((item: any) => item.text ?? '').join('\n');

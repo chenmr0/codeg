@@ -7,7 +7,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { acquireCurrentGenerationLease } from './sync/generation-store';
-import { TERM_MAPPINGS_FILE } from './term-mappings';
 import { PortableCoordinator } from './sync/portable/protocol';
 function hasPortableRuntime(directory: string): boolean { return fs.existsSync(path.join(directory, '.runtime', 'portable', 'gate.sqlite')); }
 
@@ -115,13 +114,7 @@ export function getCodeGraphDir(projectRoot: string): string {
   if (configured || !legacyCompatibilityEnabled() ||
       (hasPortableRuntime(preferred) || fs.existsSync(path.join(preferred, 'codegraph.db')) || hasCurrentManifest(preferred))) return preferred;
   const legacy = path.join(projectRoot, LEGACY_CODEGRAPH_DIR);
-  if (hasPortableRuntime(legacy) || fs.existsSync(path.join(legacy, 'codegraph.db')) || hasCurrentManifest(legacy)) return legacy;
-  // Offline cleanup retains mappings. Reinitialize where they live unless
-  // the preferred directory already has its own configuration.
-  if (fs.lstatSync(legacy, { throwIfNoEntry: false })?.isDirectory() &&
-      fs.lstatSync(path.join(legacy, TERM_MAPPINGS_FILE), { throwIfNoEntry: false })?.isFile() &&
-      !fs.lstatSync(path.join(preferred, TERM_MAPPINGS_FILE), { throwIfNoEntry: false })) return legacy;
-  return preferred;
+  return (hasPortableRuntime(legacy) || fs.existsSync(path.join(legacy, 'codegraph.db')) || hasCurrentManifest(legacy)) ? legacy : preferred;
 }
 
 /**
@@ -245,18 +238,16 @@ export function removeDirectory(projectRoot: string, directoryName?: string): vo
     return;
   }
 
-  // Maintainer-owned query policy is not index data. Leave it in place so
-  // uninit/re-init does not silently discard project terminology. Do not read
-  // or follow it here (even malformed configuration must be preserved).
+  // Trial versions allowed a user-authored file here. Leave its contents alone
+  // when uninstalling an index created by one of those versions.
+  const legacyFilename = 'term-mappings.json';
   const entries = fs.readdirSync(codegraphDir);
-  // Use the same filesystem lookup as the loader. On case-sensitive volumes
-  // only the exact spelling is active; elsewhere keep the actual dirent name.
-  const mappingFile = entries.includes(TERM_MAPPINGS_FILE) ? TERM_MAPPINGS_FILE :
-    fs.lstatSync(path.join(codegraphDir, TERM_MAPPINGS_FILE), { throwIfNoEntry: false }) &&
-      entries.find(entry => entry.toLowerCase() === TERM_MAPPINGS_FILE);
-  if (mappingFile) {
+  const retained = entries.includes(legacyFilename) ? legacyFilename :
+    fs.lstatSync(path.join(codegraphDir, legacyFilename), { throwIfNoEntry: false }) &&
+      entries.find(entry => entry.toLowerCase() === legacyFilename);
+  if (retained) {
     for (const entry of entries) {
-      if (entry !== mappingFile) fs.rmSync(path.join(codegraphDir, entry), { recursive: true, force: true });
+      if (entry !== retained) fs.rmSync(path.join(codegraphDir, entry), { recursive: true, force: true });
     }
   } else {
     fs.rmSync(codegraphDir, { recursive: true, force: true });

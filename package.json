@@ -19,7 +19,6 @@
     "docs/rust-macro-scan.md",
     "docs/sync-diagnostics.md",
     "docs/adaptive-sync.md",
-    "docs/term-mappings.md",
     "docs/shared-service.md",
     "docs/shared-source-roots.md",
     "docs/scoped-reference-batches.md",

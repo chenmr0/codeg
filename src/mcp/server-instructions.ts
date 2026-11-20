@@ -7,7 +7,8 @@ outline → symbol sequence or replace Read with whole-file/window-by-window dum
 
 ## Routing
 
-- To trace a feature across several symbols, use \`explore\` when listed.
+- To explore related code, pass symbol names, source files, or short code terms
+  from the question to \`explore\` when listed. Separate the clues with spaces.
 - Known directory, unknown file → \`codegraph_files(path=...)\`.
 - Exact symbol and location → \`codegraph_node(symbol=..., file=..., line=...,
   includeCode=true, includeRelations=false)\`.

@@ -3379,10 +3379,7 @@ export class CodeGraph {
   }
 
   /**
-   * Completely remove CodeGraph from the project.
-   * This closes the database and removes index data, preserving term-mappings.json.
-   *
-   * WARNING: This permanently deletes indexed data, but preserves maintainer query configuration.
+   * Close the database and permanently remove the project's index data.
    */
   uninitialize(): void {
     this.assertWritableFacade();

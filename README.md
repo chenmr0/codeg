@@ -372,7 +372,7 @@ AI 助手默认可用的 **7 个 MCP 工具**：
 
 > Explore 默认可用。命令行运行 `codegraph explore "AuthService loginUser" --max-files 5`，MCP 调用工具 `explore`，可以一次查看相关符号、调用路径和源码。若需关闭 MCP 中的 Explore，设置 `CODEGRAPH_ENABLE_EXPLORE=0` 后重启服务。若配置了 `CODEGRAPH_MCP_TOOLS` 白名单，请在其中加入 `explore`。
 
-要用整篇需求检索已建索引的项目，运行 `codegraph explore --query-file "需求.md" --path "项目目录" --max-files 12`。文档使用 UTF-8 编码，与文本参数共用 10,000 个 UTF-16 单元的查询上限。
+可将源码中的符号、文件名、路径和简短关键词用空格组合查询。例如 `codegraph explore ObSqlTransControl::end_trans ob_sql_trans_control.cpp` 会同时使用函数名和文件名定位源码。
 
 `codegraph_search` 默认严格区分大小写并精确匹配，保留精确源码兜底。需要大小写纠正、模糊建议及错误 owner 恢复时，在 MCP 配置的 `env` 中设置 `CODEGRAPH_SEARCH_FUZZY=1` 并重启服务；不增加工具调用参数。CLI 的 `codegraph query` 也默认精确匹配，只有传 `--fuzzy` 才启用模糊搜索。
 
@@ -409,7 +409,3 @@ scripts/build-bundle.sh win32-x64
 ## 许可
 
 CodeGraph-CPP 基于开源 CodeGraph 演进，沿用 MIT License。
-
-### 项目术语映射（Explore）
-
-维护者可通过 `.codegraph-wx/term-mappings.json` 为业务同义词配置同一组符号，补充原有 Explore 召回。使用 `codegraph mappings check` 只读检查符号，普通查询无需感知维护告警。[配置与验证说明](docs/term-mappings.md)。

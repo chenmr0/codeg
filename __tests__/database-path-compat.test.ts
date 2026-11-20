@@ -66,6 +66,16 @@ describe('database path compatibility', () => {
     expect(openedVersion()).toBe('legacy');
   });
 
+  it('leaves a retired user file intact without using it to select the next index directory', () => {
+    seed(legacy, 'legacy');
+    const file = path.join(path.dirname(legacy), 'term-mappings.json');
+    fs.writeFileSync(file, 'user-owned contents');
+    CodeGraph.openSync(root).uninitialize();
+    expect(fs.existsSync(legacy)).toBe(false);
+    expect(fs.readFileSync(file, 'utf8')).toBe('user-owned contents');
+    expect(getDatabasePath(root)).toBe(preferred);
+  });
+
   it('pins writes and uninitialization to the database an instance actually opened', async () => {
     seed(legacy, 'legacy');
     const old = CodeGraph.openSync(root);
