@@ -1,0 +1,25 @@
+src/extraction/tree-sitter.ts
+  s_9c3fcbcb1ba4a1::t_faaf769eca02a9 1363-1367,1387,1394-1437
+  s_9c3fcbcb1ba4a1::t_856ed067a8333b 1438-1440
+__tests__/c-funcptr-var-macro-recovery-composition.test.ts
+  s_9c3fcbcb1ba4a1::t_b03a7f748fa482 1-92
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.3",
+  "base_commit_sha": "47f942097d59cf3f892f3940f54eec2ab5598bcc",
+  "prompts": {},
+  "sessions": {
+    "s_9c3fcbcb1ba4a1": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "ad036f87-15e6-4f4a-925b-5afb933541c3",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "j30027483 <jiangjun50@h-partners.com>",
+      "custom_attributes": {
+        "snap_trace_ids": "[\"b11149e0-b4c7-4bcd-baad-ca2de1698925\",\"23f8a677-cfb5-44bd-aaf5-f4171c5e067e\",\"2e903f02-5855-4ea5-b3c3-775ca37bb474\"]"
+      }
+    }
+  }
+}

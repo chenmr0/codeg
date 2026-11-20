@@ -1,0 +1,14 @@
+src/extraction/grammars.ts
+  h_9eb8977ed06d91 89
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.3",
+  "base_commit_sha": "0fb210f28fa0e2c7b8f2f6b533d88ed65f0439e1",
+  "prompts": {},
+  "humans": {
+    "h_9eb8977ed06d91": {
+      "author": "j30027483 <jiangjun50@h-partners.com>"
+    }
+  }
+}
