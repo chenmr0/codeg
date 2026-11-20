@@ -1,0 +1,75 @@
+__tests__/source-location.test.ts
+  s_0e9c026b71d0d5::t_2d3e27a0a4c8c9 1-90
+__tests__/symbol-match.test.ts
+  s_0e9c026b71d0d5::t_b4446e9063de21 1-191
+__tests__/extraction-size.test.ts
+  s_0e9c026b71d0d5::t_45e13c60d7405e 1-91,95,98-131,133,136-175
+  s_0e9c026b71d0d5::t_59491656006423 92-94,96-97
+  s_0e9c026b71d0d5::t_121bb753199625 132,134-135
+__tests__/context-formatter.test.ts
+  s_0e9c026b71d0d5::t_c9f81ffb3d9a9e 1-49,51-54,56-253,258-298
+  s_0e9c026b71d0d5::t_b02e846e2af2cf 50,55
+  s_0e9c026b71d0d5::t_1c29b41b86637f 254-257
+__tests__/path-aliases.test.ts
+  s_0e9c026b71d0d5::t_276e1fafebcc83 1-293
+__tests__/utils.test.ts
+  s_0e9c026b71d0d5::t_e0cbfa77e1fa14 1-136,139-567
+  s_0e9c026b71d0d5::t_e6a5d0acdd0792 137-138
+__tests__/errors.test.ts
+  s_0e9c026b71d0d5::t_4af98978ae6f25 1-205
+__tests__/raw-source-types.test.ts
+  s_0e9c026b71d0d5::t_f5985a65c4793c 1-162
+__tests__/query-utils-path-similarity.test.ts
+  s_0e9c026b71d0d5::t_6555ced97676f7 1-134
+__tests__/query-utils-stems.test.ts
+  s_0e9c026b71d0d5::t_da47facf1b56e9 1-182
+__tests__/query-utils-scoring.test.ts
+  s_0e9c026b71d0d5::t_32114a2886b433 1-128
+__tests__/query-utils-name-path.test.ts
+  s_0e9c026b71d0d5::t_29a1c190e69141 1-127
+__tests__/memory-budget.test.ts
+  s_0e9c026b71d0d5::t_1663cbac5d2dbf 1-26,30,32,36-42,48-49,57-58
+  s_0e9c026b71d0d5::t_2bc0174f6adf3e 27-29,31,33-35
+  s_0e9c026b71d0d5::t_0d17bb83f2ee91 43-47,50-56
+__tests__/c-cpp-macro-types.test.ts
+  s_0e9c026b71d0d5::t_796ea274f8b36b 1-133
+__tests__/cpp-enum-evidence.test.ts
+  s_0e9c026b71d0d5::t_ef6aa3cd645d9a 1-57,64,67-162,164-168,170-196
+  s_0e9c026b71d0d5::t_18e8d5c6f43d1b 58-63,65-66
+  s_0e9c026b71d0d5::t_5cb727d0489563 163,169
+__tests__/c-cpp-source-scope.test.ts
+  s_0e9c026b71d0d5::t_bddf92799475b5 1-133,135-139,143-173
+  s_0e9c026b71d0d5::t_4a0d2d82e8c963 134,140-142
+__tests__/context-markers.test.ts
+  s_0e9c026b71d0d5::t_110599a636d83d 1-29
+__tests__/source-location-edge.test.ts
+  s_0e9c026b71d0d5::t_defe8f0063c83a 1-72
+__tests__/utils-concurrency.test.ts
+  s_0e9c026b71d0d5::t_8c52a3fe30f457 1-164
+__tests__/canonical-file-path.test.ts
+  s_0e9c026b71d0d5::t_ea59f31d6a60d2 1-80,82-83,91-132,137-139,141-149,158-159
+  s_0e9c026b71d0d5::t_d9b7734c26edd9 81,84-90
+  s_0e9c026b71d0d5::t_671a4c58f4701f 133-136,140
+  s_0e9c026b71d0d5::t_47b2399e0c21e7 150-157
+__tests__/path-aliases-additional.test.ts
+  s_0e9c026b71d0d5::t_e6b77ba013ca7a 1-258
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.1",
+  "base_commit_sha": "9f02e444e4558a47c753c4869439d082b35b3704",
+  "prompts": {},
+  "sessions": {
+    "s_0e9c026b71d0d5": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "99e30a7b-49c0-4389-aab2-23e697b5faa6",
+        "model": "GLM-5.2-WX"
+      },
+      "human_author": "l00906073 <liqingyu14@huawei.com>",
+      "custom_attributes": {
+        "snap_trace_ids": "[\"26ac46fc-a4ee-4cf7-98d7-dde385586c44\"]"
+      }
+    }
+  }
+}
