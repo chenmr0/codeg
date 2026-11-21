@@ -14,7 +14,10 @@ import type { SqliteStatement } from '../upstream-explore/db/sqlite-adapter';
 /** Compatibility only: retain the native graph and extraction; query it with
  * v1.6.2's ranking, traversal and context implementation. No persistent writes. */
 class NativeExploreQueries extends QueryBuilder {
-  private readonly sources = new AsyncLocalStorage<ExploreSourceSnapshots>();
+  private readonly request = new AsyncLocalStorage<{
+    sources: ExploreSourceSnapshots;
+    likePrefilter: boolean;
+  }>();
   private readonly stampStatement: SqliteStatement;
   private readonly tempSchemaStatement: SqliteStatement;
   private readStamp: string | undefined;
@@ -31,23 +34,28 @@ class NativeExploreQueries extends QueryBuilder {
 
   /** All query methods are synchronous. The request facade scopes source
    * verification without retaining or replacing another request's snapshot. */
-  forExploration(snapshots: ExploreSourceSnapshots): QueryBuilder {
+  forExploration(snapshots: ExploreSourceSnapshots, likePrefilter: boolean): QueryBuilder {
     const methods = new Map<PropertyKey, (...args: unknown[]) => unknown>();
+    const request = { sources: snapshots, likePrefilter };
     return new Proxy(this, {
       get: (target, key) => {
         const value = Reflect.get(target, key, target);
         if (typeof value !== 'function') return value;
         if (!methods.has(key)) methods.set(key, (...args: unknown[]) => {
           target.refreshReadCaches();
-          return target.sources.run(snapshots, () => value.apply(target, args));
+          return target.request.run(request, () => value.apply(target, args));
         });
         return methods.get(key);
       },
     });
   }
 
+  protected override shouldUseLikePrefilter(): boolean {
+    return this.request.getStore()?.likePrefilter !== false;
+  }
+
   private currentSources(): ExploreSourceSnapshots {
-    const sources = this.sources.getStore();
+    const sources = this.request.getStore()?.sources;
     if (!sources) throw new Error('Explore source access outside a request');
     return sources;
   }
@@ -132,7 +140,7 @@ function ensureVocabulary(db: SqliteDatabase, queries: QueryBuilder): void {
   throw new Error('CodeGraph index changed repeatedly while rebuilding the Explore vocabulary; retry the query.');
 }
 
-export function createUpstreamExploreGraph(cg: CodeGraph): ExploreGraph {
+export function createUpstreamExploreGraph(cg: CodeGraph, options: { likePrefilter?: boolean } = {}): ExploreGraph {
   const db = cg.getExploreQueryConnection();
   let cached = queryCaches.get(cg);
   if (!cached || cached.db !== db) {
@@ -140,7 +148,7 @@ export function createUpstreamExploreGraph(cg: CodeGraph): ExploreGraph {
     queryCaches.set(cg, cached);
   }
   const snapshots = new ExploreSourceSnapshots(cg);
-  const queries = cached.queries.forExploration(snapshots);
+  const queries = cached.queries.forExploration(snapshots, options.likePrefilter !== false);
   queries.setProjectNameTokens(cg.getProjectNameTokens());
   // One config read per exploration, not per candidate/path. This adapter is
   // request-scoped, so the next call still observes configuration changes.
