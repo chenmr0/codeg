@@ -1,0 +1,250 @@
+__tests__/portable-unlock-nested.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-91
+__tests__/generation-exact-admission-ipc.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-122
+__tests__/adaptive-rebuild-validation.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-208
+__tests__/generation-admission-ipc.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-226
+src/bin/codegraph.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 28-64,70,82,146,151,154,210,224,739-749,751-759,767,921,956,975,1614-1617,1619-1635,1640,2024,2051
+  h_c3bba608a1045f 2282
+src/mcp/proxy.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 233-236
+src/sync/sync-policy.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-139
+__tests__/fixtures/checkout-during-portable-build.cjs
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-20
+__tests__/initial-generation-store.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-84
+__tests__/sync-policy-config.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-175
+__tests__/language-scope-migration.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 6-7,14,27,36-39,45-46,93,111-113,122,126,129,166-167,177-178,182-184,186
+__tests__/database-factory-lifecycle.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-114
+__tests__/database-path-compat.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 48-49,144
+__tests__/mcp-data-readiness.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 9-12,20-31,55-64,86-87,96,174-176,187-189,221,267,298-443
+src/index.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 9-11,32-34,44-45,55-58,69-79,81,168-173,208-211,219-238,254-261,266-269,300-361,369,373-377,380,382,387-390,437-443,445-448,450,452-540,543-549,551-561,564,566-574,576-602,612-622,624-704,706-714,720,731,748,759-783,785-799,801-805,808-813,897-900,904,906-938,964-975,982,985,991,1000-1006,1010,1012-1024,1041,1043,1045-1047,1049-1059,1061-1068,1070-1072,1128-1140,1169,1208,1263-1268,1305,1331-1345,1356,1375,1383-1387,1389-1396,1401,1403-1456,1458-1476,1479-1619,1640-1710,1714,1720-1757,1760-1761,1763-1764,1842,1853-1855,2160,2168,2260-2280,2282-2284,2294-2309,2312,2344,2504-2505,2507-2508,2517-2520,2530-2536,2546-2570,2572-2589,2600-2606,2630,2640-2655,2718-2721,2728-2731,2749-2754,2784-2787,2794-2799,2806-2809,2818-2821,2877,3022-3025,3032-3035,3046-3049,3061-3064,3079-3082,3093-3096,3103-3106,3119-3122,3133-3136,3143-3146,3164-3167,3181-3184,3198-3201,3214-3217,3230-3233,3244-3247,3258-3261,3301-3304,3320-3323,3333-3336,3346-3349,3359-3362,3372-3377,3386-3389,3399-3402,3419-3422,3439,3456-3457,3475,3487-3488,3508-3511,3522,3534,3557-3559
+__tests__/adaptive-read-worker.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-35
+src/sync/portable/metadata.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-29
+__tests__/fixtures/unreleased-87bb4846/README.md
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-15
+src/extraction/index.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 39,170-188,213-217,220-221,869-1105,1416,1424,1437,1486-1490,1500,1508,1528-1529,1535-1538,1546,1573,1584,1624,1633-1635,1647,2007,2013-2015,2083-2087,2454,2636,2887-2889,2891,2904-2906,2908,2910-2915,2934,2958,2961-2965,3020,3023,3026,3264-3270,3272-3292,3308-3309,3351-3354,3362,3379-3384,3388-3395,3566,3577
+src/sync/rebuild-controller.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-121
+__tests__/portable-fast-init-regression.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-223
+src/db/queries.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 354-376,847,886
+src/utils.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 100,116-118
+  h_c3bba608a1045f 33,338,344,346-347,349-350,352-354,356,363-364,366,393
+__tests__/published-1765271f-upgrade.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-79
+src/extraction/macro-scan.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 4,6,21,23-24,28-62,105,108,160,165,168
+__tests__/wal-checkpoint-worker-lifecycle.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 161-220
+src/sync/portable/protocol.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-894
+__tests__/adaptive-plan.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-306
+__tests__/adaptive-sync-entrypoints.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-137
+__tests__/sdk-reader-retirement.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-66
+__tests__/sync-inventory.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-65
+__tests__/adaptive-sync-integration.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-422
+docs/sync-configuration-policy.md
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-19
+__tests__/managed-initialization.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-133
+src/mcp/daemon.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 245
+__tests__/portable-cli-window.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-74
+src/mcp/tools.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 11-12,43,52,463,469-482,1304-1354,1553-1666,1763-1778,1782-1797,1996,2004,2047-2064,2090-2100,2104-2106,2109,2112,2115,2117,2175,2191,5794,5912,7488-7504
+src/sync/adaptive-log.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-29
+__tests__/framework-reader-cache.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-132
+__tests__/portable-fast-init-lifecycle-extra.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-136
+src/extraction/declaration-macros.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 277-279,281-283,286-290
+src/sync/index-policy.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-98
+__tests__/foundation.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 50,52-53
+src/mcp/index.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 286-288,306-311,320,333
+src/sync/portable/facade.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-681
+src/sync/rebuild-validation-worker.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-172
+src/sync/rebuild-worker.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-31
+__tests__/watcher.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 77-152,603-609
+__tests__/sync-completeness-cli.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 7-8,33-39,41,58-63,83-87
+__tests__/mcp-generation-leases.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-562
+src/sync/portable/publisher-worker.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-175
+src/sync/watcher.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 11-12,18-22,49-50,52-53,73-80,172-173,182,184,193-194,234-235,286,290,305,318,327-328,354-375,377-379,381-384,386-389,403,415-420,422-434,462,466-490,538-541,543,548-582,648-649,756,770
+src/extraction/rust-macros.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 95-96
+docs/portable-background-rebuild.md
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-199
+src/extraction/store-writer.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 36-37
+__tests__/portable-macro-drift.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-163
+__tests__/legacy-source-provenance.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-100
+scripts/tests/portable-resource-recovery.test.cjs
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-112
+__tests__/cpp-declaration-macros.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 446,448-449,453
+__tests__/generation-lifecycle.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-167
+src/cli/query-graph.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-49
+__tests__/portable-wal-fallback.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-113
+src/mcp/engine.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 17,55-56,166-172,175-184,189-216
+__tests__/fixtures/mcp-generation-reader.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-30
+__tests__/portable-published-wal.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-120
+__tests__/legacy-newline-compat.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-53
+__tests__/fixtures/published-1765271f/published.c
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-2
+__tests__/portable-wal-recovery.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-251
+__tests__/fixtures/published-1765271f/README.md
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-26
+__tests__/sync-append-delta.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 6-8,15-56,58,68-72,76,248,282-283,285-286,289
+__tests__/portable-small-sync.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-114
+src/directory.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 9-11,19-28,115,117,129-147,186-193,198,343-348,351-352
+__tests__/index-policy-legacy.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-62
+__tests__/adaptive-repair-integration.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-153
+__tests__/fixtures/generation-admission-ipc.cjs
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-114
+docs/portable-sync-e2e.md
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-37
+__tests__/adaptive-ownership-regression.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-89
+scripts/tests/portable-protocol-bootstrap.test.cjs
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-51
+__tests__/index-policy-sync.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-232
+__tests__/portable-init-lifecycle.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-77
+__tests__/generation-store.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-232
+README.md
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 344-346
+src/resolution/index.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 28,227-228,300,317-327,331-332,421-429,1016
+src/sync/adaptive-plan.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-324
+docs/adaptive-sync.md
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-104
+__tests__/sync-policy-config-integration.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-226
+src/sync/generation-store.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-365
+__tests__/fixtures/generation-exact-admission-ipc.cjs
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-27
+__tests__/macro-scan-sync.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 32,36
+__tests__/portable-initial-publish-capability.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-154
+__tests__/portable-initial-staging.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-228
+scripts/tests/portable-rebuild-acceptance.test.cjs
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-410
+src/db/index.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 13,50-79,84-86,98-132,145-146,153-162,164-174,180,185-194,196-214,216-224,226-232,612-620,755,766-771,817-823,840-844
+  h_c3bba608a1045f 864
+src/sync/generation-lifecycle.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-140
+src/sync/portable/publisher-client.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-87
+src/sync/publication-catchup.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-44
+__tests__/mcp-shutdown-drain.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-182
+src/sync/source-ownership.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-256
+__tests__/same-generation-reader-cache.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-91
+__tests__/portable-catchup-primitives.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-149
+__tests__/runtime-artifacts.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-85
+__tests__/portable-source-drift.test.ts
+  s_564a007f5cb5bc::t_a29a9d8ec6ecfa 1-156
+__tests__/legacy-sync-compat.test.ts
+  h_c3bba608a1045f 35,44,61
+__tests__/offline-unlock.test.ts
+  h_c3bba608a1045f 1-39
+__tests__/security.test.ts
+  h_c3bba608a1045f 69,75-77
+__tests__/source-ownership.test.ts
+  h_c3bba608a1045f 1-151
+__tests__/sync-completeness.test.ts
+  h_c3bba608a1045f 88,171,205
+package.json
+  h_c3bba608a1045f 21
+src/cli/offline-unlock.ts
+  h_c3bba608a1045f 1-33
+src/db/sqlite-adapter.ts
+  h_c3bba608a1045f 438,448,453-454
+src/mcp/raw-source-evidence.ts
+  h_c3bba608a1045f 161-166,528-532,570
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.1",
+  "base_commit_sha": "c32069eb3a9f131fb42b8a01dd971f6a4a7c40f5",
+  "prompts": {},
+  "humans": {
+    "h_c3bba608a1045f": {
+      "author": "c00909920 <chenhao553@huawei.com>"
+    }
+  },
+  "sessions": {
+    "s_564a007f5cb5bc": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "23001501-f328-46fc-8eeb-4501067281cf",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "c00909920 <chenhao553@huawei.com>",
+      "custom_attributes": {
+        "snap_trace_ids": "[\"490062fb-a5ca-4223-8fbb-167905696aa3\"]"
+      }
+    }
+  }
+}
