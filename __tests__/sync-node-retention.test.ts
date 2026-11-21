@@ -5,12 +5,20 @@ import path from 'node:path';
 import CodeGraph from '../src/index';
 import { createDatabase, ensureSqlJsReady } from '../src/db/sqlite-adapter';
 import { QueryBuilder } from '../src/db/queries';
+import { getCodeGraphDir } from '../src/directory';
+import { ExtractionOrchestrator } from '../src/extraction';
+import { PortableCoordinator, type PortableLease } from '../src/sync/portable/protocol';
 
 const graphs: CodeGraph[] = [];
+const leases: PortableLease[] = [];
 const directories: string[] = [];
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals();
-  for (const graph of graphs.splice(0)) graph.close();
+  for (const graph of graphs.splice(0)) {
+    graph.close();
+    await graph.whenIdle();
+  }
+  for (const lease of leases.splice(0).reverse()) lease.release();
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 async function fixture() {
@@ -19,14 +27,25 @@ async function fixture() {
   fs.writeFileSync(path.join(directory, 'defs.c'), 'int alpha(void) { return 1; }\nint bravo(void) { return 2; }\n');
   fs.writeFileSync(path.join(directory, 'provider.c'), 'int target(void) { return alpha(); }\n');
   fs.writeFileSync(path.join(directory, 'caller.c'), 'int caller(void) { return target(); }\n');
-  const graph = CodeGraph.initSync(directory); graphs.push(graph);
-  await graph.indexAll();
-  const db = (graph as any).db.db;
-  const queries = (graph as any).queries;
+  let graph = CodeGraph.initSync(directory);
+  if (graph.isPortableStorage()) {
+    // Pin the writer so the spies, SQL trigger and sync all use the same connection.
+    graph.close();
+    await graph.whenIdle();
+    const coordinator = new PortableCoordinator(getCodeGraphDir(directory));
+    leases.push(coordinator.acquireWriter());
+    coordinator.recover();
+    coordinator.markMutation();
+    leases.push(coordinator.acquireReader());
+    graph = CodeGraph.openPortableRaw(directory, coordinator.active, false);
+  }
+  graphs.push(graph);
+  expect((await graph.indexAll()).complete).toBe(true);
+  const db = graph.getExploreQueryConnection();
   const write = (text: string) => fs.writeFileSync(path.join(directory, 'provider.c'), text);
   const incoming = () => db.prepare("SELECT e.* FROM edges e JOIN nodes s ON s.id=e.source WHERE s.name='caller' AND e.kind='calls' ORDER BY e.id").all();
   const outgoing = () => db.prepare("SELECT t.name FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target WHERE s.name='target' AND e.kind='calls' ORDER BY t.name").all().map((n: any) => n.name);
-  return { directory, graph, db, queries, write, incoming, outgoing };
+  return { graph, db, write, incoming, outgoing };
 }
 
 describe('sync retains stable target nodes', () => {
@@ -36,10 +55,10 @@ describe('sync retains stable target nodes', () => {
     expect(before).toHaveLength(1);
     const target = f.graph.getNodesByName('target')[0]!;
     f.graph.getNode(target.id); // Populate the pre-update node cache.
-    f.queries.insertUnresolvedRefsBatch([{ fromNodeId: target.id, referenceName: 'old_missing',
+    new QueryBuilder(f.db).insertUnresolvedRefsBatch([{ fromNodeId: target.id, referenceName: 'old_missing',
       referenceKind: 'calls', line: 1, column: 0, filePath: 'provider.c', language: 'c' }]);
-    const refresh = vi.spyOn(f.queries, 'refreshFileNodes');
-    const snapshot = vi.spyOn(f.queries, 'getIncomingCrossFileEdges');
+    const refresh = vi.spyOn(QueryBuilder.prototype, 'refreshFileNodes');
+    const snapshot = vi.spyOn(QueryBuilder.prototype, 'getIncomingCrossFileEdges');
     f.write('int target(void) { return bravo(); }\n');
     await f.graph.sync({ paths: ['provider.c'] });
     expect(refresh).toHaveBeenCalledTimes(1);
@@ -78,8 +97,8 @@ describe('sync retains stable target nodes', () => {
 
   it('falls back when a signature changes at a reused node ID', async () => {
     const f = await fixture();
-    const refresh = vi.spyOn(f.queries, 'refreshFileNodes');
-    const snapshot = vi.spyOn(f.queries, 'getIncomingCrossFileEdges');
+    const refresh = vi.spyOn(QueryBuilder.prototype, 'refreshFileNodes');
+    const snapshot = vi.spyOn(QueryBuilder.prototype, 'getIncomingCrossFileEdges');
     const previousId = f.graph.getNodesByName('target')[0]!.id;
     f.write('int target(int value) { return value; }\n');
     await f.graph.sync({ paths: ['provider.c'] });
@@ -106,7 +125,11 @@ describe('sync retains stable target nodes', () => {
   it('matches the full graph of the old replacement path through successive edits', async () => {
     async function run(retain: boolean) {
       const f = await fixture();
-      if (!retain) vi.spyOn((f.graph as any).orchestrator, 'tryRetainFileNodes').mockReturnValue(false);
+      const retention = vi.spyOn(
+        ExtractionOrchestrator.prototype as unknown as { tryRetainFileNodes(): boolean },
+        'tryRetainFileNodes',
+      );
+      if (!retain) retention.mockReturnValue(false);
       const results = [];
       for (const text of ['int target(void) { return bravo(); }\n',
         'int target(void) { return bravo(); }\n/* note */\n',
@@ -119,6 +142,9 @@ describe('sync retains stable target nodes', () => {
           refs: f.db.prepare('SELECT from_node_id,reference_name,reference_kind,line,col,candidates,file_path,language,status,name_tail FROM unresolved_refs ORDER BY from_node_id,reference_name,reference_kind,line,col').all(),
         });
       }
+      expect(retention).toHaveBeenCalled();
+      expect(retention.mock.results.some(result => result.value === true)).toBe(retain);
+      retention.mockRestore();
       return results;
     }
     expect(await run(true)).toEqual(await run(false));
