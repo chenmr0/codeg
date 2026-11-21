@@ -88,6 +88,31 @@ function targetIdentity(kind: string, name: string, qualifiedName: string,
     Boolean(declaration)]);
 }
 
+/** An unchanged selected signature can become ambiguous when a sibling gains
+ * a default argument or a second overload is introduced. Line moves alone
+ * leave the candidate set unchanged and continue to use ordinary rewiring. */
+function changedCppOverloadNames(previous: ExtractionResult['nodes'], current: ExtractionResult['nodes']): string[] {
+  const signatures = (nodes: ExtractionResult['nodes']) => {
+    const families = new Map<string, Set<string | undefined>>();
+    for (const node of nodes) {
+      if (node.language !== 'cpp' || (node.kind !== 'function' && node.kind !== 'method')) continue;
+      const family = families.get(node.qualifiedName);
+      if (family) family.add(node.signature);
+      else families.set(node.qualifiedName, new Set([node.signature]));
+    }
+    return families;
+  };
+  const before = signatures(previous);
+  const after = signatures(current);
+  const changed: string[] = [];
+  for (const [name, old] of before) {
+    const next = after.get(name);
+    if (!next || (old.size < 2 && next.size < 2)) continue;
+    if (next.size !== old.size || [...old].some(signature => !next.has(signature))) changed.push(name);
+  }
+  return changed;
+}
+
 const EXTRACTION_TIMING_KEYS: ReadonlyArray<keyof ExtractionTimings> = [
   'primaryParseMs',
   'primaryExtractionMs',
@@ -2723,9 +2748,9 @@ export class ExtractionOrchestrator {
     }
     this.syncRewireFailures = [];
     const diagnostics = request.diagnostics ? new StoreDiagnostics() : undefined;
-    this.storeExtractionResult(request.filePath, request.content, request.language,
+    const resurrectedSourceFiles = this.storeExtractionResult(request.filePath, request.content, request.language,
       request.stats, request.result, { diagnostics, force: request.force });
-    return { failedSourceFiles: this.syncRewireFailures, diagnostics };
+    return { failedSourceFiles: this.syncRewireFailures, resurrectedSourceFiles, diagnostics };
   }
 
   private removeStoredFile(filePath: string): string[] {
@@ -2738,12 +2763,11 @@ export class ExtractionOrchestrator {
   }
 
   private tryRetainFileNodes(filePath: string, language: Language,
-    nodes: ExtractionResult['nodes']): boolean {
+    nodes: ExtractionResult['nodes'], previous: ExtractionResult['nodes']): boolean {
     if (language !== 'c' && language !== 'cpp') return false;
     const byId = new Map(nodes.map(node => [node.id, node]));
     // Duplicate/foreign IDs retain the original store's insertion semantics.
     if (byId.size !== nodes.length || nodes.some(node => node.filePath !== filePath)) return false;
-    const previous = this.queries.getNodesByFile(filePath);
     if (previous.length !== nodes.length || previous.some(old => {
       const next = byId.get(old.id);
       return !next || old.language !== next.language ||
@@ -2769,7 +2793,7 @@ export class ExtractionOrchestrator {
     stats: Pick<fs.Stats, 'size' | 'mtimeMs'>,
     result: ExtractionResult,
     options?: { force?: boolean; diagnostics?: StoreDiagnostics }
-  ): void {
+  ): string[] {
     const detail = options?.diagnostics;
     // Defensive: callers (scan, indexFile, batch reader) already pass canonical
     // paths, but canonicalize once more so getFileByPath/deleteFile/upsertFile key
@@ -2792,7 +2816,7 @@ export class ExtractionOrchestrator {
       !needsDeclarationMacroRecovery
     ) {
       if (detail) detail.skipped++;
-      return; // No changes
+      return []; // No changes
     }
 
     measureStore(detail, 'retryStateMs', () =>
@@ -2800,15 +2824,22 @@ export class ExtractionOrchestrator {
 
     // Missing required fields must keep the original filtered-insertion path.
     const validNodes = result.nodes.filter((n) => n.id && n.kind && n.name && n.filePath && n.language);
+    const previousNodes = existingFile && (language === 'c' || language === 'cpp')
+      ? this.queries.getNodesByFile(filePath) : [];
     const retained = !!existingFile && validNodes.length === result.nodes.length &&
-      measureStore(detail, 'retainMs', () => this.tryRetainFileNodes(filePath, language, validNodes));
+      measureStore(detail, 'retainMs', () => this.tryRetainFileNodes(filePath, language, validNodes, previousNodes));
     if (retained && detail) detail.retainedFiles++;
 
     // Snapshot incoming cross-file edges before deleting old nodes.
     // These are edges from nodes in OTHER files → nodes in THIS file.
     // After re-insertion we'll re-wire them to the new node IDs.
     let rewirePlan: ReturnType<ExtractionOrchestrator['planRewiredEdges']> | undefined;
+    let resurrectedSourceFiles: string[] = [];
     if (existingFile && !retained) {
+      if (language === 'cpp') {
+        resurrectedSourceFiles = this.queries.requeueCppOverloadCalls(
+          filePath, changedCppOverloadNames(previousNodes, validNodes));
+      }
       const savedEdges = measureStore(detail, 'snapshotMs', () => this.queries.getIncomingCrossFileEdges(filePath));
       if (savedEdges.length > 0) {
         rewirePlan = measureStore(detail, 'rewireMs', () => this.planRewiredEdges(savedEdges, validNodes));
@@ -2872,6 +2903,7 @@ export class ExtractionOrchestrator {
     };
     measureStore(detail, 'fileMs', () => this.queries.upsertFile(fileRecord));
     if (detail) detail.files++;
+    return resurrectedSourceFiles;
   }
 
   /**
@@ -3656,6 +3688,7 @@ export class ExtractionOrchestrator {
                     language, stats: { size: item.stats.size, mtimeMs: item.stats.mtimeMs },
                     result: item.result, diagnostics: !!storeDetail, force: forced.has(item.filePath) });
                   this.syncRewireFailures.push(...stored.failedSourceFiles);
+                  for (const file of stored.resurrectedSourceFiles ?? []) resurrectedReferenceSourceFiles.add(file);
                   if (storeDetail && stored.diagnostics) storeDetail.add(stored.diagnostics);
                 } finally {
                   // Another connection changed rows, including on a partial
@@ -3663,10 +3696,11 @@ export class ExtractionOrchestrator {
                   this.queries.clearCache();
                 }
               } else {
-                this.storeExtractionResult(
+                const affected = this.storeExtractionResult(
                   item.filePath, item.content, language, item.stats, item.result,
                   { diagnostics: storeDetail, force: forced.has(item.filePath) },
                 );
+                for (const file of affected) resurrectedReferenceSourceFiles.add(file);
               }
               changedFilePaths.push(item.filePath);
               // Keep this outside parse handling: an exhausted WAL valve must

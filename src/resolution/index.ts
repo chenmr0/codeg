@@ -1152,6 +1152,7 @@ export class ReferenceResolver {
           // later deleted, sync can reconstruct the same reference without
           // losing C++ receiver/namespace context such as `ns::helper`.
           refName: ref.original.referenceName,
+          ...(ref.cppArity ? { cppArity: true } : {}),
           ...(ref.original.referenceKind !== kind
             ? { refKind: ref.original.referenceKind }
             : {}),

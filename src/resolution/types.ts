@@ -45,6 +45,8 @@ export interface ResolvedRef {
   confidence: number;
   /** How it was resolved */
   resolvedBy: 'exact-match' | 'import' | 'qualified-name' | 'framework' | 'fuzzy' | 'instance-method' | 'file-path';
+  /** A C++ overload was selected by its source-spelled argument count. */
+  cppArity?: true;
 }
 
 /**

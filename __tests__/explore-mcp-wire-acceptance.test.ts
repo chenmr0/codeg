@@ -141,6 +141,29 @@ it('serves callers by default and executes all five optional tools when selected
   }
 }, 30000);
 
+it('returns only the callers of each C++ leaf overload over MCP', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-overloaded-callers-')); roots.push(root);
+  fs.writeFileSync(path.join(root, 'probe.cpp'), [
+    'int leaf() { return 0; }',
+    'int leaf(int value) { return value; }',
+    'int leaf_zero() { return leaf(); }',
+    'int leaf_one() { return leaf(1); }',
+    'int both() { return leaf() + leaf(2); }',
+  ].join('\n') + '\n');
+  const graph = CodeGraph.initSync(root);
+  try { expect((await graph.indexAll()).complete).toBe(true); } finally { graph.close(); await graph.whenIdle(); }
+
+  const rpc = client(root);
+  await rpc.initialize();
+  for (const [signature, caller] of [['leaf()', 'leaf_zero'], ['leaf(int value)', 'leaf_one']]) {
+    const result = await rpc.request('tools/call', { name: 'callers', arguments: { symbol: 'leaf', signature } });
+    expect(result.isError, JSON.stringify(result)).not.toBe(true);
+    const text: string = result.content[0].text;
+    const names = Array.from(text.matchAll(/^- (\w+) \(function\)/gm), match => match[1]);
+    expect(names.sort(), text).toEqual(['both', caller]);
+  }
+}, 30000);
+
 it.each(['explore', 'explore,node'])('makes the rendered follow-up executable over MCP (%s), without rewriting source', async toolNames => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-explore-followup-')); roots.push(root);
   const lines = [

@@ -2825,6 +2825,30 @@ WHERE nt.file_path = ?
     }));
   }
 
+  /** A call may point to an implementation even when a changed sibling
+   * declaration lives in a header. Probe by qualified name, then by target
+   * and edge kind. The changed source itself will be re-extracted. */
+  requeueCppOverloadCalls(changedFile: string, qualifiedNames: string[]): string[] {
+    if (!qualifiedNames.length) return [];
+    const names = JSON.stringify(qualifiedNames);
+    const ref = "json_extract(CASE WHEN json_valid(e.metadata) THEN e.metadata ELSE '{}' END,'$.refName')";
+    const matches = `FROM nodes t INDEXED BY idx_nodes_qualified_name
+      JOIN edges e INDEXED BY idx_edges_target_kind ON e.target=t.id AND e.kind='calls'
+      JOIN nodes s ON s.id=e.source
+      WHERE t.qualified_name IN (SELECT value FROM json_each(?))
+        AND t.language='cpp' AND t.kind IN ('function','method') AND s.language='cpp' AND s.file_path<>?
+        AND e.line IS NOT NULL AND e.col IS NOT NULL AND typeof(${ref})='text'`;
+    return this.db.transaction(() => {
+      const files = this.db.prepare(`SELECT DISTINCT s.file_path ${matches}`).all(names, changedFile) as Array<{file_path: string}>;
+      if (files.length) {
+        this.db.prepare(`INSERT INTO unresolved_refs (from_node_id,reference_name,reference_kind,line,col,file_path,language)
+          SELECT DISTINCT e.source,${ref},'calls',e.line,e.col,s.file_path,'cpp' ${matches}`).run(names, changedFile);
+        this.db.prepare(`DELETE FROM edges WHERE id IN (SELECT e.id ${matches})`).run(names, changedFile);
+      }
+      return files.map(row => row.file_path);
+    })();
+  }
+
   /** Bounded fan-in probe before moving an expensive file replacement off-loop. */
   hasManyIncomingEdges(filePath: string): boolean {
     const row = this.db.prepare(`SELECT COUNT(*) AS count FROM (
@@ -3242,19 +3266,20 @@ WHERE e.kind = 'imports'
       return [];
     }
 
-    // Match refineCppOverload's scope: multiple C++ callables at one anchor.
-    // Other calls and synthesized (unstamped) edges are not affected by this
-    // guard. Failed calls need replay too when a blocking macro disappears.
-    const groups = `SELECT qualified_name,file_path,start_line,start_column,name FROM nodes
+    // A macro change can invalidate a co-located expansion or the source
+    // argument count that selected an ordinary overload.
+    const groups = `SELECT qualified_name,file_path,start_line,start_column FROM nodes
       WHERE language='cpp' AND kind IN ('function','method')
       GROUP BY qualified_name,file_path,start_line,start_column HAVING COUNT(*)>1`;
+    const metadata = "CASE WHEN json_valid(e.metadata) THEN e.metadata ELSE '{}' END";
     const statement = this.db.prepare(`WITH overloads AS (${groups})
       SELECT e.id,e.source,e.line,e.col,e.metadata,s.file_path FROM edges e
       JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target
-      JOIN overloads o ON o.qualified_name=t.qualified_name AND o.file_path=t.file_path
+      LEFT JOIN overloads o ON o.qualified_name=t.qualified_name AND o.file_path=t.file_path
         AND o.start_line=t.start_line AND o.start_column=t.start_column
       WHERE e.kind='calls' AND s.language='cpp' AND e.id>?
-        AND json_type(CASE WHEN json_valid(e.metadata) THEN e.metadata ELSE '{}' END,'$.refName')='text'
+        AND json_type(${metadata},'$.refName')='text'
+        AND (o.qualified_name IS NOT NULL OR json_extract(${metadata},'$.cppArity')=1)
       ORDER BY e.id LIMIT 1000`);
     const insert = this.db.prepare(`INSERT INTO unresolved_refs
       (from_node_id,reference_name,reference_kind,line,col,file_path,language)
@@ -3283,8 +3308,11 @@ WHERE e.kind = 'imports'
       await new Promise<void>(resolve => setImmediate(resolve));
     }
     this.db.transaction(() => {
+      // A blocked call has no edge to mark. Retry failed names whose
+      // callable has multiple candidates, including declarations in headers.
       const failed = `language='cpp' AND reference_kind='calls' AND status='failed'
-        AND name_tail IN (SELECT name FROM (${groups}))`;
+        AND name_tail IN (SELECT name FROM nodes WHERE language='cpp' AND kind IN ('function','method')
+          GROUP BY qualified_name, name HAVING COUNT(*)>1)`;
       const rows = this.db.prepare(`SELECT DISTINCT file_path FROM unresolved_refs WHERE ${failed}`)
         .all() as Array<{file_path:string}>;
       for (const row of rows) files.add(row.file_path);

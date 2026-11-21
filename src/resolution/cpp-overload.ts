@@ -1,6 +1,8 @@
 import type { Node } from '../types';
 import type { ResolutionContext, ResolvedRef, UnresolvedRef } from './types';
 import { cppIdentityTokens as tokens, isCppIdentityIdentifier as identifier } from '../extraction/c-cpp-macro-types';
+import { cppParameterKey } from './cpp-signature';
+import { resolveViaImport } from './import-resolver';
 
 type Callback = { kind:'callback'; owner:string | null; result:string; parameters:string[]; qualifiers:string; noexcept:boolean };
 type Parameter = Callback | {kind:'scalar'; type:string};
@@ -8,14 +10,18 @@ type Callable = { result:string; parameters:string[][]; qualifiers:string; noexc
 const CV = new Set(['const', 'volatile']);
 const BUILTIN = new Set(['void','bool','char','wchar_t','char8_t','char16_t','char32_t','short','int','long','signed','unsigned','float','double']);
 const MAX_SOURCE = 16 * 1024;
+const MAX_INCLUDED_FILES = 1024;
+const GROUP_END = new Map([['(', ')'], ['[', ']'], ['{', '}'], ['<', '>']]);
+const CLOSING = new Set(GROUP_END.values());
 
 function closeAt(ts: string[], start: number): number {
-  const pairs: Record<string,string> = {'(':')','[':']','{':'}','<':'>'};
   const stack: string[] = [];
   for (let i=start;i<ts.length;i++) {
     const token=ts[i]!;
-    if (pairs[token]) stack.push(pairs[token]!);
-    else if (Object.values(pairs).includes(token)) {
+    if (token === '>' && ts[i-1] === '-') continue; // member access (->)
+    const end = GROUP_END.get(token);
+    if (end) stack.push(end);
+    else if (CLOSING.has(token)) {
       if (stack.pop()!==token) return -1;
       if (!stack.length) return i;
     }
@@ -133,23 +139,220 @@ function sourceAt(ref: UnresolvedRef, context: ResolutionContext): {args:string[
   const caller=context.getNodesInFile(ref.filePath).find(n=>n.id===ref.fromNodeId);
   const lines=context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/);
   if(!caller || !lines || caller.startLine>ref.line || caller.endLine<ref.line || ref.line-caller.startLine>256) return null;
-  let prefix='',tail='';
+  let prefix='';
   for(let row=caller.startLine-1;row<ref.line;row++) {
     const text=lines[row]; if(text===undefined)return null;
     prefix+=text.slice(row===caller.startLine-1?caller.startColumn:0,row===ref.line-1?ref.column:undefined)+'\n';
     if(prefix.length>MAX_SOURCE)return null;
   }
-  for(let row=ref.line-1;row<Math.min(lines.length,ref.line+32);row++) {
-    tail+=lines[row]!.slice(row===ref.line-1?ref.column:0)+'\n';
-    if(tail.length>MAX_SOURCE)return null;
+  const args = callArgumentsAt(ref, lines);
+  return args && {args, prefix:tokens(prefix), caller};
+}
+
+function callArgumentsAt(ref: UnresolvedRef, lines: readonly string[]): string[][] | null {
+  const normalized = (name: string) => name.replace(/^this(?:->|\.)/, '').replace(/::|->/g, '.');
+  const callee = normalized(ref.referenceName);
+  let tail = '';
+  for (let row = ref.line - 1; row < Math.min(lines.length, ref.line + 32); row++) {
+    tail += lines[row]!.slice(row === ref.line - 1 ? ref.column : 0) + '\n';
+    if (tail.length > MAX_SOURCE) return null;
     // Stop as soon as the complete call has been captured; later code is not evidence.
-    const ts=tokens(tail), name=tokens(ref.referenceName.replace(/\./g,'::'));
-    if(!name.every((t,i)=>ts[i]===t) || ts[name.length]!=='(') return null;
-    const close=closeAt(ts,name.length);
-    if(close>=0) {
-      const args=parameters(ts.slice(name.length+1,close));
-      return args?{args,prefix:tokens(prefix),caller}:null;
+    const ts = tokens(tail);
+    const open = ts.indexOf('(');
+    if (open < 0) continue;
+    if (normalized(ts.slice(0, open).join('')) !== callee) return null;
+    const args = splitCallArguments(ts, open);
+    if (args !== undefined) return args;
+  }
+  return null;
+}
+
+// undefined means the next source line may complete the call. Parenthesized
+// comma expressions and braced initializers remain a single argument.
+function splitCallArguments(ts: string[], open: number): string[][] | null | undefined {
+  const nested: string[] = [];
+  const args: string[][] = [];
+  let start = open + 1;
+  let angleDepth = 0;
+  let commaInAngles = false;
+  for (let i = start; i < ts.length; i++) {
+    const token = ts[i]!;
+    const end = GROUP_END.get(token);
+    if (end && token !== '<') nested.push(end);
+    else if (nested.length) {
+      if ([')', ']', '}'].includes(token) && nested.pop() !== token) return null;
+    } else if (token === ')') {
+      if (i > start) args.push(ts.slice(start, i));
+      else if (args.length) return null;
+      return args;
+    } else if (token === ',') {
+      if (i === start) return null;
+      if (angleDepth) commaInAngles = true;
+      args.push(ts.slice(start, i));
+      start = i + 1;
+    } else if (token === '<') angleDepth++;
+    else if (token === '>' && ts[i-1] !== '-' && angleDepth) {
+      // A comma inside <...> could be part of a template-id or separate
+      // comparisons (a < b, c > d). In either case don't guess the count.
+      if (commaInAngles) return null;
+      angleDepth--;
     }
+  }
+  return undefined;
+}
+
+interface FileDeclarations {
+  includes: Node[];
+  methodOwners: Map<string, string>;
+  headers?: { count: number; paths: Set<string> | null };
+}
+const fileDeclarations = new WeakMap<Node[], FileDeclarations>();
+
+function declarationsInFile(nodes: Node[]): FileDeclarations {
+  const cached = fileDeclarations.get(nodes);
+  if (cached) return cached;
+  const includes: Node[] = [];
+  const methodOwners = new Map<string, string>();
+  for (const node of nodes) {
+    if (node.kind === 'method') methodOwners.set(node.id, callableOwner(node));
+    if (node.kind === 'import') includes.push(node);
+  }
+  includes.sort((a, b) => a.startLine - b.startLine);
+  const declarations = { includes, methodOwners };
+  fileDeclarations.set(nodes, declarations);
+  return declarations;
+}
+
+function visibleHeaders(file: FileDeclarations, ref: UnresolvedRef, context: ResolutionContext): Set<string> | null {
+  const after = file.includes.findIndex(node => node.startLine >= ref.line);
+  const count = after === -1 ? file.includes.length : after;
+  if (file.headers?.count === count) return file.headers.paths;
+  const paths = new Set([ref.filePath]);
+  const queue = [ref.filePath];
+  for (let i = 0; i < queue.length; i++) {
+    const from = queue[i]!;
+    const names = i === 0 ? file.includes.slice(0, count).map(node => node.name)
+      : context.getImportMappings(from, 'cpp').map(mapping => mapping.source);
+    for (const name of names) {
+      const include = resolveViaImport({...ref, filePath: from, referenceName: name, referenceKind: 'imports'}, context);
+      if (!include) continue;
+      const header = context.getNodesByName(name.split('/').pop()!).find(node => node.id === include.targetNodeId);
+      if (!header || paths.has(header.filePath)) continue;
+      if (paths.size >= MAX_INCLUDED_FILES) {
+        file.headers = {count, paths: null};
+        return null; // incomplete visibility cannot prove a unique overload
+      }
+      paths.add(header.filePath);
+      queue.push(header.filePath);
+    }
+  }
+  paths.delete(ref.filePath);
+  file.headers = {count, paths};
+  return paths;
+}
+
+/** A declaration must precede the call or come from an included header.
+ * Inside a class, later member declarations are also visible. */
+function visibleCallables(candidates: Node[], ref: UnresolvedRef, context: ResolutionContext): Node[] {
+  const foreign = candidates.some(node => node.filePath !== ref.filePath);
+  const file = foreign || candidates[0]!.kind === 'method'
+    ? declarationsInFile(context.getNodesInFile(ref.filePath)) : undefined;
+  const included = foreign && file ? visibleHeaders(file, ref, context) : undefined;
+  if (included === null) return [];
+  const owner = file?.methodOwners.get(ref.fromNodeId);
+  return candidates.filter(node => included?.has(node.filePath) || node.filePath === ref.filePath
+    && (before(node.startLine, node.startColumn, ref.line, ref.column)
+      || node.kind === 'method' && !!owner && owner === callableOwner(node)));
+}
+
+function callableOwner(node: Node): string {
+  return node.qualifiedName.slice(0, -node.name.length);
+}
+
+interface Arity { min: number; max: number; key: string; parts: string[][] }
+const formalArities = new WeakMap<Node, Arity | null>();
+
+function parseArity(node: Node): Arity | null {
+  if (!node.signature || node.typeParameters?.length) return null;
+  const ts = tokens(node.signature);
+  const name = ts.findIndex((token, i) => token === node.name && ts[i+1] === '(');
+  if (name < 0) return null;
+  const end = closeAt(ts, name+1);
+  if (end < 0) return null;
+  const parts = parameters(ts.slice(name+2, end));
+  if (!parts) return null;
+  let min = 0;
+  let max = parts.length;
+  let sawDefault = false;
+  for (const part of parts) {
+    if (part.length === 1 && part[0] === '...') {
+      max = Infinity;
+      continue;
+    }
+    for (let i = 0; i < part.length; i++) {
+      const token = part[i]!;
+      if (token === '=') { sawDefault = true; break; }
+      if (token === '...') return null; // A dependent parameter pack.
+      if (['(', '[', '{', '<'].includes(token)) i = closeAt(part, i);
+    }
+    // A later declaration may add a default to an earlier parameter and
+    // inherit trailing defaults from a preceding declaration of the overload.
+    if (!sawDefault) min++;
+  }
+  const params = cppParameterKey(node);
+  if (params === null) return null;
+  // Member cv/ref qualifiers also distinguish overloads; both an ordinary
+  // empty parameter list and its (void) spelling mean zero parameters.
+  let qualifierEnd = end + 1;
+  while (CV.has(ts[qualifierEnd]!) || ['&','&&'].includes(ts[qualifierEnd]!)) qualifierEnd++;
+  const key = JSON.stringify([parts.length ? params : '', ts.slice(end + 1, qualifierEnd)]);
+  return { min, max, key, parts };
+}
+
+function formalArity(node: Node): Arity | null {
+  if (formalArities.has(node)) return formalArities.get(node)!;
+  const parsed = parseArity(node);
+  formalArities.set(node, parsed);
+  return parsed;
+}
+
+function resolveOrdinaryArity(result: ResolvedRef, group: Node[], ref: UnresolvedRef,
+  context: ResolutionContext): ResolvedRef | null {
+  // Arity adds no evidence when every candidate accepts the same argument
+  // counts. This includes most prototype/definition pairs and keeps existing
+  // type/receiver matching for same-arity overloads without reading source.
+  const first = formalArity(group[0]!);
+  if (first && group.every(node => {
+    const arity = formalArity(node);
+    return arity?.min === first.min && arity.max === first.max;
+  })) return result;
+  const visible = visibleCallables(group, ref, context);
+  if (!visible.length) return null;
+  const lines = context.getFileLines?.(ref.filePath) ?? context.readFile(ref.filePath)?.split(/\r?\n/);
+  const args = lines && callArgumentsAt(ref, lines);
+  // Pack and macro expansions can change the number of source-spelled arguments.
+  if (!args || args.some(arg => arg.some(t => ['...', '#'].includes(t))
+    || hasPossibleMacroExpansion(arg, context))) return null;
+  const viable: Array<{node: Node; arity: Arity}> = [];
+  for (const node of visible) {
+    const arity = formalArity(node);
+    if (!arity || arity.parts.some(part => hasPossibleMacroExpansion(part, context))) return null;
+    if (arity.min <= args.length && args.length <= arity.max) viable.push({node, arity});
+  }
+  if (!viable.length) return null;
+  const viableKeys = new Set(viable.map(({arity}) => arity.key));
+  if (viableKeys.size === 1) {
+    const selected = viable.find(({node}) => node.id === result.targetNodeId)
+      ?? viable.find(({node}) => !node.isDeclaration) ?? viable[0]!;
+    return {...result, targetNodeId: selected.node.id, cppArity: true};
+  }
+  // Preserve name-based selection for existing equal-arity overload sets.
+  // Overlapping distinct arities (default arguments or ellipses) do not
+  // identify a target. Source order cannot break that tie.
+  const firstViable = viable[0]!.arity;
+  if (viable.every(({arity}) => arity.min === firstViable.min && arity.max === firstViable.max)
+    && viable.some(({node}) => node.id === result.targetNodeId)) {
+    return {...result, cppArity: true};
   }
   return null;
 }
@@ -305,18 +508,20 @@ function conversion(actual: Parameter, expected: Parameter, context: ResolutionC
   return actual.noexcept&&!expected.noexcept?1:0;
 }
 
-/** Macro overloads share a source anchor, so name/proximity scores tie. Never
- * let an ID hash decide which overload receives the calls edge. This gate runs
- * after name/import/framework selection and also in read-only resolver workers.
- * It does not claim to implement general C++ overload resolution.
+/** Refine the name resolver's choice before persisting a C++ call edge.
+ * Ordinary overloads can be distinguished by visible parameter-count ranges.
+ * Macro-generated overloads at a shared source anchor use the more specific
+ * callback conversion checks below. Resolver workers use the same rules.
  */
 export function refineCppOverload(result: ResolvedRef, target: Node | null | undefined, ref: UnresolvedRef,
   context: ResolutionContext): ResolvedRef | null {
   if(ref.language!=='cpp'||ref.referenceKind!=='calls'||!target||!['function','method'].includes(target.kind))return result;
-  const group=context.getNodesByQualifiedName(target.qualifiedName).filter(n=>n.language==='cpp'
-    && n.filePath===target.filePath && n.startLine===target.startLine && n.startColumn===target.startColumn
-    && ['function','method'].includes(n.kind));
-  if(group.length<2)return result;
+  const overloads = context.getNodesByQualifiedName(target.qualifiedName)
+    .filter(n => n.language === 'cpp' && n.kind === target.kind);
+  if (overloads.length < 2) return result;
+  const group = overloads.filter(n => n.filePath === target.filePath
+    && n.startLine === target.startLine && n.startColumn === target.startColumn);
+  if (group.length < 2) return resolveOrdinaryArity(result, overloads, ref, context);
   // Explicit parameter ranks say nothing about the implicit object's cv/ref
   // qualification. Do not choose among non-static member overloads until that
   // receiver evidence is supported. Static members need no implicit object.
