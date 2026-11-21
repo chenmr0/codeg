@@ -133,7 +133,7 @@ AI 写新代码最怕上下文不全。用 `codegraph_node` 逐个读取 `init_d
 
 > “一个请求从入口 `process_request` 到最终写盘，经过哪些函数？”
 
-从入口 `process_request` 起步，用 `codegraph_callees` 看它调用了谁，再沿调用方逐层下钻（`callees` 迭代 + `codegraph_impact --depth 4` 反向看影响面），跨文件、跨头文件的调用链就能拼出来，不用再手动跳转。配合 `codegraph_node` 随时读取某一跳的源码看具体实现。
+从入口 `process_request` 起步，用 `explore` 查看相关符号、跨文件调用路径与源码。需要定位某一跳的具体实现时用 `node`，要查哪些函数直接调用它时用 `callers`。
 
 ### 场景五：CI 增量测试 —— 不再全量重跑
 
@@ -361,22 +361,23 @@ codegraph affected src/foo.c       # 受改动影响的测试文件
 }
 ```
 
-AI 助手默认可用的 **7 个 MCP 工具**：
+MCP 默认向 AI 助手列出 **5 个工具**。
 
-- `codegraph_search` — 按名称搜索符号
-- `codegraph_node` — 读取符号详情、完整源码与调用链（读代码主力）
-- `codegraph_callers` / `codegraph_callees` — 查调用方 / 被调方
-- `codegraph_impact` — 修改影响面分析
-- `codegraph_files` — 索引化的文件结构
-- `codegraph_status` — 索引健康度与统计
+- `explore` 查看相关符号、调用路径和源码。
+- `search` 按名称或签名精确查找符号，支持批量查询。
+- `node` 读取符号源码、文件大纲、指定行段，或用 `targets` 批量读取精确目标。
+- `text_search` 在指定目录或文件中查找字面量、宏和注册串。
+- `callers` 查找直接调用方，支持按文件、行号或签名区分重载。
 
-> Explore 默认可用。命令行运行 `codegraph explore "AuthService loginUser" --max-files 5`，MCP 调用工具 `explore`，可以一次查看相关符号、调用路径和源码。若需关闭 MCP 中的 Explore，设置 `CODEGRAPH_ENABLE_EXPLORE=0` 后重启服务。若配置了 `CODEGRAPH_MCP_TOOLS` 白名单，请在其中加入 `explore`。
+按需启用的工具有 `context`（精确目标批量读取）、`callees`（直接被调方）、`impact`（多层影响范围）、`files`（索引文件列表）和 `status`（索引健康与统计）。
+
+在 MCP 服务的 `env` 中设置 `CODEGRAPH_MCP_TOOLS` 后重启服务。它用逗号分隔的短名**替换**默认列表，并将调用限制在名单内。例如，保留默认五个并增加 `impact` 可设为 `explore,search,node,text_search,callers,impact`。未设置名单时，已有客户端仍可按原名直接调用隐藏工具。单独设置 `CODEGRAPH_ENABLE_EXPLORE=0` 可关闭 MCP 中的 `explore`。使用[共享常驻服务](docs/shared-service.md)时，在后台服务进程设置名单并重启。
 
 可将源码中的符号、文件名、路径和简短关键词用空格组合查询。例如 `codegraph explore ObSqlTransControl::end_trans ob_sql_trans_control.cpp` 会同时使用函数名和文件名定位源码。
 
-`codegraph_search` 默认严格区分大小写并精确匹配，保留精确源码兜底。需要大小写纠正、模糊建议及错误 owner 恢复时，在 MCP 配置的 `env` 中设置 `CODEGRAPH_SEARCH_FUZZY=1` 并重启服务；不增加工具调用参数。CLI 的 `codegraph query` 也默认精确匹配，只有传 `--fuzzy` 才启用模糊搜索。
+`search` 默认严格区分大小写并精确匹配，保留精确源码兜底。需要大小写纠正、模糊建议及错误 owner 恢复时，在 MCP 配置的 `env` 中设置 `CODEGRAPH_SEARCH_FUZZY=1` 并重启服务；不增加工具调用参数。CLI 的 `codegraph query` 也默认精确匹配，只有传 `--fuzzy` 才启用模糊搜索。
 
-C/C++ 搜索命中声明时会返回索引位置，并标注未找到配对定义的重载。只有索引未命中的符号才需要原文兜底。要查某个声明在源码中的出现位置，可用 `codegraph_text_search` 指定名称和源码目录。
+C/C++ 搜索命中声明时会返回索引位置，并标注未找到配对定义的重载。只有索引未命中的符号才需要原文兜底。要查某个声明在源码中的出现位置，可用 `text_search` 指定名称和源码目录。
 
 Linux 随包 ripgrep 的直接计时、扫描预算设置和完整示例见 [精准查询与原文扫描诊断](docs/search-exact-and-ripgrep-benchmark.md)。
 

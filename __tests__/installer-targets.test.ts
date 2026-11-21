@@ -339,7 +339,7 @@ describe('Installer targets — partial-state idempotency', () => {
     const result = opencode.install('global', { autoAllow: true });
     const agentsMd = path.join(tmpHome, '.config', 'opencode', 'AGENTS.md');
     expect(fs.existsSync(agentsMd)).toBe(true);
-    expect(fs.readFileSync(agentsMd, 'utf-8')).toContain('codegraph_search');
+    expect(fs.readFileSync(agentsMd, 'utf-8')).toContain('search(queries=[...])');
     expect(fs.readFileSync(agentsMd, 'utf-8')).not.toContain('codegraph_explore');
     expect(result.files.find((f) => f.path.endsWith('AGENTS.md'))?.action).toBe('created');
   });
@@ -379,7 +379,7 @@ describe('Installer targets — partial-state idempotency', () => {
     expect(body).toContain('# My personal opencode instructions');
     expect(body).toContain('Always respond in pirate.');
     expect(body).not.toContain('Prefer `codegraph_search`');
-    expect(body).toContain('codegraph_search');
+    expect(body).toContain('search(queries=[...])');
     expect(body).not.toContain('codegraph_explore');
     expect(result.files.find((f) => f.path.endsWith('AGENTS.md'))?.action).toBe('updated');
   });
@@ -419,7 +419,7 @@ describe('Installer targets — partial-state idempotency', () => {
     expect(result.files.some((f) => f.path === settings)).toBe(true);
     expect(result.files.some((f) => f.path === geminiMd)).toBe(true);
     expect(fs.existsSync(geminiMd)).toBe(true);
-    expect(fs.readFileSync(geminiMd, 'utf-8')).toContain('codegraph_search');
+    expect(fs.readFileSync(geminiMd, 'utf-8')).toContain('search(queries=[...])');
     expect(fs.readFileSync(geminiMd, 'utf-8')).not.toContain('codegraph_explore');
 
     const cfg = JSON.parse(fs.readFileSync(settings, 'utf-8'));
@@ -976,7 +976,7 @@ describe('Installer targets — partial-state idempotency', () => {
     expect(fs.existsSync(claudeMd)).toBe(true);
     const body = fs.readFileSync(claudeMd, 'utf-8');
     expect(body).toContain('## codegraph 源码探索协议');
-    expect(body).toContain('codegraph_search');
+    expect(body).toContain('search(queries=[...])');
     expect(body).not.toContain('codegraph_explore');
     expect(result.files.find((f) => f.path.endsWith('CLAUDE.md'))?.action).toBe('created');
   });
@@ -993,7 +993,7 @@ describe('Installer targets — partial-state idempotency', () => {
     expect(body).toContain('# My project rules');
     expect(body).toContain('Use tabs.');
     expect(body).not.toContain('Prefer `codegraph_search`');
-    expect(body).toContain('codegraph_search');
+    expect(body).toContain('search(queries=[...])');
     expect(body).not.toContain('codegraph_explore');
     expect(result.files.find((f) => f.path.endsWith('CLAUDE.md'))?.action).toBe('updated');
   });
@@ -1620,7 +1620,7 @@ describe('Installer — Cursor rules file cleanup on uninstall', () => {
     const after = fs.readFileSync(rulesFile(), 'utf-8');
     expect(after).toContain('keep me');
     // Our tool-usage block is gone.
-    expect(after).not.toContain('codegraph_search');
+    expect(after).not.toContain('search(queries=[...])');
     expect(after).not.toContain('CODEGRAPH_START');
   });
 });

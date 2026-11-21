@@ -11,18 +11,21 @@ codegraph serve --mcp
 
 Agents configured by the installer launch this automatically. When a `.codegraph/` index exists, the agent uses the tools below.
 
-## Tools
+## Default tools
 
 | Tool | Purpose |
 |---|---|
-| `codegraph_search` | Find symbols by name across the codebase |
-| `codegraph_callers` | Find what calls a function |
-| `codegraph_callees` | Find what a function calls |
-| `codegraph_impact` | Analyze what code is affected by changing a symbol |
-| `codegraph_node` | Get details about a specific symbol (optionally with source code) |
-| `codegraph_explore` | Return source for several related symbols grouped by file, plus a relationship map, in one call |
-| `codegraph_files` | Get the indexed file structure (faster than filesystem scanning) |
-| `codegraph_status` | Check index health and statistics |
+| `explore` | Read related source and follow a call path among named symbols |
+| `search` | Find one or more symbols by name or signature |
+| `node` | Read a symbol, file outline, line range, or batch of exact targets |
+| `text_search` | Find literal text within a source directory or file |
+| `callers` | Find direct callers of a specific definition or overload |
+
+## Optional tools
+
+The server also supports `context` (batch exact targets), `callees` (direct outgoing calls), `impact` (multi-hop dependencies), `files` (indexed file paths), and `status` (index health).
+
+To change the list, set `CODEGRAPH_MCP_TOOLS` in the MCP server environment and restart the server. The comma-separated short names replace the default selection. For example, use `explore,search,node,text_search,callers,impact` to add `impact` to the five defaults.
 
 ## How agents should use it
 

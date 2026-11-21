@@ -67,10 +67,10 @@ When your editor / agent (re)connects to the MCP server, codegraph starts a file
 
 ### Verify what the watcher sees
 
-`codegraph_status` exposes the pending set first-class — useful for an agent asking "is the index caught up?" in one call:
+The optional `status` tool lists files pending sync. To use it, include `status` in the server's `CODEGRAPH_MCP_TOOLS` list.
 
 ```
-codegraph_status →
+status →
   ## CodeGraph Status
   …
   ### Pending sync:
@@ -96,7 +96,7 @@ Otherwise: just use it. The watcher + banner + connect-sync covers the AI-assist
 codegraph status
 ```
 
-Reports node/edge/file counts, the active SQLite backend, and the journal mode. In an agent session, the MCP-side `codegraph_status` additionally surfaces the `### Pending sync:` block described above.
+Reports node/edge/file counts, the active SQLite backend, and the journal mode. In an agent session, the optional `status` tool additionally surfaces the `### Pending sync:` block described above.
 
 ## What gets indexed
 

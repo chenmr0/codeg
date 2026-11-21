@@ -1,11 +1,9 @@
 /**
- * CODEGRAPH_MCP_TOOLS allowlist — lets an operator (or an A/B harness) trim the
- * exposed MCP tool surface without touching the client config. Inert when unset.
- * Filtering happens in ListTools (getTools) and is enforced again on execute().
- *
- * Explore is available by default and can be explicitly disabled.
+ * An explicit CODEGRAPH_MCP_TOOLS allowlist replaces the discovery defaults
+ * and restricts tool calls. Legacy direct calls remain available otherwise.
  */
 import { describe, it, expect, afterEach } from 'vitest';
+import type CodeGraph from '../src/index';
 import { getStaticTools, ToolHandler } from '../src/mcp/tools';
 
 const ENV = 'CODEGRAPH_MCP_TOOLS';
@@ -21,26 +19,25 @@ describe('CODEGRAPH_MCP_TOOLS allowlist', () => {
     else process.env[EXPLORE_ENV] = exploreOriginal;
   });
 
-  const listed = () => new ToolHandler(null).getTools().map(t => t.name).sort();
+  const defaults = ['callers', 'explore', 'node', 'search', 'text_search'];
+  const listed = (fileCount?: number) => {
+    const graph = fileCount === undefined ? null : { getStats: () => ({ fileCount }) } as unknown as CodeGraph;
+    return new ToolHandler(graph).getTools().map(t => t.name).sort();
+  };
 
-  it('lists explore by default in static and dynamic discovery', () => {
+  it.each([undefined, 499, 500])('lists the same five defaults with %s indexed files', fileCount => {
     delete process.env[ENV];
     delete process.env[EXPLORE_ENV];
-    const all = listed();
-    expect(all).toContain('explore');
-    expect(getStaticTools().map(t => t.name).sort()).toEqual(all);
-    expect(all).toContain('context');
-    expect(all).toContain('text_search');
-    expect(all.every((name) => !name.startsWith('codegraph_'))).toBe(true);
-    expect(all.length).toBeGreaterThanOrEqual(7);
+    expect(listed(fileCount)).toEqual(defaults);
+    expect(getStaticTools().map(t => t.name).sort()).toEqual(defaults);
   });
 
-  it('exposes codegraph_explore when CODEGRAPH_ENABLE_EXPLORE=1', () => {
+  it('removes explore from the defaults when explicitly disabled', () => {
     delete process.env[ENV];
-    process.env[EXPLORE_ENV] = '1';
-    const all = listed();
-    expect(all).toContain('explore');
-    expect(all.length).toBeGreaterThanOrEqual(8);
+    process.env[EXPLORE_ENV] = '0';
+    const remaining = defaults.filter(name => name !== 'explore');
+    expect(listed()).toEqual(remaining);
+    expect(getStaticTools().map(tool => tool.name).sort()).toEqual(remaining);
   });
 
   it.each(['0', 'false'])('honors the explicit Explore opt-out %s even when allowlisted', async value => {
@@ -57,9 +54,11 @@ describe('CODEGRAPH_MCP_TOOLS allowlist', () => {
     expect(listed()).toEqual(['explore', 'node', 'search']);
   });
 
-  it('allowlists the new exact context and literal text search tools', () => {
-    process.env[ENV] = 'context,text_search';
-    expect(listed()).toEqual(['context', 'text_search']);
+  it.each([undefined, 499, 500])('can list just the optional tools with %s indexed files', fileCount => {
+    const optional = ['callees', 'context', 'files', 'impact', 'status'];
+    process.env[ENV] = optional.join(',');
+    expect(listed(fileCount)).toEqual(optional);
+    expect(getStaticTools().map(tool => tool.name).sort()).toEqual(optional);
   });
 
   it('requires short raw names and ignores prefixed allowlist entries', () => {
@@ -71,7 +70,7 @@ describe('CODEGRAPH_MCP_TOOLS allowlist', () => {
   it('treats a whitespace allowlist as unset', () => {
     process.env[ENV] = '   ';
     delete process.env[EXPLORE_ENV];
-    expect(listed()).toContain('explore');
+    expect(listed()).toEqual(defaults);
   });
 
   it('rejects a disabled tool on execute (defense in depth)', async () => {
@@ -81,11 +80,12 @@ describe('CODEGRAPH_MCP_TOOLS allowlist', () => {
     expect(res.content[0].text).toMatch(/disabled/);
   });
 
-  it('lets an allowlisted tool past the guard', async () => {
-    process.env[ENV] = 'search';
+  it.each([undefined, 'status'])('allows a direct status call with allowlist %s', async setting => {
+    if (setting === undefined) delete process.env[ENV];
+    else process.env[ENV] = setting;
     // No CodeGraph attached, so it fails *after* the allowlist guard — the
     // "disabled" message must NOT appear, proving the guard passed it through.
-    const res = await new ToolHandler(null).execute('search', { query: 'x' });
-    expect(res.content[0].text).not.toMatch(/disabled/);
+    const result = await new ToolHandler(null).execute('status', {});
+    expect(result.content[0].text).not.toMatch(/disabled/);
   });
 });

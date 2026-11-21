@@ -15,6 +15,7 @@ import { spawn, ChildProcessWithoutNullStreams } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { pathToFileURL } from 'node:url';
 import { CodeGraph } from '../src';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
@@ -43,7 +44,7 @@ function sendInitialize(child: ChildProcessWithoutNullStreams, projectPath: stri
       protocolVersion: '2025-11-25',
       capabilities: {},
       clientInfo: { name: 'test', version: '0.0.0' },
-      rootUri: `file://${projectPath}`,
+      rootUri: pathToFileURL(projectPath).href,
     },
   });
   child.stdin.write(msg + '\n');

@@ -11,7 +11,7 @@ describe('MCP read-only tool annotations', () => {
   it.each(queryNames)('advertises %s as read-only on the wire', name => {
     const wireTools = JSON.parse(JSON.stringify(tools));
     expect(wireTools.find((tool: { name: string }) => tool.name === name)?.annotations)
-      .toEqual({ readOnlyHint: true });
+      .toMatchObject({ readOnlyHint: true });
   });
 
   it('preserves hints in both allowlisted tools/list surfaces', () => {
@@ -28,8 +28,9 @@ describe('MCP read-only tool annotations', () => {
     vi.stubEnv('CODEGRAPH_ENABLE_EXPLORE', '1');
     const cg = { getStats: () => ({ fileCount }) } as unknown as CodeGraph;
     const list = new ToolHandler(cg).getTools();
-    expect(list.length).toBeGreaterThan(0);
-    expect(list.find(tool => tool.name === 'explore')?.description).toContain('Budget:');
-    expect(list.every(tool => tool.annotations?.readOnlyHint === true)).toBe(true);
+    const staticList = getStaticTools();
+    expect(list.map(({ name, annotations }) => ({ name, annotations })))
+      .toEqual(staticList.map(({ name, annotations }) => ({ name, annotations })));
+    expect(list.find(tool => tool.name === 'explore')?.description).toContain(`${fileCount.toLocaleString()} files indexed`);
   });
 });

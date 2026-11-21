@@ -158,7 +158,8 @@ describe('codegraph_node guarded MCP file mode', () => {
     expect(out).toContain('Widget');
     expect(out).toContain(`:${helper.startLine}-${helper.endLine}`);
     expect(out).not.toContain('return x + 1'); // bodies are NOT included in the map
-    expect(out).toMatch(/batch 1[–-]8 precise.*codegraph_node\(targets/i);
+    expect(out).toMatch(/batch 1[–-]8 precise.*`node\(targets/i);
+    expect(out).not.toMatch(/codegraph_context|`context\(/);
     expect(out).not.toMatch(/drop `symbolsOnly`/i);
   });
 

@@ -1510,15 +1510,9 @@ program
   }
 }
 `));
-        console.error('Available tools:');
-        console.error(chalk.cyan('  explore') + '             - Explore related symbols, source, and call paths');
-        console.error(chalk.cyan('  codegraph_search') + '    - Search for code symbols');
-        console.error(chalk.cyan('  codegraph_callers') + '   - Find callers of a symbol');
-        console.error(chalk.cyan('  codegraph_callees') + '   - Find what a symbol calls');
-        console.error(chalk.cyan('  codegraph_impact') + '    - Analyze impact of changes');
-        console.error(chalk.cyan('  codegraph_node') + '      - Get symbol details');
-        console.error(chalk.cyan('  codegraph_files') + '     - Get project file structure');
-        console.error(chalk.cyan('  codegraph_status') + '    - Get index status');
+        const { getStaticTools } = await import('../mcp/tools');
+        console.error('Available MCP tools:', chalk.cyan(getStaticTools().map(tool => tool.name).join(', ') || '(none)'));
+        console.error('Set CODEGRAPH_MCP_TOOLS to a comma-separated list to select tools.');
       }
     } catch (err) {
       error(`Failed to start server: ${err instanceof Error ? err.message : String(err)}`);

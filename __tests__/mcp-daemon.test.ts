@@ -261,7 +261,10 @@ describe('Shared MCP daemon (issue #411)', () => {
   it('daemon survives the first client dying; a second client keeps working (must-fix 2 / #277)', async () => {
     // Idle high so the daemon doesn't reap mid-test; poll fast so proxy 1
     // notices its dead parent quickly.
-    const env = { CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS: '30000', CODEGRAPH_PPID_POLL_MS: '200' };
+    const env = {
+      CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS: '30000', CODEGRAPH_PPID_POLL_MS: '200',
+      CODEGRAPH_MCP_TOOLS: undefined, CODEGRAPH_ENABLE_EXPLORE: undefined,
+    };
 
     const first = spawnServer(tempDir, env);
     servers.push(first);
@@ -285,15 +288,11 @@ describe('Shared MCP daemon (issue #411)', () => {
     await new Promise((r) => setTimeout(r, 1500));
     expect(isAlive(daemonPid)).toBe(true);
 
-    // And the second client can still drive a real tool call through it.
+    // The surviving proxy still publishes the default MCP tool list.
     sendMessage(second.child, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
     const toolsResp = await waitFor(() => findResponse(second.stdout, 2), 10000);
-    expect(Array.isArray(toolsResp.result.tools)).toBe(true);
-    expect(toolsResp.result.tools.length).toBeGreaterThan(0);
     const rawNames = toolsResp.result.tools.map((tool: { name: string }) => tool.name);
-    expect(rawNames).toContain('node');
-    expect(rawNames).toContain('context');
-    expect(rawNames.some((name: string) => name.startsWith('codegraph_'))).toBe(false);
+    expect(rawNames.sort()).toEqual(['callers', 'explore', 'node', 'search', 'text_search']);
   }, 45000);
 
   it('CODEGRAPH_NO_DAEMON=1 keeps each process independent (no socket/pidfile)', async () => {

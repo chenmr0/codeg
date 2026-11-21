@@ -270,7 +270,8 @@ describe('MCP bounded batch context and literal search', () => {
   const output = async (tool: string, args: Record<string, unknown>) =>
     (await handler.execute(tool, args)).content.map((c) => c.text).join('\n');
 
-  it('publishes the two optimized MCP tools', () => {
+  it('publishes both optimized MCP tools when requested', () => {
+    vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'context,text_search');
     const names = getStaticTools().map((tool) => tool.name);
     expect(names).toContain('context');
     expect(names).toContain('text_search');
@@ -315,7 +316,7 @@ describe('MCP bounded batch context and literal search', () => {
       ],
       includeRelations: false,
     });
-    expect(out).toMatch(/Native codegraph_node batch mode/i);
+    expect(out).toMatch(/Native node batch mode/i);
     expect(out).toContain('return helper(1)');
     expect(out).toContain('return first()');
     expect(out).not.toContain('### Trail');
@@ -325,7 +326,7 @@ describe('MCP bounded batch context and literal search', () => {
       expand: 'declaration_definition',
       expectedMissing: ['send_bytes_'],
     });
-    expect(manifest).toMatch(/Native codegraph_node batch mode/i);
+    expect(manifest).toMatch(/Native node batch mode/i);
     expect(manifest).toContain('src/metrics.cpp');
     expect(manifest).toContain('src/metrics.h');
     expect(manifest).toContain('expected-new: send_bytes_');
@@ -385,6 +386,7 @@ describe('MCP bounded batch context and literal search', () => {
     expect(out).toMatch(/Manifest-driven implementation context/i);
     expect(out).toContain('export function manifest_one');
     expect(out).toMatch(/Complete sections omitted by output budget/i);
+    expect(out).toMatch(/omitted labels together in the next `targets` array/i);
     expect(out).not.toMatch(/Context preflight.*source not emitted/i);
   });
 
@@ -1187,7 +1189,8 @@ describe('MCP bounded batch context and literal search', () => {
     expect(out).toContain('Other overloads (summary only)');
     expect(out).toContain('push_back_send_list(ObDtlLinkedBuffer *buffer)');
     expect(out).toMatch(/no indexed definition found for this exact overload/i);
-    expect(out).toMatch(/codegraph_callers.*codegraph_callees/i);
+    expect(out).toMatch(/set `includeRelations` to true/i);
+    expect(out).not.toMatch(/codegraph_callees|`callees`/);
   });
 
   it('marks a directly requested declaration-only overload as authoritative', async () => {
@@ -1475,7 +1478,7 @@ describe('MCP bounded batch context and literal search', () => {
     expect(out).toMatch(/Exact symbol recovery/i);
     expect(out).toContain('src/wide_alpha.ts');
     expect(out).toContain('export function wide_alpha()');
-    expect(out).toMatch(/do not call `codegraph_search` or Grep/i);
+    expect(out).toMatch(/do not call `search` or Grep/i);
   });
 
   it('rejects unbounded or malformed literal searches', async () => {

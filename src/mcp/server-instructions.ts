@@ -1,77 +1,77 @@
-/** Compact routing policy emitted once during MCP initialization. */
-export const SERVER_INSTRUCTIONS = `# CodeGraph — cost-based code intelligence
+import { getListedMcpToolNames } from './tool-visibility';
 
-Prefer CodeGraph for the minimum sufficient context from indexed source. Choose
-the entry point from what is already known; do not follow a fixed directory →
-outline → symbol sequence or replace Read with whole-file/window-by-window dumps.
+const TOOL_ROUTES: Record<string, string> = {
+  explore: `- To explore related code and call paths, pass symbol names, source files, or
+  short code terms from the question to \`explore\`. Separate the clues with spaces.`,
+  search: `- Symbol lookup → \`search\`. Batch 2–8 independent names in ONE call:
+  \`{"queries":[{"query":"SymbolA"},{"query":"SymbolB"}],"includeCode":"if_unique"}\`.
+  Each \`query\` contains one name or callable signature. Pass options as separate
+  JSON fields. True misses share one multi-pattern raw-source scan. Lookup is
+  case-sensitive by default. Set \`"includeCode": "if_unique"\` for implementation
+  source plus a compact declaration pointer. Oversized source is safely truncated;
+  fetch only the missing portion if needed. A path hint that misses preserves exact
+  candidates with a warning. Exact raw-source fallback applies in both strict and
+  fuzzy modes. Fuzzy mode recovers a wrong owner only when the owner itself is absent.`,
+  node: `- Exact symbol and location → \`node(symbol=..., file=..., line=..., includeCode=true)\`.
+  For an exact file and line use \`node(file=..., offset=..., limit<=500)\`.
+  Single-target file mode accepts \`{ file, symbolsOnly: true }\` for an outline or
+  \`{ file, offset, limit<=500 }\` for nearby source. It rejects bare/full-file reads.
+  Do not paginate file windows. Outline filters match leaf symbol names.
+- For 1–8 precise targets, make ONE \`node(targets=[...])\` call. A target can be a
+  selected container with members, exact text anchors, or exact file windows.
+  A bare batch \`{file}\` target becomes a compact symbol outline. Overlapping ranges
+  and declaration/definition partners are deduplicated. Caller/callee trails are off
+  by default. JSON-stringified targets arrays are parsed automatically. Preflight is
+  decided by the 20K character budget. An over-budget plain-window batch emits no
+  partial source. For a generated artifact, retrieve the source-of-truth definition
+  and the generated edit boundary together, then run the generator after editing.`,
+  text_search: `- For literals, macros and registrations, make ONE \`text_search\` call with a
+  narrow path and several queries. The repository root is too broad. A zero-match
+  identifier can recover an exact symbol. Generated directories are skipped unless
+  \`includeGenerated=true\` or the path identifies one exact generated file.`,
+  callers: `- To find who calls a symbol, use \`callers\`. Narrow overloads with file + line
+  or signature. Distinct overloads are kept separate. Results include the exact
+  virtual-dispatch family and base-declaration call sites.`,
+  context: `- For a bundle of 1–8 exact symbols, container members, file windows, or text
+  anchors, use \`context(targets=[...])\`. Overlapping ranges are merged.`,
+  callees: `- To find direct calls made by a symbol, use \`callees\`. Supply file + line
+  or signature to select a particular overload.`,
+  impact: `- To trace the impact of changing a symbol, use \`impact\` with an optional
+  traversal depth (1–10). Narrow an overloaded target with file + line or signature.`,
+  files: `- Known directory, unknown file → \`files(path=...)\` for the indexed file tree.`,
+  status: `- To inspect index health, statistics and pending changes, use \`status\`.`,
+};
+
+/** Compact routing policy for the tools advertised by this MCP server. */
+export function getServerInstructions(): string {
+  const listed = getListedMcpToolNames();
+  const routes = Object.entries(TOOL_ROUTES)
+    .filter(([name]) => listed.has(name))
+    .map(([, guidance]) => guidance);
+  if (routes.length === 0) return 'CodeGraph has no tools listed for this session.';
+
+  return `# CodeGraph — cost-based code intelligence
+
+Use the listed tool that provides the minimum sufficient context from indexed
+source. Choose the entry point using what you already know.
 
 ## Routing
 
-- To explore related code, pass symbol names, source files, or short code terms
-  from the question to \`explore\` when listed. Separate the clues with spaces.
-- Known directory, unknown file → \`codegraph_files(path=...)\`.
-- Exact symbol and location → \`codegraph_node(symbol=..., file=..., line=...,
-  includeCode=true, includeRelations=false)\`.
-- Exact file and line, only nearby source needed →
-  \`codegraph_node(file=..., offset=..., limit<=500)\`; request only needed lines.
-- Symbol lookup → \`codegraph_search\`. When 2–8 independent names are already
-  known, batch them in ONE call using JSON arguments:
-  \`{"queries":[{"query":"SymbolA"},{"query":"SymbolB"}],"includeCode":"if_unique"}\`.
-  Each \`query\` contains only a symbol name or callable signature; options such as
-  \`includeCode\` are separate JSON fields, never text appended to \`query\`.
-  True misses share one multi-pattern raw-source scan. Search
-  defaults to strict case-sensitive lookup.
-  exact raw-source fallback applies in either mode. Set
-  \`"includeCode": "if_unique"\` for implementation source plus a compact
-  declaration pointer in the same response. Oversized source is safely truncated
-  rather than replaced by an outline. Do not reread sufficient returned source;
-  fetch only missing portions if truncated/unavailable. \`path\` is a soft hint:
-  a path miss keeps exact candidates with a warning, not proof of absence.
-  With fuzzy mode enabled, a wrong owner is
-  recovered only when the owner itself is absent; an indexed owner with no such
-  member does not inline unrelated leaf candidates.
-- Precise implementation bundle → ONE \`codegraph_node(targets=[...])\` or ONE
-  \`codegraph_context(targets=[...])\` for 1–8 exact targets. Targets may be a selected container with
-  members, exact text anchors, or exact file windows. Overlapping ranges and
-  declaration/definition partners are deduplicated. Caller/callee trails are off
-  by default. JSON-stringified targets arrays are parsed automatically.
-- Relationships → \`codegraph_callers\`, \`codegraph_callees\`, or
-  \`codegraph_impact\`. Use file + line or signature for overloads. These tools do
-  not aggregate distinct overloads; callers includes the exact virtual-dispatch
-  family and base-declaration call sites.
-- Known file, unknown symbol →
-  \`codegraph_node(file=..., symbolsOnly=true, outlineQuery=...)\`. Outline filters
-  match leaf symbol names, not parameter text. A bare batch \`{file}\` target
-  becomes a compact symbol outline.
-- Literals/macros/registrations → ONE \`codegraph_text_search\` call with a narrow
-  path and several queries; do not use the repository root. For an exact file
-  needed alongside symbols/windows, include \`{file, text}\` in the same bundle.
-  A zero-match identifier can recover an exact symbol.
-  Generated directories are skipped unless \`includeGenerated=true\` or the path
-  identifies one exact generated file.
-- Generated artifacts → request the source-of-truth definition and exact generated
-  function/tail together, then run the repository generator after editing.
+${routes.join('\n')}
 
-## Guards and evidence
-
-Single-target file mode accepts \`{ file, symbolsOnly: true }\` or
-\`{ file, offset, limit<=500 }\`; it rejects bare/full-file reads. Do not paginate
-file windows. Preflight is decided by the 20K character budget: an over-budget
-plain-window batch emits no partial source, so trailing targets cannot disappear.
+## Evidence
 
 Unexpected misses may include compact raw-source matches. \`CONFIRMED_ABSENT\`
-means a complete scan of the requested scope found nothing; \`DECLARATION_ONLY\`
-means no paired indexed definition, not proof of source absence; \`RAW_MATCHES\`
-supplies raw evidence. Do not repeat that evidence with grep. \`INCONCLUSIVE\`
-or \`Scan incomplete\` requires a narrower scope if more evidence is needed.
-Internal backend, coverage, and cache details are omitted.
+means a complete scan of the requested scope found nothing. \`DECLARATION_ONLY\`
+means no paired indexed definition. \`RAW_MATCHES\` supplies raw evidence.
+\`INCONCLUSIVE\` or \`Scan incomplete\` requires a narrower scope if more evidence
+is needed. Internal backend, coverage, and cache details are omitted.
 
-Use native Read/grep/glob only for unindexed or uncovered content, config/docs,
-edits not yet synced, explicit stale results, or evidence still missing after
-precise queries and applicable tool fallbacks. State the fallback reason and
-read only the needed range. Per-file stale notices name affected files; a
-project-wide startup refresh warning can also cover other recently changed
-files. Queries proceed without waiting for sync by default. Stop when evidence
-is sufficient; do not reread returned source or explore unrelated call chains.
-Compiler, tests, and linters remain the source of truth for live correctness.
-`;
+Use native Read/grep/glob for unindexed or uncovered content, config/docs, edits
+not yet synced, explicit stale results, or evidence still missing after a listed
+tool's applicable fallbacks. State the fallback reason and read only the needed
+range. Per-file stale notices name affected files. A project-wide startup refresh
+warning can also cover other recently changed files. Queries proceed without
+waiting for sync by default. Stop once the returned evidence is sufficient.
+Compiler, tests, and linters remain the source of truth for live correctness.`;
+}

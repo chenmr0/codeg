@@ -46,8 +46,9 @@ function client(root: string, toolNames?: string) {
     expect(result.error, JSON.stringify(result)).toBeUndefined(); return result.result;
   }
   return { request, async initialize() {
-    await request('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'explore-acceptance', version: '1' }, rootUri: pathToFileURL(root).href });
+    const initialized = await request('initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'explore-acceptance', version: '1' }, rootUri: pathToFileURL(root).href });
     child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    return initialized.instructions as string;
   } };
 }
 afterEach(async () => {
@@ -81,8 +82,13 @@ it('explores symbols and source files over the CLI and MCP without cross-session
   expect(cli).toContain('wireAcceptanceLeaf()');
   // Different processes are different real sessions. Calls are sequential, not a performance benchmark.
   for (let session = 0; session < 2; session++) {
-    const rpc = client(root); await rpc.initialize();
+    const rpc = client(root);
+    const instructions = await rpc.initialize();
+    expect(instructions).toContain('`callers`');
+    expect(instructions).not.toContain('`impact`');
     const listed = await rpc.request('tools/list', {});
+    expect(listed.tools.map((tool: { name: string }) => tool.name).sort())
+      .toEqual(['callers', 'explore', 'node', 'search', 'text_search']);
     const explore = listed.tools.find((tool: any) => tool.name === 'explore');
     expect(explore.inputSchema.required).toContain('query');
     expect(explore.inputSchema.properties.query.type).toBe('string');
@@ -97,6 +103,43 @@ it('explores symbols and source files over the CLI and MCP without cross-session
     expect(invalid.isError).toBe(true);
   }
 }, 90000);
+
+it('serves callers by default and executes all five optional tools when selected', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-optional-tools-')); roots.push(root);
+  fs.writeFileSync(path.join(root, 'flow.cpp'), [
+    'int leaf() { return 42; }',
+    'int entry() { return leaf(); }',
+  ].join('\n') + '\n');
+  const graph = CodeGraph.initSync(root);
+  try { await graph.indexAll(); } finally { graph.close(); await graph.whenIdle(); }
+
+  const defaults = client(root);
+  await defaults.initialize();
+  const leaf = { symbol: 'leaf', file: 'flow.cpp', line: 1 };
+  const callers = await defaults.request('tools/call', { name: 'callers', arguments: leaf });
+  expect(callers.isError, JSON.stringify(callers)).not.toBe(true);
+  expect(callers.content[0].text).toContain('- entry (function)');
+
+  const requests = [
+    { name: 'callees', arguments: { symbol: 'entry' }, expected: 'leaf' },
+    { name: 'context', arguments: { targets: [{ symbol: 'entry' }] }, expected: 'return leaf()' },
+    { name: 'files', arguments: {}, expected: 'flow.cpp' },
+    { name: 'impact', arguments: { ...leaf, depth: 1 }, expected: 'entry' },
+    { name: 'status', arguments: {}, expected: 'CodeGraph Status' },
+  ];
+  const names = requests.map(request => request.name);
+  const rpc = client(root, names.join(','));
+  const instructions = await rpc.initialize();
+  expect(instructions).toContain('`impact`');
+  expect(instructions).not.toContain('`callers`');
+  const listed = await rpc.request('tools/list', {});
+  expect(listed.tools.map((tool: { name: string }) => tool.name).sort()).toEqual(names);
+  for (const { name, arguments: args, expected } of requests) {
+    const result = await rpc.request('tools/call', { name, arguments: args });
+    expect(result.isError, JSON.stringify(result)).not.toBe(true);
+    expect(result.content.map((item: { text?: string }) => item.text).join('\n')).toContain(expected);
+  }
+}, 30000);
 
 it.each(['explore', 'explore,node'])('makes the rendered follow-up executable over MCP (%s), without rewriting source', async toolNames => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-explore-followup-')); roots.push(root);

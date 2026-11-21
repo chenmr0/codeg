@@ -40,19 +40,17 @@ Add the MCP server to `~/.claude.json`:
 }
 ```
 
-Optionally auto-allow the read-only tools in `~/.claude/settings.json`:
+To auto-allow the five default tools, add these entries to `~/.claude/settings.json`.
 
 ```json
 {
   "permissions": {
     "allow": [
-      "mcp__codegraph__codegraph_search",
-      "mcp__codegraph__codegraph_callers",
-      "mcp__codegraph__codegraph_callees",
-      "mcp__codegraph__codegraph_impact",
-      "mcp__codegraph__codegraph_node",
-      "mcp__codegraph__codegraph_status",
-      "mcp__codegraph__codegraph_files"
+      "mcp__codegraph__explore",
+      "mcp__codegraph__search",
+      "mcp__codegraph__node",
+      "mcp__codegraph__text_search",
+      "mcp__codegraph__callers"
     ]
   }
 }

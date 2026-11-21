@@ -1,4 +1,5 @@
 import { isStrictProjectBindingCurrent, type StrictProjectBinding } from './strict-project-binding';
+import { getListedMcpToolNames, isMcpToolAllowed } from './tool-visibility';
 import { getExploreBudget } from '../upstream-explore/mcp/budget-policy';
 export { getExploreBudget, getExploreOutputBudget } from '../upstream-explore/mcp/budget-policy';
 export type { ExploreOutputBudget } from '../upstream-explore/mcp/budget-policy';
@@ -161,15 +162,6 @@ const MAX_INPUT_LENGTH = 10_000;
  * never legitimate and signal abuse or a bug upstream.
  */
 const MAX_PATH_LENGTH = 4_096;
-
-/**
- * Explore is exposed by default. Explicit settings retain the original
- * semantics: only 1 and true enable the tool.
- */
-function isExploreEnabled(): boolean {
-  const v = process.env.CODEGRAPH_ENABLE_EXPLORE;
-  return v === undefined || v === '1' || v === 'true';
-}
 
 /**
  * Split a copied callable signature into the symbol lookup key and the full
@@ -838,7 +830,7 @@ export const tools: ToolDefinition[] = [
       properties: {
         targets: {
           type: 'array',
-          description: 'Native batch mode: 1–8 precise targets. Supports `{symbol, file?, line?, signature?, members?}`, grouped `{file, symbols:[...], texts:[...]}`, `{file}` for an outline, `{file, text, contextLines?, maxMatches?}`, and `{file, offset, limit}`. Source ranges are merged and declaration/definition partners are expanded exactly like codegraph_context.',
+          description: 'Native batch mode: 1–8 precise targets. Supports `{symbol, file?, line?, signature?, members?}`, grouped `{file, symbols:[...], texts:[...]}`, `{file}` for an outline, `{file, text, contextLines?, maxMatches?}`, and `{file, offset, limit}`. Merges source ranges and expands matching declaration/definition partners.',
           minItems: 1,
           maxItems: MCP_CONTEXT_MAX_TARGETS,
           items: {
@@ -920,7 +912,7 @@ export const tools: ToolDefinition[] = [
         },
         includeRelations: {
           type: 'boolean',
-          description: 'Symbol mode only: include the caller/callee trail (default: false). Prefer callers/callees tools when only one relationship direction is needed.',
+          description: 'Include a compact trail of incoming and outgoing calls for each symbol in symbol or batch mode (default: false).',
           default: false,
         },
         expand: {
@@ -1059,18 +1051,8 @@ export const tools: ToolDefinition[] = [
  * note in a description only adds once `cg` is loaded; the schemas are static).
  */
 export function getStaticTools(): ToolDefinition[] {
-  const raw = process.env.CODEGRAPH_MCP_TOOLS;
-  let filtered: ToolDefinition[];
-  if (!raw || !raw.trim()) {
-    filtered = tools;
-  } else {
-    const allow = new Set(raw.split(',').map((s) => s.trim()).filter(Boolean));
-    filtered = allow.size ? tools.filter(t => allow.has(t.name)) : tools;
-  }
-  if (!isExploreEnabled()) {
-    filtered = filtered.filter(t => t.name !== 'explore');
-  }
-  return filtered;
+  const listed = getListedMcpToolNames();
+  return tools.filter(tool => listed.has(tool.name));
 }
 
 /**
@@ -1245,79 +1227,18 @@ export class ToolHandler {
   }
 
   /**
-   * Optional allowlist of exposed tools, parsed from the CODEGRAPH_MCP_TOOLS
-   * env var (comma-separated short names, e.g. "trace,search,node,context").
-   * Unset/empty → every tool is exposed. Lets an operator (or an A/B harness)
-   * trim the tool surface without rebuilding the client config; the ablated
-   * tool is then truly absent from ListTools rather than merely denied on call.
-   * Values are short MCP names such as "node", "context", and "search".
-   */
-  private toolAllowlist(): Set<string> | null {
-    const raw = process.env.CODEGRAPH_MCP_TOOLS;
-    if (!raw || !raw.trim()) return null;
-    const set = new Set(raw.split(',').map((s) => s.trim()).filter(Boolean));
-    return set.size ? set : null;
-  }
-
-  /** Whether a tool name passes the CODEGRAPH_MCP_TOOLS allowlist (if any) and is not disabled. */
-  private isToolAllowed(name: string): boolean {
-    if (name === 'explore' && !isExploreEnabled()) return false;
-    const allow = this.toolAllowlist();
-    return !allow || allow.has(name);
-  }
-
-  /**
    * Get tool definitions with dynamic descriptions based on project size.
    * The codegraph_explore tool description includes a budget recommendation
    * scaled to the number of indexed files. Honors the CODEGRAPH_MCP_TOOLS
    * allowlist so a trimmed surface is reflected in ListTools.
    */
   getTools(): ToolDefinition[] {
-    const allow = this.toolAllowlist();
-    let visible = allow
-      ? tools.filter(t => allow.has(t.name))
-      : tools;
-    if (!isExploreEnabled()) {
-      visible = visible.filter(t => t.name !== 'explore');
-    }
+    const visible = getStaticTools();
     if (!this.cg) return visible;
 
     try {
       const stats = this.cg.getStats();
       const budget = getExploreBudget(stats.fileCount);
-
-      // Tiny-repo tool gating: on projects under TINY_REPO_FILE_THRESHOLD
-      // files, only expose the 5 core tools (search, context, node,
-      // explore, trace). The 5 omitted tools (callers, callees, impact,
-      // status, files) reduce to one grep at this scale.
-      //
-      // n=2 audits ruled out cutting below 5 tools:
-      // - 3-tool gate (search + context + trace): cost regressed on
-      //   cobra/ky/sinatra. The agent fell back to raw Reads to cover
-      //   what codegraph_node + codegraph_explore would have answered.
-      // - 1-tool gate (search only): catastrophic regression — express
-      //   went from -43% WIN to +107% LOSS. With only search, the agent
-      //   can't navigate the call graph structurally and reads everything.
-      //
-      // 5 is the empirical lower bound. Tools beyond search/context/
-      // node/explore/trace pay overhead that the agent doesn't recoup
-      // on tiny-repo flow questions.
-      // ITER4: raise threshold 150 → 500 so single-file frameworks
-      // (sinatra at 159, slim_framework around 200) also get the
-      // 5-tool surface. The empirical 5-tool floor was set on <150
-      // probes; iter3 measurement showed sinatra is structurally the
-      // SAME problem as cobra (single-file WITHOUT-arm Read wins),
-      // so it deserves the same gating.
-      const TINY_REPO_FILE_THRESHOLD = 500;
-      const TINY_REPO_CORE_TOOLS = new Set([
-        'explore',
-        'search',
-        'context',
-        'node',
-      ]);
-      if (stats.fileCount < TINY_REPO_FILE_THRESHOLD) {
-        visible = visible.filter(t => TINY_REPO_CORE_TOOLS.has(t.name));
-      }
 
       return visible.map(tool => {
         if (tool.name === 'explore') {
@@ -1887,7 +1808,7 @@ export class ToolHandler {
       const catchUpAdmission = await this.awaitCatchUpBudget();
       // Honor the optional tool allowlist (CODEGRAPH_MCP_TOOLS): a trimmed
       // surface rejects ablated tools defensively even if a client cached them.
-      if (!this.isToolAllowed(toolName)) {
+      if (!isMcpToolAllowed(toolName)) {
         return this.errorResult(`Tool ${toolName} is disabled via CODEGRAPH_MCP_TOOLS`);
       }
       // Cross-cutting input validation. All tools accept an optional
@@ -2019,7 +1940,7 @@ export class ToolHandler {
       if (args.query === undefined) return this.errorResult('Provide query for one symbol or queries for a batch of 1 to 8 symbols');
       return this.handleSearchSingle(args);
     }
-    if (args.query !== undefined) return this.errorResult('codegraph_search cannot combine query with queries; choose single or batch mode');
+    if (args.query !== undefined) return this.errorResult('search cannot combine query with queries; choose single or batch mode');
     if (!Array.isArray(args.queries) || args.queries.length < 1 || args.queries.length > MCP_SEARCH_MAX_QUERIES) {
       return this.errorResult(`queries must contain 1 to ${MCP_SEARCH_MAX_QUERIES} symbol queries`);
     }
@@ -2112,7 +2033,7 @@ export class ToolHandler {
     if (nlCheck.isNatural) {
       return this.textResult([
         includeCodeCorrection,
-        `codegraph_search 的每个 query 字段只接收一个符号名、限定名或可调用签名，不支持自然语言描述或附加工具参数。\n\n` +
+        `search 的每个 query 字段只接收一个符号名、限定名或可调用签名，不支持自然语言描述或附加工具参数。\n\n` +
         `收到的查询: "${query}"\n` +
         `检测到: ${nlCheck.reason}\n\n` +
         `→ includeCode 等选项必须作为独立 JSON 字段，不能拼进 query 字符串。\n` +
@@ -3050,7 +2971,7 @@ export class ToolHandler {
       for (const candidate of omittedCandidates) {
         out.push(`- ${candidate.label}: about ${candidate.section.length} rendered characters`);
       }
-      out.push('', '> The sections above are complete. Request the omitted labels together in the next `codegraph_context` call.');
+      out.push('', '> The sections above are complete. Request the omitted labels together in the next `targets` array.');
     }
     if (misses.length > 0) out.push('', '## Unresolved / omitted targets', ...misses);
     if (corrections.length > 0) {
@@ -3267,7 +3188,7 @@ export class ToolHandler {
         '',
         '## Exact symbol recovery for zero-match identifiers',
         '',
-        '> These identifiers were absent from the requested literal-search path but exist as indexed symbols elsewhere. The exact search result is included now; do not call `codegraph_search` or Grep for them again.',
+        '> These identifiers were absent from the requested literal-search path but exist as indexed symbols elsewhere. The exact search result is included now; do not call `search` or Grep for them again.',
       );
       for (const recovery of recoveries) {
         out.push('', `### ${recovery.query}`, '', recovery.text);
@@ -3442,7 +3363,7 @@ export class ToolHandler {
       ].filter((key) => args[key] !== undefined);
       if (conflicting.length > 0) {
         return this.errorResult(
-          `codegraph_node batch mode cannot combine targets with top-level ${conflicting.join(', ')}. ` +
+          `node batch mode cannot combine targets with top-level ${conflicting.join(', ')}. ` +
           'Move each precise symbol/member/text/file-region request inside targets.',
         );
       }
@@ -3455,14 +3376,14 @@ export class ToolHandler {
       });
       if (!bundled.isError && bundled.content[0]?.type === 'text') {
         bundled.content[0].text =
-          '> Native codegraph_node batch mode used one merged implementation bundle. Treat every source range below as already read.\n\n' +
+          '> Native node batch mode used one merged implementation bundle. Treat every source range below as already read.\n\n' +
           bundled.content[0].text;
       }
       return bundled;
     }
 
     if (args.expand !== undefined || args.expectedMissing !== undefined) {
-      return this.errorResult('codegraph_node expand and expectedMissing are batch-only; provide targets=[...].');
+      return this.errorResult('node expand and expectedMissing are batch-only; provide targets=[...].');
     }
 
     const fileHint = typeof args.file === 'string' && args.file.trim() ? args.file.trim() : undefined;
@@ -3514,7 +3435,7 @@ export class ToolHandler {
     const includeRelations = args.includeRelations === true;
     const preciseSymbolTarget = /[.]|::/.test(symbolRaw) || Boolean(fileHint && lineHint !== undefined);
     const relationshipRouteNotice = preciseSymbolTarget && !includeRelations
-      ? '> Caller/callee relations were omitted. Use `codegraph_callers` or `codegraph_callees` only if that relationship direction is needed.'
+      ? '> For a compact trail of incoming and outgoing calls, set `includeRelations` to true.'
       : '';
 
     // File windows and symbol reads are genuinely different requests, so keep
@@ -3523,7 +3444,7 @@ export class ToolHandler {
       const symbolExample = `{ symbol: ${JSON.stringify(symbolRaw)}, file: ${JSON.stringify(fileHint ?? 'path/to/file.cpp')}, line: 123, includeCode: true }`;
       const outlineExample = `{ file: ${JSON.stringify(fileHint ?? 'path/to/file.cpp')}, symbolsOnly: true, outlineQuery: "optional-name" }`;
       return this.errorResult(
-        'codegraph_node symbol mode cannot use offset, limit, symbolsOnly, outlineQuery, or outlineLimit. ' +
+        'node symbol mode cannot use offset, limit, symbolsOnly, outlineQuery, or outlineLimit. ' +
         `Choose ONE corrected call:\n- Known symbol: ${symbolExample}\n- Unknown symbol in file: ${outlineExample}`
       );
     }
@@ -3672,7 +3593,7 @@ export class ToolHandler {
       if (listed.length > LIST_CAP) out.push(`- … +${listed.length - LIST_CAP} more`);
       out.push(
         '',
-        `> Need one of these in full? Call codegraph_node again with the same \`symbol\` plus \`file\` (e.g. \`"${listed[0]!.filePath.split('/').pop()}"\`) and/or \`line\` — do NOT read the file.`,
+        `> For a full definition, call \`node\` with the same \`symbol\` plus \`file\` (e.g. \`"${listed[0]!.filePath.split('/').pop()}"\`) and/or \`line\`. Do not read the whole file.`,
       );
     }
     if (relationshipRouteNotice) out.push('', relationshipRouteNotice);
@@ -3831,7 +3752,7 @@ export class ToolHandler {
       if (!broadQuery && filtered.length > outlineLimit) {
         out.push('', `> Outline capped at ${outlineLimit} of ${filtered.length} matching symbols. Narrow with \`outlineQuery\`; do not read the file to recover the omitted list.`);
       }
-      out.push('', '> Choose exact names from this outline. Read one implementation with `codegraph_node`; batch 1–8 precise symbol/member/text/file-region targets with ONE `codegraph_node(targets=[...])` implementation bundle (or `codegraph_context(targets=[...])`). Do not page through the file.');
+      out.push('', '> Choose exact names from this outline. Read one implementation with `node` or batch 1–8 precise symbol/member/text/file-region targets with one `node(targets=[...])` call. Do not page through the file.');
       return this.textResult(this.truncateOutput(out.join('\n')));
     }
 
@@ -3896,7 +3817,7 @@ export class ToolHandler {
     if (!complete) {
       out.push(
         '',
-        `(lines ${offset}–${shownEnd} of ${total} — stop here unless a specific non-symbol/edit-boundary line is still missing; for named code use \`codegraph_node\` or \`codegraph_context\`; do not request the next file window)`,
+        `(lines ${offset}–${shownEnd} of ${total} — stop here unless a specific non-symbol/edit-boundary line is still missing. For named code, use \`node\` with a symbol or targets. Do not request the next file window.)`,
       );
     }
     // Self-bounded to CHAR_BUDGET — do NOT route through truncateOutput (15k).
@@ -4178,7 +4099,7 @@ export class ToolHandler {
     const callers = collect(cg.getCallers(node.id));
     const declDefSection = this.formatDeclDef(cg, node, true);
     if (callees.length === 0 && callers.length === 0) return declDefSection;
-    const lines: string[] = ['', '### Trail — codegraph_node any of these to follow it (no Read needed)'];
+    const lines: string[] = ['', '### Trail — direct calls'];
     if (callees.length > 0) {
       lines.push(`**Calls →** ${callees.slice(0, TRAIL_CAP).map(fmt).join(', ')}${callees.length > TRAIL_CAP ? `, +${callees.length - TRAIL_CAP} more` : ''}`);
     }
@@ -4798,7 +4719,7 @@ export class ToolHandler {
     out.push(
       '',
       '## Next call',
-      '- Prefer one `codegraph_context` with exact `symbol` targets or `{ symbol: <container>, members: [...] }` selected from the names above.',
+      '- Send one `targets` array with exact `symbol` targets or `{ symbol: <container>, members: [...] }` selected from the names above.',
       '- For non-symbol boundaries, replace wide windows with `{ file, text, contextLines }` anchors.',
       '- If the raw regions are genuinely required, split them into smaller context batches using the section estimates above. Do not use Read or page through the files.',
     );
@@ -5269,7 +5190,7 @@ export class ToolHandler {
     if (groups.length > 12) lines.push(`- … +${groups.length - 12} more candidates`);
     lines.push(
       '',
-      `Retry \`codegraph_${tool}\` with one candidate's \`file\` plus \`line\`, or copy its \`signature\`.`,
+      `Retry \`${tool}\` with one candidate's \`file\` plus \`line\`, or copy its \`signature\`.`,
       `Example: { symbol: ${JSON.stringify(symbol)}, file: ${JSON.stringify(groups[0]![0]!.filePath)}, line: ${groups[0]![0]!.startLine} }`,
       'Do not infer any individual overload\'s relationships from an aggregate of these candidates.',
     );
@@ -5871,7 +5792,7 @@ export class ToolHandler {
       lines.push(
         `- … +${children.length - visible.length} more members omitted`,
         '',
-        '> Large container outline capped. Use ONE `codegraph_node(targets=[{ symbol, file, members: [...] }])` implementation bundle for up to 32 already-known members; do not request a broader file outline or Read the class file.',
+        '> Large container outline capped. Use one `node(targets=[{ symbol, file, members: [...] }])` call for up to 32 already-known members. Do not request a broader file outline or Read the class file.',
       );
     }
     return lines.join('\n');
@@ -5903,7 +5824,7 @@ export class ToolHandler {
       const exactSourceTarget = `{ file: ${JSON.stringify(node.filePath)}, symbols: [${JSON.stringify(displaySymbol(node))}] }`;
       lines.push('', outline, '',
         `> Structural outline only. For this container's exact declaration source, use ONE ` +
-        `\`codegraph_node(targets=[${exactSourceTarget}])\` implementation bundle; ` +
+        `\`node(targets=[${exactSourceTarget}])\` implementation bundle; ` +
         'for selected implementations use `{ symbol, file, members: [...] }`, which also returns matching C++ out-of-line definitions. Do not Read the file.');
     } else if (code) {
       // Line-numbered (cat -n style, like codegraph_explore and Read) so the

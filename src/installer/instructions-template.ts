@@ -1,7 +1,7 @@
 /**
  * User-provided Chinese tool-routing rules for the instructions files written
- * by the installer (AGENTS.md / CLAUDE.md / GEMINI.md). Tool examples use the
- * existing codegraph MCP service prefix; tool arguments stay unchanged.
+ * by the installer (AGENTS.md / CLAUDE.md / GEMINI.md). Examples use the short MCP
+ * names returned by tools/list; clients may namespace them for display.
  */
 
 export const CODEGRAPH_SECTION_START = '<!-- CODEGRAPH_START -->';
@@ -10,21 +10,20 @@ export const CODEGRAPH_SECTION_END = '<!-- CODEGRAPH_END -->';
 /** Full managed block, including the markers used for upgrade and removal. */
 export const CODEGRAPH_INSTRUCTIONS_BLOCK = `${CODEGRAPH_SECTION_START}
 ## codegraph 源码探索协议
-优先使用 codegraph 获取完成任务所需的**最小充分上下文**，不要把 \`Read\` 原样替换成整文件或连续文件窗口。本节为仓库专用规则；与通用工具说明冲突时，以本节为准。
+优先使用 codegraph 获取完成任务所需的**最小充分上下文**，不要把 \`Read\` 原样替换成整文件或连续文件窗口。本节为仓库专用规则，下面的示例使用默认 MCP 工具的短名。客户端可能加上服务前缀；自定义配置下，只使用本次会话实际列出的工具，并遵循初始化时给出的路由指引。
 ### 1. 按已知信息直接选择入口
 需要跨符号跟踪功能或调用路径时，可用 MCP 工具 \`explore\`，在 query 中带上已知的模块、路径或符号。
 不要执行固定的“目录 → 大纲 → 符号”流水线：
-- 已知目录、不知道文件：\`codegraph_files(path=<目录>)\`。
-- 已知文件、不知道符号：\`codegraph_node(file=<文件>, symbolsOnly=true, outlineQuery=<可选名称片段>, outlineLimit<=30)\`。
-- 已知名称/复制来的函数签名，但不确定位置或重载：一个目标用 \`codegraph_search(query=<名称或完整签名>, includeCode="if_unique")\`；2–8 个名称用一次 \`codegraph_search(queries=[...])\`，禁止循环单查询。
-- 已知精确符号和位置：\`codegraph_node(symbol=<符号>, file=<可选文件>, line=<可选行>, includeCode=true, includeRelations=false)\`。
-- 已知精确文件和行号，只需附近源码：\`codegraph_node(file=<文件>, offset=<起始行>, limit=<必要行数，最多500>)\`；无需先查目录、大纲或符号。
-- 已知 1–8 个精确实现目标：优先一次 \`codegraph_node(targets=[...])\` 原生批量；它与 \`codegraph_context(targets=[...])\` 使用同一个 implementation bundle。不要循环单目标 \`codegraph_node\`。
-- 查调用方/被调用方/影响：\`codegraph_callers\` / \`codegraph_callees\` / \`codegraph_impact\`。
+- 已知文件、不知道符号：\`node(file=<文件>, symbolsOnly=true, outlineQuery=<可选名称片段>, outlineLimit<=30)\`。
+- 已知名称/复制来的函数签名，但不确定位置或重载：一个目标用 \`search(query=<名称或完整签名>, includeCode="if_unique")\`；2–8 个名称用一次 \`search(queries=[...])\`，禁止循环单查询。
+- 已知精确符号和位置：\`node(symbol=<符号>, file=<可选文件>, line=<可选行>, includeCode=true, includeRelations=false)\`。
+- 已知精确文件和行号，只需附近源码：\`node(file=<文件>, offset=<起始行>, limit=<必要行数，最多500>)\`；无需先查目录、大纲或符号。
+- 已知 1–8 个精确实现目标：优先一次 \`node(targets=[...])\` 原生批量。不要循环单目标 \`node\`。
+- 查某个符号的直接调用方时使用 \`callers\`。查看某段实现向下调用的流程时，可用 \`explore\` 跟踪已知符号。
 已知符号、签名、文本锚点或精确文件范围时直接从对应入口开始，不需要先查目录或大纲。
 ### 2. \`search(includeCode="if_unique")\`
 \`\`\`text
-codegraph_search(
+search(
   query=<符号名或完整 callable signature>,
   path=<可选路径>,
   line=<可选行>,
@@ -37,17 +36,17 @@ codegraph_search(
 - 支持带返回类型及常见 \`const\`、\`override\`、\`final\`、\`noexcept\` 尾限定的 C/C++ 完整签名。
 多个独立名称必须合并：
 \`\`\`text
-codegraph_search(queries=[
+search(queries=[
   {query: "ObDtlBasicChannel::attach", includeCode: "if_unique"},
   {query: "ObDtlBasicChannel::flush", includeCode: "if_unique"},
   {query: "ObVirtualChannelInfo::get_info", includeCode: "if_unique"}
 ])
 \`\`\`
 批量查询中的真正 graph miss 会合并成一次多模式 raw-source 扫描，而不是每个名称扫描一次仓库。
-### 3. \`node.targets\` / \`context\` 精确混合批处理
+### 3. \`node.targets\` 精确混合批处理
 一次调用可混合 1–8 个 target：
 \`\`\`text
-codegraph_node(
+node(
   targets=[
     # 精确符号
     {symbol: <符号>, file: <可选文件>, line: <可选行>, signature: <可选签名>},
@@ -66,23 +65,23 @@ codegraph_node(
 )
 \`\`\`
 规则：
-- 同一问题中已经明确的符号、成员、文本锚点和 file regions 必须尽量合并到一次 \`codegraph_node(targets=[...])\`；\`codegraph_context(targets=[...])\` 是等价入口。
+- 同一问题中已经明确的符号、成员、文本锚点和 file regions 必须尽量合并到一次 \`node(targets=[...])\`。
 - C++ \`members\` 会尽量同时返回头文件声明和同一 callable owner 的 \`.cpp\` out-of-line 定义，并附最近的 \`public/protected/private\` 标签、注释和少量相邻行，供直接编辑；不要为确认访问域再读整个头文件。
 - 同文件重叠或相邻范围会自动合并、去重；不要手工分页或重复请求重叠窗口。
 - 批量 \`targets\` 只接受精确目标，不接受自然语言任务描述；不确定名称时先用 \`search\` 或文件大纲。
 - 默认 \`includeRelations=false\`；只有确实需要关系轨迹时才开启。
 - 多窗口是否预检只按字符预算决定：即使总行数较多，只要渲染结果不超过 20K 字符就直接返回；超过预算的非 manifest 请求才在输出源码前预检。
 ### 4. \`node\` 模式与自动纠正
-\`codegraph_node\` 只使用以下模式：
+\`node\` 只使用以下模式：
 \`\`\`text
 # 符号源码
-codegraph_node(symbol=..., file=可选, line=可选, includeCode=true, includeRelations=false)
+node(symbol=..., file=可选, line=可选, includeCode=true, includeRelations=false)
 # 文件符号大纲
-codegraph_node(file=..., symbolsOnly=true, outlineQuery=可选, outlineLimit<=30)
+node(file=..., symbolsOnly=true, outlineQuery=可选, outlineLimit<=30)
 # 单个精确文件窗口
-codegraph_node(file=..., offset=..., limit<=500)
+node(file=..., offset=..., limit<=500)
 # 1–8 个精确目标的原生批量 implementation bundle
-codegraph_node(
+node(
   targets=[
     {symbol: <符号>, file: <可选文件>, members: [<可选成员>]},
     {file: <文件>, symbols: [<符号1>, <符号2>], texts: [<字面量1>]}
@@ -93,23 +92,23 @@ codegraph_node(
 禁止：
 - 混用 \`symbol\` 与 \`offset\`/\`limit\`；
 - 在文件模式传 \`includeCode=true\`；
-- 裸调用 \`codegraph_node(file=<文件>)\`；
+- 裸调用 \`node(file=<文件>)\`；
 - 按 \`offset\` 连续翻页读取文件。
 工具会自动处理常见参数偏差：
-- \`node\` / \`context\` 和关系工具遇到符号大小写不一致时，尝试大小写不敏感的精确纠正；仍有多个候选时保持歧义，不猜测。\`search\` 的纠错开关见第 2 节。
-- \`node\` 单文件窗口和 \`node.targets\`/\`context\` region 超过 500 行时自动截断到 500；输出仍受字符预算约束，不需要先失败再重试。
+- \`node\` 和 \`callers\` 遇到符号大小写不一致时，尝试大小写不敏感的精确纠正；仍有多个候选时保持歧义，不猜测。\`search\` 的纠错开关见第 2 节。
+- \`node\` 单文件窗口和 \`node.targets\` region 超过 500 行时自动截断到 500；输出仍受字符预算约束，不需要先失败再重试。
 - target 同时包含 \`file + text + offset + limit\` 时不再报参数冲突：显式窗口优先返回，\`text\` 只验证锚点是否位于该窗口，并在标签中报告命中/未命中。
-- \`search.query\`、\`context.symbol\` 和关系工具的 \`symbol\` 可直接接收 callable signature。
+- \`search.query\`、\`node.targets[].symbol\` 和关系工具的 \`symbol\` 可直接接收 callable signature。
 - \`search.includeCode\` 多余的首尾引号会自动纠正；\`node(file=..., outlineQuery/outlineLimit=...)\` 会自动推断 \`symbolsOnly=true\`。
 - \`node.targets\` 文件大纲支持 \`symbolsOnly\`、\`outlineQuery="a|b"\`、\`outlineQueries=["a", "b"]\` 和逐文件 \`outlineLimit\`，无需拆成多次大纲调用。
-自动截断只是防失败兜底；已知更小边界时仍应请求最小范围。多个范围或范围与符号混合时使用一次 \`node.targets\`（或等价的 \`context.targets\`）。
+自动截断只是防失败兜底；已知更小边界时仍应请求最小范围。多个范围或范围与符号混合时使用一次 \`node.targets\`。
 ### 5. 关系查询
-对可能重载/同名的符号，为 \`callers\`、\`callees\`、\`impact\` 传入 \`file\` + \`line\` 或 \`signature\`。关系工具不会聚合不同逻辑重载；仍有歧义时只返回精确候选，不执行遍历。
-对已经精确消歧的 C++ 虚函数/override，\`codegraph_callers\` 会沿索引中的 virtual-dispatch family 聚合基类声明和派生实现两端的调用方；若结果提示已扩展 dispatch family，不要再用 Grep 搜基类调用。
+对可能重载/同名的符号，为 \`callers\` 传入 \`file\` + \`line\` 或 \`signature\`。\`callers\` 会分别处理不同逻辑重载；仍有歧义时只返回精确候选，不执行遍历。
+对已经精确消歧的 C++ 虚函数/override，\`callers\` 会沿索引中的 virtual-dispatch family 聚合基类声明和派生实现两端的调用方；若结果提示已扩展 dispatch family，不要再用 Grep 搜基类调用。
 结果足以支持当前判断时立即停止，不要打开全部调用链节点，也不要用 \`grep\` 复核。
 ### 6. \`text_search\` 与原生工具回退
-- 不知道精确文件的宏、注册字符串、表名、日志文本：把多个字面量合并到一次 \`codegraph_text_search\`，\`path\` 使用最窄源码目录，不得使用仓库根目录。
-- 已知精确文件且还需要符号/范围：将 \`{file, text}\` 合并进一次 \`node.targets\`（或等价的 \`context.targets\`），不要额外调用 \`text_search\`。
+- 不知道精确文件的宏、注册字符串、表名、日志文本：把多个字面量合并到一次 \`text_search\`，\`path\` 使用最窄源码目录，不得使用仓库根目录。
+- 已知精确文件且还需要符号/范围：将 \`{file, text}\` 合并进一次 \`node.targets\`，不要额外调用 \`text_search\`。
 - 生成文件默认跳过；但当 \`path\` 精确指向单个生成文件时会自动纳入。目录级搜索生成产物时才显式传 \`includeGenerated=true\`。
 - 修改 inner-table schema 时，\`ob_inner_table_schema_def.py\` 是事实来源，生成的 \`ob_inner_table_schema.*.cpp\` 是校验目标。一次 \`node.targets\` 同时取得 definition 的精确文本区域和生成函数/尾部锚点；禁止按窗口翻页生成文件。修改 \`.py\` 后应在 \`src/share/inner_table\` 按脚本说明运行 \`python2.6 generate_inner_table_schema.py\`，再编译/测试验证；只有生成器不可用时才允许手改生成产物，并明确说明原因。
 - \`CONFIRMED_ABSENT\` 表示本次搜索范围已完整核对且无匹配；\`DECLARATION_ONLY\` 仅表示该精确 overload 没有配对的索引定义；\`RAW_MATCHES\` 已附原文命中。不要用 Grep 重复复核已有证据；若出现 \`INCONCLUSIVE\` 或 \`Scan incomplete\`，且任务仍需缺失证据，应缩窄范围补查，不得据此断言源码不存在。
@@ -128,21 +127,21 @@ codegraph_node(
 #### 唯一符号：合并 \`search → node\`
 正确：
 \`\`\`text
-codegraph_search(
+search(
   query="ObAllVirtualDtlChannel::get_row(ObVirtualChannelInfo &channel, ObNewRow *&row)",
   includeCode="if_unique"
 )
 \`\`\`
 错误：
 \`\`\`text
-codegraph_search(query="get_row")
-codegraph_node(symbol="get_row", includeCode=true)
+search(query="get_row")
+node(symbol="get_row", includeCode=true)
 \`\`\`
 原因：无论搜索是否已唯一，都固定执行第二次调用。
 #### 同一 C++ 类的多个成员：一次 member focus
 正确：
 \`\`\`text
-codegraph_node(
+node(
   targets=[{
     symbol: "ObDtlBasicChannel",
     file: "src/sql/dtl/ob_dtl_basic_channel.h",
@@ -151,11 +150,11 @@ codegraph_node(
   includeRelations=false
 )
 \`\`\`
-错误：对四个成员循环四次单目标 \`codegraph_node\`。
-#### 符号、文本锚点和编辑边界：一次混合 context
+错误：对四个成员循环四次单目标 \`node\`。
+#### 符号、文本锚点和编辑边界：一次混合批量读取
 正确：
 \`\`\`text
-codegraph_node(
+node(
   targets=[
     {symbol: "ObAllVirtualDtlChannel::get_row"},
     {symbol: "ObVirtualChannelInfo", members: ["tenant_id_", "channel_id_"]},
@@ -168,18 +167,18 @@ codegraph_node(
 错误：分别调用 \`node\`、\`text_search\`、多个重叠窗口，再用 \`Read\` 复核。
 #### 只知道陌生测试文件：先获取大纲
 \`\`\`text
-codegraph_node(
+node(
   file="unittest/sql/dtl/<候选文件>.cpp",
   symbolsOnly=true,
   outlineQuery="TEST",
   outlineLimit=30
 )
 \`\`\`
-从大纲选出测试符号后，使用带独立字段 \`"includeCode": "if_unique"\` 的 \`search\`、\`node(symbol=...)\` 或合并到 \`context\`；不得直接 \`Read\` 整个测试文件。
+从大纲选出测试符号后，使用带独立字段 \`"includeCode": "if_unique"\` 的 \`search\`、\`node(symbol=...)\` 或合并到 \`node.targets\`；不得直接 \`Read\` 整个测试文件。
 #### 修改 inner-table schema：事实来源 + 生成结果一次取齐
 正确：
 \`\`\`text
-codegraph_node(
+node(
   targets=[
     {
       file="src/share/inner_table/ob_inner_table_schema_def.py",
