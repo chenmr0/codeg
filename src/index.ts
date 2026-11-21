@@ -2984,20 +2984,20 @@ export class CodeGraph {
   /**
    * Get outgoing edges from a node
    */
-  getOutgoingEdges(nodeId: string): Edge[] {
+  getOutgoingEdges(nodeId: string, kinds?: EdgeKind[]): Edge[] {
     return this.withReadView(view => {
-      if (view !== this) return view.getOutgoingEdges(nodeId);
-      return this.queries.getOutgoingEdges(nodeId);
+      if (view !== this) return view.getOutgoingEdges(nodeId, kinds);
+      return this.queries.getOutgoingEdges(nodeId, kinds);
     });
   }
 
   /**
    * Get incoming edges to a node
    */
-  getIncomingEdges(nodeId: string): Edge[] {
+  getIncomingEdges(nodeId: string, kinds?: EdgeKind[]): Edge[] {
     return this.withReadView(view => {
-      if (view !== this) return view.getIncomingEdges(nodeId);
-      return this.queries.getIncomingEdges(nodeId);
+      if (view !== this) return view.getIncomingEdges(nodeId, kinds);
+      return this.queries.getIncomingEdges(nodeId, kinds);
     });
   }
 

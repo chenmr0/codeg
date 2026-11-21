@@ -39,8 +39,11 @@ describe('codegraph_files path normalization', () => {
     handler = new ToolHandler(cg);
   });
 
-  afterEach(() => {
-    if (cg) cg.destroy();
+  afterEach(async () => {
+    handler?.closeAll();
+    await handler?.whenIdle();
+    cg?.close();
+    await cg?.whenIdle();
     if (fs.existsSync(tempDir)) {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }

@@ -75,8 +75,11 @@ describe('codegraph_node guarded MCP file mode', () => {
     h = new ToolHandler(cg);
   });
 
-  afterEach(() => {
-    if (cg) cg.close();
+  afterEach(async () => {
+    h?.closeAll();
+    await h?.whenIdle();
+    cg?.close();
+    await cg?.whenIdle();
     fs.rmSync(dir, { recursive: true, force: true });
   });
 

@@ -2653,7 +2653,7 @@ export class ToolHandler {
             outlineLimit: target.outlineLimit,
             outlineQueries: target.outlineQueries,
             notice: '> Automatically converted bare context file target to a compact symbol outline; no source was dumped.',
-          });
+          }, resolved.file);
           const section = outlineResult.content.map((item) => item.text).join('\n');
           sectionCandidates.push({
             label: `outline \`${resolved.file.path}\``,
@@ -3705,26 +3705,17 @@ export class ToolHandler {
       requestedLimit?: number;
       notice?: string;
     } = {},
+    indexedFile?: ResolvedIndexedFile,
   ): Promise<ToolResult> {
-    const normalize = (p: string) => p.replace(/\\/g, '/').replace(/^(?:\.?\/+)+/, '').replace(/\/+$/, '');
-    // Canonicalize so an agent passing a symlink path resolves to the file's
-    // canonical (realpath-relative) path as stored. A bare basename (not
-    // root-relative) degrades to the normalized basename via realpath ENOENT,
-    // so suffix/include matching still works unchanged.
-    const wantLower = canonicalFilePath(cg.getProjectRoot(), normalize(fileArg)).toLowerCase();
-    const allFiles = cg.getFiles();
-    if (allFiles.length === 0) return this.textResult('No files indexed. Run `codegraph index` first.');
+    // Context resolves the file immediately before calling this renderer, with
+    // no intervening await. Reuse that result, not a request-wide stale list:
+    // same-generation WAL commits must remain visible to later targets.
+    const lookup = indexedFile
+      ? { file: indexedFile, candidates: [], noIndexedFiles: false }
+      : this.lookupIndexedFile(cg, fileArg);
+    const { file: resolved, candidates } = lookup;
+    if (lookup.noIndexedFiles) return this.textResult('No files indexed. Run `codegraph index` first.');
 
-    let resolved = allFiles.find((f) => f.path.toLowerCase() === wantLower);
-    let candidates: typeof allFiles = [];
-    if (!resolved) {
-      candidates = allFiles.filter((f) => f.path.toLowerCase().endsWith('/' + wantLower));
-      if (candidates.length === 1) resolved = candidates[0];
-    }
-    if (!resolved && candidates.length === 0) {
-      candidates = allFiles.filter((f) => f.path.toLowerCase().includes(wantLower));
-      if (candidates.length === 1) resolved = candidates[0];
-    }
     if (!resolved && candidates.length > 1) {
       return this.textResult(
         [`"${fileArg}" matches ${candidates.length} indexed files — pass a longer path:`, '',
@@ -4235,9 +4226,15 @@ export class ToolHandler {
       const candidateParameters = candidate ? cppParameterKey(candidate) : null;
       return Boolean(candidateParameters !== null && cppParameterKeysMatch(parameters, candidateParameters));
     };
-    const out = cg.getOutgoingEdges(node.id)
-      .filter((e) => e.kind === 'defines' && sameOverload(e.target));
-    const inc = cg.getIncomingEdges(node.id)
+    // Filter in SQLite so a popular symbol's call edges are not materialized
+    // just to find its declaration/definition pointers.
+    const out = cg.getOutgoingEdges(node.id, ['defines'])
+      .filter((e) => e.kind === 'defines' && sameOverload(e.target))
+      // Preserve the relationship-identity order for this capped summary. The
+      // filtered lookup may use source/kind instead of the identity index.
+      .sort((left, right) => Buffer.compare(Buffer.from(left.target), Buffer.from(right.target)) ||
+        (left.line ?? -1) - (right.line ?? -1) || (left.column ?? -1) - (right.column ?? -1));
+    const inc = cg.getIncomingEdges(node.id, ['defines'])
       .filter((e) => e.kind === 'defines' && sameOverload(e.source));
     const fallbackDefinition = inc.length === 0 && node.isDeclaration
       ? this.indexedDefinitionForDeclaration(cg, node)
@@ -4618,29 +4615,43 @@ export class ToolHandler {
   // Symbol resolution helpers
   // =========================================================================
 
+  /** Prefer a canonical exact path before loading the compatibility candidates. */
+  private lookupIndexedFile(
+    cg: CodeGraph,
+    fileArg: string,
+  ): { file?: ResolvedIndexedFile; candidates: ResolvedIndexedFile[]; noIndexedFiles: boolean } {
+    const normalized = fileArg.replace(/\\/g, '/').replace(/^(?:\.?\/+)+/, '').replace(/\/+$/, '');
+    // Resolve symlinks to the indexed canonical path, retaining the supplied
+    // case. If two case-sensitive paths exist, an exact path must select itself.
+    const wanted = canonicalFilePath(cg.getProjectRoot(), normalized);
+    const exact = typeof cg.getFile === 'function' ? cg.getFile(wanted) : null;
+    if (exact) return { file: exact, candidates: [], noIndexedFiles: false };
+
+    // Basenames, case corrections and partial paths retain their existing
+    // ordered fallback. Do not cache across awaits: the generation lease pins
+    // the database file, not a perpetual SQLite snapshot.
+    const files = cg.getFiles();
+    const wantedLower = wanted.toLowerCase();
+    let file = files.find((candidate) => candidate.path.toLowerCase() === wantedLower);
+    let candidates: typeof files = [];
+    if (!file) {
+      candidates = files.filter((candidate) => candidate.path.toLowerCase().endsWith('/' + wantedLower));
+      if (candidates.length === 1) file = candidates[0];
+    }
+    if (!file && candidates.length === 0) {
+      candidates = files.filter((candidate) => candidate.path.toLowerCase().includes(wantedLower));
+      if (candidates.length === 1) file = candidates[0];
+    }
+    return { file, candidates, noIndexedFiles: files.length === 0 };
+  }
+
   /** Resolve a user-supplied indexed source path without reading arbitrary disk paths. */
   private resolveIndexedFile(
     cg: CodeGraph,
     fileArg: string,
   ): { file: ResolvedIndexedFile } | { result: string } {
-    const normalize = (value: string) => value
-      .replace(/\\/g, '/')
-      .replace(/^(?:\.?\/+)+/, '')
-      .replace(/\/+$/, '');
-    const wanted = canonicalFilePath(cg.getProjectRoot(), normalize(fileArg)).toLowerCase();
-    const files = cg.getFiles();
-    if (files.length === 0) return { result: 'no files are indexed; run `codegraph index` first' };
-
-    let resolved = files.find((file) => file.path.toLowerCase() === wanted);
-    let candidates: typeof files = [];
-    if (!resolved) {
-      candidates = files.filter((file) => file.path.toLowerCase().endsWith('/' + wanted));
-      if (candidates.length === 1) resolved = candidates[0];
-    }
-    if (!resolved && candidates.length === 0) {
-      candidates = files.filter((file) => file.path.toLowerCase().includes(wanted));
-      if (candidates.length === 1) resolved = candidates[0];
-    }
+    const { file: resolved, candidates, noIndexedFiles } = this.lookupIndexedFile(cg, fileArg);
+    if (noIndexedFiles) return { result: 'no files are indexed; run `codegraph index` first' };
     if (!resolved && candidates.length > 1) {
       return {
         result: `matches ${candidates.length} indexed files; pass a longer path (${candidates.slice(0, 8).map((file) => file.path).join(', ')})`,
@@ -5116,7 +5127,7 @@ export class ToolHandler {
       if (node.isDeclaration === true) {
         add(this.indexedDefinitionForDeclaration(cg, node, cache), node);
       }
-      for (const edge of [...cg.getIncomingEdges(node.id), ...cg.getOutgoingEdges(node.id)]) {
+      for (const edge of [...cg.getIncomingEdges(node.id, ['defines']), ...cg.getOutgoingEdges(node.id, ['defines'])]) {
         if (edge.kind !== 'defines') continue;
         const otherId = edge.source === node.id ? edge.target : edge.source;
         add(cg.getNode(otherId), node);
@@ -5212,7 +5223,7 @@ export class ToolHandler {
       let sources = cache?.definitionEdgeSources.get(declaration.id);
       if (!sources) {
         sources = new Set(
-          cg.getIncomingEdges(declaration.id)
+          cg.getIncomingEdges(declaration.id, ['defines'])
             .filter((edge) => edge.kind === 'defines')
             .map((edge) => edge.source),
         );
@@ -5444,7 +5455,7 @@ export class ToolHandler {
         cppParameterKeysMatch(candidateParameters, declarationParameters);
     };
 
-    for (const edge of cg.getIncomingEdges(declaration.id)) {
+    for (const edge of cg.getIncomingEdges(declaration.id, ['defines'])) {
       if (edge.kind !== 'defines') continue;
       const candidate = cg.getNode(edge.source);
       if (candidate && sameOverload(candidate)) {
@@ -5495,7 +5506,7 @@ export class ToolHandler {
     for (const node of matches) {
       if (node.isDeclaration) continue;
       const definitionParameters = cppParameterKey(node);
-      for (const edge of cg.getOutgoingEdges(node.id)) {
+      for (const edge of cg.getOutgoingEdges(node.id, ['defines'])) {
         if (edge.kind !== 'defines' || definitionParameters === null) continue;
         const declaration = matchesById.get(edge.target);
         const declarationParameters = declaration ? cppParameterKey(declaration) : null;
