@@ -2169,6 +2169,11 @@ export class QueryBuilder {
     }
   }
 
+  /** Hosts can avoid corpus preparation for a one-shot query. */
+  protected shouldUseLikePrefilter(): boolean {
+    return true;
+  }
+
   /**
    * LIKE-based substring search for cases where FTS doesn't match
    * Useful for camelCase matching (e.g., "signIn" finds "signInWithGoogle")
@@ -2180,7 +2185,7 @@ export class QueryBuilder {
     // the LIKE patterns below to match. SQLite still evaluates wildcards,
     // filters, scoring and ties for every possible hit. A NUL can terminate
     // SQLite's pattern before a later run, so leave it entirely to SQL.
-    if (!query.includes('\0')) {
+    if (this.shouldUseLikePrefilter() && !query.includes('\0')) {
       const required = likeLiteralRuns(query);
       if (required.length) {
         const runs = this.memoizedRead('likeLiteralRuns', () => this.readLikeLiteralRuns());

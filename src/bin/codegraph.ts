@@ -1198,7 +1198,7 @@ program
       const { ToolHandler: Explore } = await import('../upstream-explore/mcp/tools');
       const graph = await openQueryGraph(CodeGraph, projectPath);
       try {
-        const result = await new Explore(createUpstreamExploreGraph(graph), {
+        const result = await new Explore(createUpstreamExploreGraph(graph, { likePrefilter: false }), {
           names: { explore: 'codegraph explore', node: 'codegraph node' },
           served: new Set(['explore', 'node']),
         }).execute('codegraph_explore', { query, maxFiles });
