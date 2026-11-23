@@ -18,7 +18,15 @@ describe('explore input and evidence contract', () => {
     handler = new ToolHandler(cg);
   });
   afterEach(() => vi.restoreAllMocks());
-  afterAll(() => { cg?.close(); if (dir) fs.rmSync(dir, { recursive: true, force: true }); vi.unstubAllEnvs(); });
+  afterAll(async () => {
+    handler?.closeAll();
+    await handler?.whenIdle();
+    await cg?.whenIdle();
+    cg?.close();
+    await cg?.whenIdle();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+  });
 
   it.each([
     'calculate apply', 'calculate\tapply\nreceive', 'demo::calculate demo::apply',
