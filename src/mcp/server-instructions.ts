@@ -29,9 +29,13 @@ const TOOL_ROUTES: Record<string, string> = {
   narrow path and several queries. The repository root is too broad. A zero-match
   identifier can recover an exact symbol. Generated directories are skipped unless
   \`includeGenerated=true\` or the path identifies one exact generated file.`,
-  callers: `- To find who calls a symbol, use \`callers\`. Narrow overloads with file + line
-  or signature. Distinct overloads are kept separate. Results include the exact
-  virtual-dispatch family and base-declaration call sites.`,
+  callers: `- To find who calls a symbol, use \`callers\`. Results are grouped by caller.
+  Select with file + line or signature. Distinct overloads are kept separate.
+  A virtual-dispatch family includes call sites attached to the base declaration.`,
+  refs: `- To list individual source positions that use one definition, use \`refs\`.
+  Select the definition with file + line or signature. Filter usage sites with
+  path. Positions are 1-based. Pass nextOffset as offset with the same filters
+  to continue.`,
   context: `- For a bundle of 1–8 exact symbols, container members, file windows, or text
   anchors, use \`context(targets=[...])\`. Overlapping ranges are merged.`,
   callees: `- To find direct calls made by a symbol, use \`callees\`. Supply file + line
@@ -49,6 +53,14 @@ export function getServerInstructions(): string {
     .filter(([name]) => listed.has(name))
     .map(([, guidance]) => guidance);
   if (routes.length === 0) return 'CodeGraph has no tools listed for this session.';
+  const hasRawEvidence = ['search', 'node', 'context', 'callers', 'callees', 'impact', 'text_search']
+    .some(name => listed.has(name));
+  const evidence = hasRawEvidence
+    ? 'Unexpected misses may include compact raw-source matches. `CONFIRMED_ABSENT` means a complete scan found no matches in scope. ' +
+      '`DECLARATION_ONLY` means no paired indexed definition. `RAW_MATCHES` supplies raw evidence. ' +
+      '`INCONCLUSIVE` or `Scan incomplete` requires a narrower scope if more evidence is needed. ' +
+      'Internal backend, coverage, and cache details are omitted.\n\n'
+    : '';
 
   return `# CodeGraph — cost-based code intelligence
 
@@ -61,13 +73,7 @@ ${routes.join('\n')}
 
 ## Evidence
 
-Unexpected misses may include compact raw-source matches. \`CONFIRMED_ABSENT\`
-means a complete scan of the requested scope found nothing. \`DECLARATION_ONLY\`
-means no paired indexed definition. \`RAW_MATCHES\` supplies raw evidence.
-\`INCONCLUSIVE\` or \`Scan incomplete\` requires a narrower scope if more evidence
-is needed. Internal backend, coverage, and cache details are omitted.
-
-Use native Read/grep/glob for unindexed or uncovered content, config/docs, edits
+${evidence}Use native Read/grep/glob for unindexed or uncovered content, config/docs, edits
 not yet synced, explicit stale results, or evidence still missing after a listed
 tool's applicable fallbacks. State the fallback reason and read only the needed
 range. Per-file stale notices name affected files. A project-wide startup refresh

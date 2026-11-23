@@ -292,7 +292,7 @@ describe('Shared MCP daemon (issue #411)', () => {
     sendMessage(second.child, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
     const toolsResp = await waitFor(() => findResponse(second.stdout, 2), 10000);
     const rawNames = toolsResp.result.tools.map((tool: { name: string }) => tool.name);
-    expect(rawNames.sort()).toEqual(['callers', 'explore', 'node', 'search', 'text_search']);
+    expect(rawNames.sort()).toEqual(['callers', 'explore', 'node', 'refs', 'search', 'text_search']);
   }, 45000);
 
   it('CODEGRAPH_NO_DAEMON=1 keeps each process independent (no socket/pidfile)', async () => {

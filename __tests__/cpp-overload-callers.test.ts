@@ -4,26 +4,47 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import CodeGraph from '../src/index';
 import {ToolHandler} from '../src/mcp/tools';
+import { getCodeGraphDir } from '../src/directory';
+import { EXTRACTION_VERSION } from '../src/extraction/extraction-version';
+import { PortableCoordinator } from '../src/sync/portable/protocol';
+import type { SqliteDatabase } from '../src/db/sqlite-adapter';
 
 const roots:string[]=[];
 const graphs:CodeGraph[]=[];
-afterEach(()=>{
-  for(const g of graphs.splice(0))g.close();
+afterEach(async()=>{
+  for (const graph of graphs.splice(0)) {
+    graph.close();
+    await graph.whenIdle();
+  }
   for(const root of roots.splice(0))fs.rmSync(root,{recursive:true,force:true});
 });
 function project(source:string,file='probe.cpp') {
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'cg-cpp-overload-'));roots.push(root);
   fs.writeFileSync(path.join(root,file),source);return root;
 }
-function calls(g:CodeGraph) {
-  return (g as any).db.db.prepare("SELECT s.name caller,t.signature target,e.line,e.col FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target WHERE e.kind='calls' AND t.name='run' ORDER BY s.name,e.line,e.col").all();
+function calls(graph: CodeGraph) {
+  return graph.getNodesByName('run').flatMap(target =>
+    graph.getIncomingEdges(target.id, ['calls']).map(edge => ({
+      caller: graph.getNode(edge.source)!.name,
+      target: target.signature,
+      line: edge.line ?? 0,
+      col: edge.column ?? 0,
+    })),
+  ).sort((left, right) => left.caller.localeCompare(right.caller) || left.line - right.line || left.col - right.col);
+}
+function withDb<T>(graph: CodeGraph, read: (db: SqliteDatabase) => T): T {
+  const pin = graph.isPortableStorage() ? graph.acquirePortableRead() : undefined;
+  try {
+    return read((pin?.graph ?? graph).getExploreQueryConnection());
+  } finally {
+    pin?.release();
+  }
 }
 function snapshot(g:CodeGraph) {
-  const db=(g as any).db.db;
-  return Object.fromEntries(['nodes','edges','unresolved_refs','files'].map(table=>[table,
+  return withDb(g, db => Object.fromEntries(['nodes','edges','unresolved_refs','files'].map(table=>[table,
     db.prepare(`SELECT * FROM ${table}`).all().map((row:any)=>Object.fromEntries(Object.keys(row).sort()
       .filter(k=>!['updated_at','modified_at','indexed_at'].includes(k)&&!(['edges','unresolved_refs'].includes(table)&&k==='id'))
-      .map(k=>[k,row[k]]))).sort((a:any,b:any)=>JSON.stringify(a).localeCompare(JSON.stringify(b)))]));
+      .map(k=>[k,row[k]]))).sort((a:any,b:any)=>JSON.stringify(a).localeCompare(JSON.stringify(b)))])));
 }
 const owners='struct C {int f(int);};\nstruct D {int f(int);};\n'
   +'#define MAKE() int run(int (C::*p)(int)) {return 1;} int run(int (D::*p)(int)) {return 2;}\nMAKE()\n'
@@ -56,11 +77,11 @@ it.each([['owners',owners],['free',free]])('preserves correct calls and exact MC
       const expected=node.signature?.includes('C::*')?'caller_c':source===owners?'caller_d':'caller_free';
       expect(calls(g).filter((e:any)=>e.target===node.signature).map((e:any)=>e.caller)).toEqual([expected]);
       const output=JSON.stringify(await new ToolHandler(g).execute('callers',{symbol:'run',signature:node.signature}));
-      expect(output).toContain(`- ${expected} (function)`);expect(output).not.toContain('No callers found');
-      for(const other of ['caller_c','caller_d','caller_free'].filter(n=>n!==expected))expect(output).not.toContain(`- ${other} (function)`);
+      expect(output).toContain('calls in `' + expected + '`');expect(output).not.toContain('No callers found');
+      for(const other of ['caller_c','caller_d','caller_free'].filter(n=>n!==expected))expect(output).not.toContain('calls in `' + other + '`');
     }
   };
-  await verify();g.close();graphs.pop();g=CodeGraph.openSync(root);graphs.push(g);await verify();
+  await verify();g.close();await g.whenIdle();graphs.pop();g=CodeGraph.openSync(root);graphs.push(g);await verify();
   expect((await g.sync()).filesModified).toBe(0);
   fs.appendFileSync(path.join(root,'probe.cpp'),'\nint unrelated(){return 0;}\n');
   expect((await g.sync({paths:['probe.cpp']})).filesErrored).toBe(0);await verify();
@@ -76,7 +97,7 @@ it.each([
   const source=owners.replace(/int caller_c\(\).*\nint caller_d\(\).*\n/,caller+'\n');
   const g=CodeGraph.initSync(project(source));graphs.push(g);await g.indexAll();
   expect(calls(g)).toEqual([]);
-  const unresolved=(g as any).db.db.prepare("SELECT reference_name FROM unresolved_refs WHERE reference_name='run' AND reference_kind='calls'").all();
+  const unresolved=withDb(g, db => db.prepare("SELECT reference_name FROM unresolved_refs WHERE reference_name='run' AND reference_kind='calls'").all());
   expect(unresolved).toHaveLength(1);
 });
 
@@ -129,14 +150,34 @@ it('rebuilds persisted v31 wrong call targets even when the source is unchanged'
   const caller=g.getNodesByName('caller_free')[0]!;
   // Persist the v31 failure without requiring a historical engine in CI. The
   // independent acceptance script also generates these databases with real v31.
-  (g as any).db.db.prepare("UPDATE edges SET target=? WHERE source=? AND kind='calls'").run(wrong.id,caller.id);
-  (g as any).queries.setMetadata('indexed_with_extraction_version','31');
-  g.close();graphs.pop();g=CodeGraph.openSync(root);graphs.push(g);
+  const coordinator = g.isPortableStorage() ? new PortableCoordinator(getCodeGraphDir(root)) : undefined;
+  g.close();await g.whenIdle();graphs.pop();
+  const writer = coordinator?.acquireWriter();
+  try {
+    const raw = coordinator ? CodeGraph.openPortableRaw(root, coordinator.active, false) : CodeGraph.openSync(root);
+    try {
+      const db = raw.getExploreQueryConnection();
+      db.transaction(() => {
+        const edge = db.prepare(`UPDATE edges SET target=? WHERE source=? AND kind='calls'
+          AND target IN (SELECT id FROM nodes WHERE name='run')`).run(wrong.id, caller.id);
+        const stamp = db.prepare("UPDATE project_metadata SET value='31' WHERE key='indexed_with_extraction_version'").run();
+        expect(edge.changes).toBe(1);
+        expect(stamp.changes).toBe(1);
+      })();
+    } finally {
+      raw.close();
+      await raw.whenIdle();
+    }
+  } finally {
+    writer?.release();
+  }
+  g=CodeGraph.openSync(root);graphs.push(g);
   expect(g.isIndexStale()).toBe(true);
-  expect((await g.sync()).filesModified).toBe(0);
   expect(g.getIndexBuildInfo().extractionVersion).toBe(31);
   expect(calls(g).filter((e:any)=>e.caller==='caller_free').map((e:any)=>e.target)).toEqual([wrong.signature]);
-  const rebuilt=await g.indexAll();expect(rebuilt.complete).toBe(true);expect(rebuilt.errors).toEqual([]);
+  const rebuilt = await g.sync();
+  expect(rebuilt).toMatchObject({ complete: true, filesModified: 1, errors: [] });
+  expect(g.getIndexBuildInfo().extractionVersion).toBe(EXTRACTION_VERSION);
   expect(g.isIndexStale()).toBe(false);
   expect(calls(g).filter((e:any)=>e.caller==='caller_free').map((e:any)=>e.target)).toEqual(['int run(int (*p)(int))']);
   const fresh=CodeGraph.initSync(project(free));graphs.push(fresh);await fresh.indexAll();expect(snapshot(g)).toEqual(snapshot(fresh));

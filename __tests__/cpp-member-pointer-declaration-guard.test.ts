@@ -26,7 +26,7 @@ for(const [label,types,c,h] of variants){
   const calls=(g as any).db.db.prepare("SELECT t.signature FROM edges e JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target WHERE e.kind='calls' AND s.name='caller' AND t.name='run'").all();
   // Namespace-internal macro overload lookup is also unresolved in the baseline.
   expect(calls).toEqual(label==='namespace-internal'?[]:[{signature}]);
-  expect(JSON.stringify(await new ToolHandler(g).execute('callers',{symbol:'run',signature}))).toContain(label==='namespace-internal'?'No callers found':'- caller (function)');
+  expect(JSON.stringify(await new ToolHandler(g).execute('callers',{symbol:'run',signature}))).toContain(label==='namespace-internal'?'No callers found':'calls in `caller`');
  }
  it(`${label}: rejects the owner pseudo-variable and preserves callers through sync and fresh`,async()=>{
   const root=project(source);let g=open(root);expect((await g.indexAll()).complete).toBe(true);await verify(g);

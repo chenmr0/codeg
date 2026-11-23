@@ -227,6 +227,28 @@ export interface DirectRelationshipGroup {
   edges: Edge[];
 }
 
+/** An indexed source occurrence for one resolved symbol. */
+export interface ReferenceSite {
+  filePath: string;
+  /** One-based source line and zero-based indexed expression column, when known. */
+  line: number;
+  column: number | null;
+  kind: EdgeKind;
+  sourceQualifiedName: string;
+}
+
+export interface ReferenceSiteOptions {
+  /** Normalized project-relative file or directory containing the reference. */
+  path?: string;
+  offset: number;
+  limit: number;
+}
+
+export interface ReferenceSitePage {
+  sites: ReferenceSite[];
+  hasMore: boolean;
+}
+
 /**
  * Metadata about a tracked file
  */

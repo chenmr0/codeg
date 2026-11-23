@@ -29,6 +29,8 @@ import {
   RelationshipDirection,
   EdgeKind,
   DirectRelationshipGroup,
+  ReferenceSiteOptions,
+  ReferenceSitePage,
 } from './types';
 import { DatabaseConnection, DatabaseOpenError } from './db';
 import { createDatabase } from './db/sqlite-adapter';
@@ -2998,6 +3000,14 @@ export class CodeGraph {
     return this.withReadView(view => {
       if (view !== this) return view.getIncomingEdges(nodeId, kinds);
       return this.queries.getIncomingEdges(nodeId, kinds);
+    });
+  }
+
+  /** Get one stable page of indexed use sites for a resolved definition. */
+  getReferenceSites(targetIds: string[], options: ReferenceSiteOptions): ReferenceSitePage {
+    return this.withReadView(view => {
+      if (view !== this) return view.getReferenceSites(targetIds, options);
+      return this.queries.getReferenceSites(targetIds, options);
     });
   }
 

@@ -34,7 +34,7 @@ async function verify(g:CodeGraph,expected:string|null){
   expect(g.getNodesByName('run')).toHaveLength(2);
   for(const node of g.getNodesByName('run')){
     const output=JSON.stringify(await new ToolHandler(g).execute('callers',{symbol:'run',signature:node.signature}));
-    expect(output).toContain(node.signature===expected?'- caller (function)':'No callers found');
+    expect(output).toContain(node.signature===expected?'calls in `caller`':'No callers found');
   }
   expect(raw(g).prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   expect(raw(g).prepare('PRAGMA quick_check').get().quick_check).toBe('ok');

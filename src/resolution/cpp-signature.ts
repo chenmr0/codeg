@@ -53,6 +53,10 @@ function cppParameterTokens(value: string): string[] {
  * remain distinct.
  */
 export function cppParameterKey(node: Pick<Node, 'name' | 'signature'>): string | null {
+  return callableKey(node, false);
+}
+
+function callableKey(node: Pick<Node, 'name' | 'signature'>, includeMemberQualifiers: boolean): string | null {
   const signature = node.signature?.trim();
   if (!signature) return null;
   let nameAt = -1;
@@ -127,7 +131,19 @@ export function cppParameterKey(node: Pick<Node, 'name' | 'signature'>): string 
       params.push(cppParameterTokens(param).join(' '));
     }
   }
-  return params.join(' , ');
+  const key = params.join(' , ');
+  if (!includeMemberQualifiers) return key;
+  // Member cv/ref qualifiers precede noexcept, virt-specifiers and a trailing
+  // return type. Ignore those latter parts, which do not distinguish overloads.
+  const suffix = signature.slice(close + 1).match(/^\s*((?:(?:const\b|volatile\b|&&?)\s*)+)/)?.[1];
+  if (!suffix) return key;
+  const qualifiers = suffix.match(/const\b|volatile\b|&&?/g)!;
+  return key + ' ) ' + qualifiers.sort().join(' ');
+}
+
+/** Full query-time overload identity, including cv/ref qualifiers on the receiver. */
+export function cppOverloadKey(node: Pick<Node, 'name' | 'signature'>): string | null {
+  return callableKey(node, true);
 }
 
 /**
@@ -169,11 +185,12 @@ export function cppParameterKeysMatch(left: string, right: string): boolean {
 export function cppCallableOwnersMatch(
   left: Pick<Node, 'qualifiedName'>,
   right: Pick<Node, 'qualifiedName'>,
+  caseSensitive = false,
 ): boolean {
   const ownerParts = (qualifiedName: string): string[] => {
     const parts = qualifiedName.replace(/\./g, '::').split('::').filter(Boolean);
     parts.pop();
-    return parts.map((part) => part.toLowerCase());
+    return caseSensitive ? parts : parts.map((part) => part.toLowerCase());
   };
   const leftOwner = ownerParts(left.qualifiedName);
   const rightOwner = ownerParts(right.qualifiedName);

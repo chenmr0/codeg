@@ -3,6 +3,7 @@ import { GraphTraverser } from '../src/graph/traversal';
 import type { QueryBuilder } from '../src/db/queries';
 import type { Edge, Node } from '../src/types';
 import {
+  formatCallerSites,
   formatDefinitionLocation,
   formatRelationshipSites,
   mergeDirectRelationshipGroups,
@@ -57,6 +58,29 @@ describe('direct relationship groups', () => {
 });
 
 describe('relationship output', () => {
+  it('formats caller sites with the qualified symbol and distinguishes recorded positions from synthetic evidence', () => {
+    const caller = { ...node('send', 'src/channel.cpp', 315, 351), kind: 'method' as const, qualifiedName: 'dtl::Channel::send' };
+    const sites: RelationshipSite[] = [
+      { kind: 'calls', filePath: caller.filePath, line: 343, column: 33 },
+      { kind: 'references', filePath: caller.filePath, line: 344 },
+      { kind: 'imports', filePath: caller.filePath, line: 345, column: 0 },
+      { kind: 'calls', filePath: caller.filePath, provenance: 'heuristic',
+        metadata: { synthesizedBy: 'callback', registeredAt: 'src/wiring.cpp:42' } },
+      { kind: 'calls', filePath: caller.filePath },
+    ];
+    const result = formatCallerSites({ node: caller, sites }, 5);
+    expect(result.omitted).toBe(0);
+    expect(result.lines).toContain('- `src/channel.cpp:343:34` — calls in `dtl::Channel::send`（调用方范围 315–351 行）');
+    expect(result.lines).toContain('- `src/channel.cpp:344` — references in `dtl::Channel::send`（调用方范围 315–351 行）');
+    expect(result.lines).toContain('- `src/channel.cpp:345:1` — imports in `dtl::Channel::send`（调用方范围 315–351 行）');
+    const synthetic = result.lines.find(line => line.includes('synthetic (callback)'));
+    expect(synthetic).toContain('src/wiring.cpp:42');
+    expect(synthetic).not.toContain('calls in');
+    const unknown = result.lines.find(line => line.includes('location unavailable'));
+    expect(unknown).toContain('src/channel.cpp');
+    expect(unknown).not.toContain('`src/channel.cpp:315`');
+  });
+
   it('labels real relationship kinds and never disguises a missing synthetic site as a definition', () => {
     const sites: RelationshipSite[] = [
       { kind: 'calls', filePath: 'src/caller.ts', line: 12 },

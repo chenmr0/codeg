@@ -19,6 +19,9 @@ import {
   GraphStats,
   SearchOptions,
   SearchResult,
+  ReferenceSite,
+  ReferenceSiteOptions,
+  ReferenceSitePage,
 } from '../types';
 import { safeJsonParse } from '../utils';
 import {
@@ -2279,6 +2282,57 @@ export class QueryBuilder {
     }
     const rows = this.stmts.getEdgesByTarget.all(targetId) as EdgeRow[];
     return rows.map(rowToEdge);
+  }
+
+  /** Locate direct uses of the selected definition and its paired declarations. */
+  getReferenceSites(targetIds: string[], options: ReferenceSiteOptions): ReferenceSitePage {
+    const { offset, limit, path: scope } = options;
+    if (!Number.isSafeInteger(offset) || offset < 0 ||
+        !Number.isSafeInteger(limit) || limit < 1 || limit >= Number.MAX_SAFE_INTEGER) {
+      throw new RangeError('Reference pagination requires a nonnegative offset and a positive limit');
+    }
+    if (targetIds.length === 0) return { sites: [], hasMore: false };
+
+    // Each selected edge already supplies its source node, so compare its path
+    // literally. SQL wildcard characters in file or directory names stay literal.
+    const params: (string | number)[] = [JSON.stringify(targetIds)];
+    let pathFilter = '';
+    if (scope && scope !== '.') {
+      pathFilter = 'AND (src.file_path = ? OR instr(src.file_path, ?) = 1)';
+      params.push(scope, scope + '/');
+    }
+    params.push(limit + 1, offset);
+
+    // One source occurrence can have edges to both a declaration and its
+    // definition, or parallel generic and specific edges. Pick one actual edge
+    // deterministically before pagination. Synthetic dispatch links do not
+    // describe occurrences, even when they carry a representative source line.
+    const rows = this.db.prepare(`WITH occurrences AS (
+      SELECT src.file_path AS filePath, e.line, e.col AS column, e.kind,
+             src.qualified_name AS sourceQualifiedName,
+             row_number() OVER (
+               PARTITION BY src.file_path, e.line, e.col
+               ORDER BY (e.kind = 'references'), src.end_line - src.start_line, e.kind, src.id, e.id
+             ) AS occurrence
+        FROM edges e
+        JOIN nodes src ON src.id = e.source
+        JOIN nodes target ON target.id = e.target
+       WHERE e.target IN (SELECT value FROM json_each(?))
+         AND e.kind IN ('calls', 'references', 'imports', 'instantiates', 'decorates')
+         AND e.line > 0 AND e.provenance IS NOT 'heuristic'
+         -- Framework dispatch and fuzzy name fallback can point at inferred targets.
+         AND coalesce(CASE WHEN json_valid(e.metadata)
+                           THEN json_extract(e.metadata, '$.resolvedBy') END, '') NOT IN ('framework', 'fuzzy')
+         -- A generic file-to-file dependency may record only a placeholder location.
+         AND NOT (e.kind = 'references' AND src.kind = 'file' AND target.kind = 'file')
+         ${pathFilter}
+    )
+    SELECT filePath, line, column, kind, sourceQualifiedName FROM occurrences
+     WHERE occurrence = 1 ORDER BY filePath, line, column LIMIT ? OFFSET ?`)
+      .all(...params) as ReferenceSite[];
+    const hasMore = rows.length > limit;
+    if (hasMore) rows.pop();
+    return { sites: rows, hasMore };
   }
 
   /**

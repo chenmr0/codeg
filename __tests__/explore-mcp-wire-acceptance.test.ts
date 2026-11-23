@@ -85,10 +85,11 @@ it('explores symbols and source files over the CLI and MCP without cross-session
     const rpc = client(root);
     const instructions = await rpc.initialize();
     expect(instructions).toContain('`callers`');
+    expect(instructions).toContain('`refs`');
     expect(instructions).not.toContain('`impact`');
     const listed = await rpc.request('tools/list', {});
     expect(listed.tools.map((tool: { name: string }) => tool.name).sort())
-      .toEqual(['callers', 'explore', 'node', 'search', 'text_search']);
+      .toEqual(['callers', 'explore', 'node', 'refs', 'search', 'text_search']);
     const explore = listed.tools.find((tool: any) => tool.name === 'explore');
     expect(explore.inputSchema.required).toContain('query');
     expect(explore.inputSchema.properties.query.type).toBe('string');
@@ -104,7 +105,7 @@ it('explores symbols and source files over the CLI and MCP without cross-session
   }
 }, 90000);
 
-it('serves callers by default and executes all five optional tools when selected', async () => {
+it('serves callers and refs by default and executes the five optional tools when selected', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-optional-tools-')); roots.push(root);
   fs.writeFileSync(path.join(root, 'flow.cpp'), [
     'int leaf() { return 42; }',
@@ -118,7 +119,10 @@ it('serves callers by default and executes all five optional tools when selected
   const leaf = { symbol: 'leaf', file: 'flow.cpp', line: 1 };
   const callers = await defaults.request('tools/call', { name: 'callers', arguments: leaf });
   expect(callers.isError, JSON.stringify(callers)).not.toBe(true);
-  expect(callers.content[0].text).toContain('- entry (function)');
+  expect(callers.content[0].text).toContain('- `flow.cpp:2:22` — calls in `entry`（调用方范围 2 行）');
+  const refs = await defaults.request('tools/call', { name: 'refs', arguments: leaf });
+  expect(refs.isError, JSON.stringify(refs)).not.toBe(true);
+  expect(refs.content[0].text).toContain('flow.cpp:2:22');
 
   const requests = [
     { name: 'callees', arguments: { symbol: 'entry' }, expected: 'leaf' },
@@ -132,6 +136,7 @@ it('serves callers by default and executes all five optional tools when selected
   const instructions = await rpc.initialize();
   expect(instructions).toContain('`impact`');
   expect(instructions).not.toContain('`callers`');
+  expect(instructions).not.toContain('`refs`');
   const listed = await rpc.request('tools/list', {});
   expect(listed.tools.map((tool: { name: string }) => tool.name).sort()).toEqual(names);
   for (const { name, arguments: args, expected } of requests) {
@@ -139,6 +144,31 @@ it('serves callers by default and executes all five optional tools when selected
     expect(result.isError, JSON.stringify(result)).not.toBe(true);
     expect(result.content.map((item: { text?: string }) => item.text).join('\n')).toContain(expected);
   }
+}, 30000);
+
+it('selects each C++ overload over MCP and reports the indexed call sites', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-overloaded-callers-')); roots.push(root);
+  fs.writeFileSync(path.join(root, 'probe.cpp'), [
+    'int leaf() { return 0; }',
+    'int leaf(int value) { return value; }',
+    'int leaf_zero() { return leaf(); }',
+    'int leaf_one() { return leaf(1); }',
+    'int both() { return leaf() + leaf(2); }',
+  ].join('\n') + '\n');
+  const graph = CodeGraph.initSync(root);
+  try { expect((await graph.indexAll()).complete).toBe(true); } finally { graph.close(); await graph.whenIdle(); }
+
+  const rpc = client(root);
+  await rpc.initialize();
+  const names: string[] = [];
+  for (const signature of ['leaf()', 'leaf(int value)']) {
+    const result = await rpc.request('tools/call', { name: 'callers', arguments: { symbol: 'leaf', signature } });
+    expect(result.isError, JSON.stringify(result)).not.toBe(true);
+    const text: string = result.content[0].text;
+    expect(text).toContain(signature);
+    names.push(...Array.from(text.matchAll(/ — calls in `([^`]+)`/g), match => match[1]!));
+  }
+  expect(names.sort()).toEqual(['both', 'both', 'leaf_one', 'leaf_zero']);
 }, 30000);
 
 it.each(['explore', 'explore,node'])('makes the rendered follow-up executable over MCP (%s), without rewriting source', async toolNames => {

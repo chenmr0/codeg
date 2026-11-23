@@ -39,7 +39,7 @@ async function verify(g:CodeGraph,f:Fixture){
   const nodes=g.getNodesByName('run');expect(nodes).toHaveLength(2);
   for(const node of nodes){
     const response=JSON.stringify(await new ToolHandler(g).execute('callers',{symbol:node.qualifiedName,signature:node.signature}));
-    if(node.signature===f.expected)expect(response).toContain('- caller (function)');
+    if(node.signature===f.expected)expect(response).toContain('calls in `caller`');
     else expect(response).toContain('No callers found');
   }
   const unresolved=(g as any).db.db.prepare("SELECT reference_name FROM unresolved_refs WHERE reference_name='run' AND reference_kind='calls'").all();

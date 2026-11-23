@@ -7,6 +7,12 @@ import { MCPSession } from '../src/mcp/session';
 import { ErrorCodes, StdioTransport } from '../src/mcp/transport';
 import { getStaticTools, tools } from '../src/mcp/tools';
 
+// Match recommendations and call examples, including host-prefixed names,
+// without mistaking ordinary words such as "files" or "context" for tools.
+const mentionsTool = (name: string) =>
+  new RegExp('`' + name + '\\b|\\b' + name + '\\(|\\b(?:mcp__codegraph__(?:codegraph_)?|codegraph_)' + name + '\\b');
+const hiddenByDefault = ['context', 'callees', 'impact', 'files', 'status'];
+
 describe('MCP codegraph_node context-budget guidance', () => {
   afterEach(() => vi.unstubAllEnvs());
 
@@ -82,8 +88,11 @@ describe('MCP codegraph_node context-budget guidance', () => {
   it('keeps server instructions aligned with runtime guards', () => {
     const instructions = getServerInstructions();
     expect(Buffer.byteLength(instructions, 'utf8')).toBeLessThan(5_000);
-    for (const tool of ['context', 'callees', 'impact', 'files', 'status']) {
-      expect(instructions).not.toMatch(new RegExp('`' + tool + '\\b'));
+    expect(instructions).toMatch(mentionsTool('refs'));
+    expect(instructions).toContain('nextOffset');
+    for (const tool of hiddenByDefault) {
+      expect(instructions).not.toMatch(mentionsTool(tool));
+      expect(JSON.stringify(getStaticTools())).not.toMatch(mentionsTool(tool));
     }
     expect(instructions).toMatch(/exact file[^]*line[^]*node\(file=/i);
     expect(instructions).not.toContain('use the host Read tool');
@@ -117,15 +126,23 @@ describe('MCP codegraph_node context-budget guidance', () => {
     for (const tool of tools) {
       vi.stubEnv('CODEGRAPH_MCP_TOOLS', tool.name);
       const instructions = getServerInstructions();
+      const schemas = JSON.stringify(getStaticTools());
       for (const { name } of tools) {
-        const mention = new RegExp('`' + name + '\\b');
-        expect(mention.test(instructions), name).toBe(name === tool.name);
+        expect(mentionsTool(name).test(instructions), name).toBe(name === tool.name);
+        if (name !== tool.name) expect(schemas).not.toMatch(mentionsTool(name));
       }
     }
     vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'explore,node');
     vi.stubEnv('CODEGRAPH_ENABLE_EXPLORE', '0');
     expect(getServerInstructions()).not.toContain('`explore`');
     expect(getServerInstructions()).toContain('`node(');
+  });
+
+  it('keeps raw text fallback guidance out of a refs-only handshake', () => {
+    vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'refs');
+    const instructions = getServerInstructions();
+    expect(instructions).toMatch(mentionsTool('refs'));
+    expect(instructions).not.toMatch(/RAW_MATCHES|CONFIRMED_ABSENT/);
   });
 
   it('keeps the reviewed Chinese exploration protocol with the advertised short tool names', () => {
@@ -137,8 +154,9 @@ describe('MCP codegraph_node context-budget guidance', () => {
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('最小充分上下文');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('symbolsOnly=true');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('limit<=500');
-    for (const tool of ['context', 'callees', 'impact', 'files', 'status']) {
-      expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toMatch(new RegExp('`' + tool + '\\b'));
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toMatch(mentionsTool('refs'));
+    for (const tool of hiddenByDefault) {
+      expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toMatch(mentionsTool(tool));
     }
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('"includeCode": "if_unique"');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('实现源码和紧凑的声明位置指针');
@@ -167,6 +185,7 @@ describe('MCP codegraph_node context-budget guidance', () => {
   it('auto-allows the optimized batch tools for Claude-compatible clients', () => {
     const permissions = getCodeGraphPermissions();
     expect(permissions).toContain('mcp__codegraph__context');
+    expect(permissions).toContain('mcp__codegraph__refs');
     expect(permissions).toContain('mcp__codegraph__text_search');
     expect(permissions).toContain('mcp__codegraph__explore');
     expect(permissions.some((permission) => permission.startsWith('mcp__codegraph__codegraph_'))).toBe(false);

@@ -120,28 +120,30 @@ interface SiteDisplay {
   value: string;
 }
 
-function displaySite(site: RelationshipSite): SiteDisplay {
+function siteLocation(site: RelationshipSite): string | undefined {
+  return site.line && site.line > 0 ? `${site.filePath}:${site.line}` : undefined;
+}
+
+function describeSyntheticSite(site: RelationshipSite, location: string | undefined): SiteDisplay | undefined {
   const synthesizedBy = typeof site.metadata?.synthesizedBy === 'string'
     ? site.metadata.synthesizedBy
     : undefined;
+  if (site.provenance !== 'heuristic' && synthesizedBy === undefined) return undefined;
   const registeredAt = typeof site.metadata?.registeredAt === 'string'
     ? site.metadata.registeredAt
     : undefined;
-  const synthetic = site.provenance === 'heuristic' || synthesizedBy !== undefined;
-  const location = site.line && site.line > 0 ? `${site.filePath}:${site.line}` : undefined;
-
-  if (synthetic) {
-    const suffix = synthesizedBy ? ` (${synthesizedBy})` : '';
-    if (location) {
-      const registration = registeredAt && registeredAt !== location
-        ? `; metadata location ${registeredAt}`
-        : '';
-      return { label: `synthetic${suffix}`, value: `${location}${registration}` };
-    }
-    if (registeredAt) return { label: `synthetic${suffix}`, value: `metadata location ${registeredAt}` };
-    return { label: `synthetic${suffix}`, value: 'location unavailable' };
+  const label = synthesizedBy ? `synthetic (${synthesizedBy})` : 'synthetic';
+  if (location) {
+    const registration = registeredAt && registeredAt !== location ? `; metadata location ${registeredAt}` : '';
+    return { label, value: location + registration };
   }
+  return { label, value: registeredAt ? `metadata location ${registeredAt}` : 'location unavailable' };
+}
 
+function displaySite(site: RelationshipSite): SiteDisplay {
+  const location = siteLocation(site);
+  const synthetic = describeSyntheticSite(site, location);
+  if (synthetic) return synthetic;
   const labels: Partial<Record<EdgeKind, string>> = {
     calls: 'call',
     references: 'reference',
@@ -151,6 +153,27 @@ function displaySite(site: RelationshipSite): SiteDisplay {
     label: labels[site.kind] ?? site.kind,
     value: location ?? 'location unavailable',
   };
+}
+
+/** Render each MCP caller occurrence on its own line, retaining its enclosing symbol. */
+export function formatCallerSites(group: RelatedSymbolRelationships, maxSites: number): FormattedRelationshipSites {
+  const { node, sites } = group;
+  const shown = [...sites].sort(siteOrder).slice(0, Math.max(0, maxSites));
+  const end = Math.max(node.startLine, node.endLine ?? node.startLine);
+  const range = end === node.startLine ? String(end) : `${node.startLine}–${end}`;
+  const name = node.qualifiedName || node.name;
+  const lines = shown.map(site => {
+    const location = siteLocation(site);
+    const synthetic = describeSyntheticSite(site, location);
+    // A registration may be in a different file, or there may be no recorded site at all.
+    const rangePath = location && !synthetic && site.filePath === node.filePath ? '' : `${node.filePath}:`;
+    const caller = `\`${name}\`（调用方范围 ${rangePath}${range} 行）`;
+    if (synthetic) return `- ${synthetic.label}: ${synthetic.value} — ${caller}`;
+    const column = site.column != null && site.column >= 0 ? `:${site.column + 1}` : '';
+    const position = location ? `\`${location}${column}\`` : 'location unavailable';
+    return `- ${position} — ${site.kind} in ${caller}`;
+  });
+  return { lines, omitted: sites.length - shown.length };
 }
 
 /** Format a bounded, explicitly-truncated human-readable site summary. */

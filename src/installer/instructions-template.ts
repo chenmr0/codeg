@@ -19,7 +19,7 @@ export const CODEGRAPH_INSTRUCTIONS_BLOCK = `${CODEGRAPH_SECTION_START}
 - 已知精确符号和位置：\`node(symbol=<符号>, file=<可选文件>, line=<可选行>, includeCode=true, includeRelations=false)\`。
 - 已知精确文件和行号，只需附近源码：\`node(file=<文件>, offset=<起始行>, limit=<必要行数，最多500>)\`；无需先查目录、大纲或符号。
 - 已知 1–8 个精确实现目标：优先一次 \`node(targets=[...])\` 原生批量。不要循环单目标 \`node\`。
-- 查某个符号的直接调用方时使用 \`callers\`。查看某段实现向下调用的流程时，可用 \`explore\` 跟踪已知符号。
+- 查直接调用方用 \`callers\`，逐条查某个定义的使用位置用 \`refs\`。查看某段实现向下调用的流程时，可用 \`explore\` 跟踪已知符号。
 已知符号、签名、文本锚点或精确文件范围时直接从对应入口开始，不需要先查目录或大纲。
 ### 2. \`search(includeCode="if_unique")\`
 \`\`\`text
@@ -103,6 +103,8 @@ node(
 - \`node.targets\` 文件大纲支持 \`symbolsOnly\`、\`outlineQuery="a|b"\`、\`outlineQueries=["a", "b"]\` 和逐文件 \`outlineLimit\`，无需拆成多次大纲调用。
 自动截断只是防失败兜底；已知更小边界时仍应请求最小范围。多个范围或范围与符号混合时使用一次 \`node.targets\`。
 ### 5. 关系查询
+\`callers\` 按调用方汇总结果，每个调用方最多展示五个位置。
+\`refs\` 用 \`file\` 和 \`line\` 或 \`signature\` 选定重载，按 \`path\` 筛选引用所在的文件或目录。要继续翻页，将返回的 \`nextOffset\` 作为下一次的 \`offset\`，其余条件保持一致。
 对可能重载/同名的符号，为 \`callers\` 传入 \`file\` + \`line\` 或 \`signature\`。\`callers\` 会分别处理不同逻辑重载；仍有歧义时只返回精确候选，不执行遍历。
 对已经精确消歧的 C++ 虚函数/override，\`callers\` 会沿索引中的 virtual-dispatch family 聚合基类声明和派生实现两端的调用方；若结果提示已扩展 dispatch family，不要再用 Grep 搜基类调用。
 结果足以支持当前判断时立即停止，不要打开全部调用链节点，也不要用 \`grep\` 复核。

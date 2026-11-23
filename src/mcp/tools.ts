@@ -31,6 +31,7 @@ import {
 import type { PendingFile } from '../sync';
 import type { Node, Edge, SearchResult, Subgraph, NodeKind } from '../types';
 import { NODE_KINDS } from '../types';
+import { canonicalQualifiedName } from '../search/symbol-match';
 import {
   comparePathSimilarity,
   comparePathSimilarityScores,
@@ -49,10 +50,10 @@ import { clamp, validatePathWithinRoot, validateProjectPath, CONFIG_LEAF_LANGUAG
 import { isGeneratedFile } from '../extraction/generated-detection';
 import {
   cppCallableOwnersMatch,
-  cppParameterKey,
+  cppOverloadKey,
   cppParameterKeysMatch,
 } from '../resolution/cpp-signature';
-import { resolve as resolvePath, join as joinPath } from 'path';
+import { resolve as resolvePath, join as joinPath, posix } from 'path';
 import {
   boundNumberedSource,
   CONTAINER_NODE_KINDS,
@@ -67,6 +68,7 @@ import {
   type RawEvidenceSpec,
 } from './raw-source-evidence';
 import {
+  formatCallerSites,
   formatDefinitionLocation,
   formatRelationshipSites,
   mergeDirectRelationshipGroups,
@@ -174,7 +176,7 @@ function parseCallableLookup(value: string): { symbol: string; signature?: strin
   if (open <= 0 || close < open) return { symbol: value };
 
   const suffix = value.slice(close + 1).trim();
-  const callableSuffix = /^(?:(?:const|volatile|override|final|noexcept(?:\s*\([^)]*\))?|=\s*(?:0|default|delete))\s*)*;?$/;
+  const callableSuffix = /^(?:(?:const|volatile|&&?|override|final|noexcept(?:\s*\([^)]*\))?|=\s*(?:0|default|delete))\s*)*;?$/;
   if (!callableSuffix.test(suffix)) return { symbol: value };
 
   const prefix = value.slice(0, open).trim();
@@ -367,7 +369,7 @@ interface RelationshipOverloadCache {
   parameterKeys: Map<string, string | null>;
   definitionsByDeclaration: Map<string, Node | null>;
   candidatesByName: Map<string, Node[]>;
-  definitionEdgeSources: Map<string, Set<string>>;
+  remainingFallbackComparisons: number;
 }
 
 interface ContextSymbolTarget {
@@ -435,6 +437,8 @@ interface FormattedNodeDetails {
   sourceTruncated: boolean;
 }
 
+type RelationshipTool = 'callers' | 'callees' | 'impact' | 'refs';
+
 type RelationshipTargetResolution =
   | { target: ResolvedRelationshipTarget }
   | { result: ToolResult };
@@ -445,6 +449,26 @@ type RelationshipTargetResolution =
 const projectPathProperty: PropertySchema = {
   type: 'string',
   description: 'Path to a different project with .codegraph/ initialized. If omitted, uses current project. Use this to query other codebases.',
+};
+
+const relationshipTargetProperties: Record<string, PropertySchema> = {
+  symbol: {
+    type: 'string',
+    description: 'Exact symbol name, optionally including a callable signature such as `push(Buffer *buffer)`.',
+  },
+  file: {
+    type: 'string',
+    description: 'Optional path/basename that must contain the intended symbol.',
+  },
+  line: {
+    type: 'number',
+    description: 'Optional 1-based line that must fall inside the intended symbol. Never selects the nearest overload.',
+    minimum: 1,
+  },
+  signature: {
+    type: 'string',
+    description: 'Optional exact or distinctive callable signature, e.g. `push(Buffer *buffer)`.',
+  },
 };
 
 /**
@@ -618,7 +642,7 @@ export const tools: ToolDefinition[] = [
               },
               symbolsOnly: {
                 type: 'boolean',
-                description: 'File outline mode. In batch mode this is accepted for parity with node(file=..., symbolsOnly=true).',
+                description: 'Return a compact symbol outline for this file.',
               },
               outlineQuery: {
                 type: 'string',
@@ -642,7 +666,7 @@ export const tools: ToolDefinition[] = [
         },
         includeRelations: {
           type: 'boolean',
-          description: 'Include caller/callee trails for every target (default: false). Leave false for edit context; use relationship tools for graph questions.',
+          description: 'Include incoming and outgoing calls for every target (default: false).',
           default: false,
         },
         expand: {
@@ -716,27 +740,11 @@ export const tools: ToolDefinition[] = [
   {
     name: 'callers',
     annotations: { readOnlyHint: true },
-    description: 'List functions that call one exact symbol/overload. Optional `file`, `line`, and `signature` hints disambiguate overloaded or same-named symbols. If more than one logical overload remains, no graph traversal is run; exact candidates are returned instead of aggregating unrelated callers. For one exact C++/interface override, callers attached to its base virtual declaration are aggregated across the explicit dispatch family.',
+    description: 'List callers of one exact symbol/overload, with up to five sites per caller. Each source site shows its 1-based position, qualified caller name and enclosing line range. Use file and line or signature to select an overload. Ordinary C++ calls may link to a different overload. Ambiguous lookups return candidates with no graph traversal. For an exact override, callers include call sites attached to the base virtual declaration.',
     inputSchema: {
       type: 'object',
       properties: {
-        symbol: {
-          type: 'string',
-          description: 'Exact symbol name, optionally including a callable signature such as `push(Buffer *buffer)`.',
-        },
-        file: {
-          type: 'string',
-          description: 'Optional path/basename that must contain the intended symbol.',
-        },
-        line: {
-          type: 'number',
-          description: 'Optional 1-based line that must fall inside the intended symbol. Never selects the nearest overload.',
-          minimum: 1,
-        },
-        signature: {
-          type: 'string',
-          description: 'Optional exact or distinctive callable signature, e.g. `push(Buffer *buffer)`.',
-        },
+        ...relationshipTargetProperties,
         limit: {
           type: 'number',
           description: 'Maximum number of callers to return (default: 20)',
@@ -750,29 +758,32 @@ export const tools: ToolDefinition[] = [
     },
   },
   {
+    name: 'refs',
+    annotations: { readOnlyHint: true },
+    description: 'List source sites linked directly to one definition: calls, identifier references, imports, instantiations and decorators. Use file/line or signature to select an overload, and path to filter where it is used. Ordinary C++ calls may link to a different overload. Positions are 1-based; a column, when available, marks the indexed expression start. Pass nextOffset as offset with the same filters for the next page.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...relationshipTargetProperties,
+        path: {
+          type: 'string',
+          description: 'Project-relative file or directory containing the reference sites. Omit to search the whole index.',
+        },
+        offset: { type: 'integer', description: 'Number of matching sites to skip.', minimum: 0, default: 0 },
+        limit: { type: 'integer', description: 'Maximum sites per page.', minimum: 1, maximum: 100, default: 20 },
+        projectPath: projectPathProperty,
+      },
+      required: ['symbol'],
+    },
+  },
+  {
     name: 'callees',
     annotations: { readOnlyHint: true },
     description: 'List functions called by one exact symbol/overload. Optional `file`, `line`, and `signature` hints disambiguate overloaded or same-named symbols. If more than one logical overload remains, no graph traversal is run; exact candidates are returned instead of aggregating unrelated callees.',
     inputSchema: {
       type: 'object',
       properties: {
-        symbol: {
-          type: 'string',
-          description: 'Exact symbol name, optionally including a callable signature such as `push(Buffer *buffer)`.',
-        },
-        file: {
-          type: 'string',
-          description: 'Optional path/basename that must contain the intended symbol.',
-        },
-        line: {
-          type: 'number',
-          description: 'Optional 1-based line that must fall inside the intended symbol. Never selects the nearest overload.',
-          minimum: 1,
-        },
-        signature: {
-          type: 'string',
-          description: 'Optional exact or distinctive callable signature, e.g. `push(Buffer *buffer)`.',
-        },
+        ...relationshipTargetProperties,
         limit: {
           type: 'number',
           description: 'Maximum number of callees to return (default: 20)',
@@ -792,23 +803,7 @@ export const tools: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        symbol: {
-          type: 'string',
-          description: 'Exact symbol name, optionally including a callable signature such as `push(Buffer *buffer)`.',
-        },
-        file: {
-          type: 'string',
-          description: 'Optional path/basename that must contain the intended symbol.',
-        },
-        line: {
-          type: 'number',
-          description: 'Optional 1-based line that must fall inside the intended symbol. Never selects the nearest overload.',
-          minimum: 1,
-        },
-        signature: {
-          type: 'string',
-          description: 'Optional exact or distinctive callable signature, e.g. `push(Buffer *buffer)`.',
-        },
+        ...relationshipTargetProperties,
         depth: {
           type: 'number',
           description: 'How many levels of dependencies to traverse (default: 2)',
@@ -1883,6 +1878,8 @@ export class ToolHandler {
           result = await this.handleTextSearch(args); break;
         case 'callers':
           result = await this.handleCallers(args); break;
+        case 'refs':
+          result = await this.handleRefs(args); break;
         case 'callees':
           result = await this.handleCallees(args); break;
         case 'impact':
@@ -2573,7 +2570,7 @@ export class ToolHandler {
             symbolsOnly: true,
             outlineLimit: target.outlineLimit,
             outlineQueries: target.outlineQueries,
-            notice: '> Automatically converted bare context file target to a compact symbol outline; no source was dumped.',
+            notice: '> Automatically converted bare file target to a compact symbol outline.',
           }, resolved.file);
           const section = outlineResult.content.map((item) => item.text).join('\n');
           sectionCandidates.push({
@@ -2621,7 +2618,7 @@ export class ToolHandler {
               ? this.relationshipOverloadGroups(cg, selected, allMatches).flat()
               : selected;
             if (expanded.some((node) =>
-              node.isDeclaration === true && cppParameterKey(node) !== null &&
+              node.isDeclaration === true && cppOverloadKey(node) !== null &&
               this.indexedDefinitionForDeclaration(cg, node) === null
             )) {
               const needle = this.rawEvidenceNeedle(wanted.symbol);
@@ -2806,7 +2803,7 @@ export class ToolHandler {
           }
 
           if (memberMatches.some((node) =>
-            node.isDeclaration === true && cppParameterKey(node) !== null &&
+            node.isDeclaration === true && cppOverloadKey(node) !== null &&
             this.indexedDefinitionForDeclaration(cg, node) === null
           )) {
             const needle = this.rawEvidenceNeedle(wanted);
@@ -2852,7 +2849,7 @@ export class ToolHandler {
 
       let section: string;
       if (matches.some((node) =>
-        node.isDeclaration === true && cppParameterKey(node) !== null &&
+        node.isDeclaration === true && cppOverloadKey(node) !== null &&
         this.indexedDefinitionForDeclaration(cg, node) === null
       )) {
         const needle = this.rawEvidenceNeedle(target.symbol);
@@ -2959,9 +2956,6 @@ export class ToolHandler {
     const sections = renderedCandidates.map((candidate) => candidate.section);
 
     const out: string[] = [
-      ...(targets.length === 1
-        ? ['> One precise context target was supplied; the same bounded renderer was used.', '']
-        : []),
       `${manifestDriven ? '# Manifest-driven implementation context' : '# Precise implementation context'} (${resolvedTargets.size}/${targets.length} targets resolved)`,
       '',
       sections.join('\n\n---\n\n'),
@@ -3188,7 +3182,10 @@ export class ToolHandler {
         '',
         '## Exact symbol recovery for zero-match identifiers',
         '',
-        '> These identifiers were absent from the requested literal-search path but exist as indexed symbols elsewhere. The exact search result is included now; do not call `search` or Grep for them again.',
+        '> These identifiers were absent from the requested literal-search path but exist as indexed symbols elsewhere. ' +
+        (getListedMcpToolNames().has('search')
+          ? 'The exact search result is included now; do not call `search` or Grep for them again.'
+          : 'Their exact symbol results follow.'),
       );
       for (const recovery of recoveries) {
         out.push('', `### ${recovery.query}`, '', recovery.text);
@@ -3250,10 +3247,56 @@ export class ToolHandler {
     const formatted = this.formatRelationshipList(
       sortRelatedSymbolRelationships(callerGroups.values()).slice(0, limit),
       `Callers of ${this.formatRelationshipTarget(target)}`,
-      'caller',
-      true,
+      'callers',
     ) + dispatchNote + target.lookupNote;
     return this.textResult(this.truncateOutput(formatted));
+  }
+
+  /**
+   * One row per indexed occurrence, with no virtual-family expansion or text fallback.
+   */
+  private async handleRefs(args: Record<string, unknown>): Promise<ToolResult> {
+    const { limit = 20, offset = 0 } = args;
+    if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+      return this.errorResult('limit must be an integer from 1 to 100');
+    }
+    if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) {
+      return this.errorResult('offset must be a non-negative safe integer');
+    }
+    let path: string | undefined;
+    if (args.path !== undefined) {
+      if (typeof args.path !== 'string' || !args.path.trim()) {
+        return this.errorResult('path must be a non-blank project-relative file or directory');
+      }
+      const relativePath = args.path.replace(/\\/g, '/');
+      path = posix.normalize(relativePath).replace(/\/$/, '');
+      if (/^(?:[A-Za-z]:|\/)/.test(relativePath) || path === '..' || path.startsWith('../')) {
+        return this.errorResult('path must be inside the project and relative to its root');
+      }
+    }
+
+    const cg = this.getCodeGraph(args.projectPath as string | undefined);
+    const resolved = await this.resolveRelationshipTarget(cg, args, 'refs');
+    if ('result' in resolved) return resolved.result;
+    const { target } = resolved;
+    const { sites, hasMore } = cg.getReferenceSites(target.nodes.map(node => node.id), { path, limit, offset });
+    const lines = [`## References to ${this.formatRelationshipTarget(target)}`, ''];
+    if (sites.length === 0) {
+      lines.push(offset ? 'No further indexed reference sites at this offset.' : 'No indexed reference sites in this scope.');
+    }
+    let chars = lines.join('\n').length;
+    let shown = 0;
+    for (const site of sites) {
+      const column = site.column === null ? '' : `:${site.column + 1}`;
+      const row = `- \`${site.filePath}:${site.line}${column}\` — ${site.kind} in \`${site.sourceQualifiedName}\``;
+      // Stop on a complete site so the continuation never skips a truncated row.
+      if (shown > 0 && chars + row.length + 64 > MAX_OUTPUT_LENGTH) break;
+      lines.push(row);
+      chars += row.length + 1;
+      shown++;
+    }
+    if (hasMore || shown < sites.length) lines.push('', `nextOffset: ${offset + shown}`);
+    return this.textResult(lines.join('\n'));
   }
 
   /**
@@ -3291,8 +3334,7 @@ export class ToolHandler {
     const formatted = this.formatRelationshipList(
       sortRelatedSymbolRelationships(calleeGroups.values()).slice(0, limit),
       `Callees of ${this.formatRelationshipTarget(target)}`,
-      'definition',
-      false,
+      'callees',
     ) + target.lookupNote;
     return this.textResult(this.truncateOutput(formatted));
   }
@@ -3752,7 +3794,8 @@ export class ToolHandler {
       if (!broadQuery && filtered.length > outlineLimit) {
         out.push('', `> Outline capped at ${outlineLimit} of ${filtered.length} matching symbols. Narrow with \`outlineQuery\`; do not read the file to recover the omitted list.`);
       }
-      out.push('', '> Choose exact names from this outline. Read one implementation with `node` or batch 1–8 precise symbol/member/text/file-region targets with one `node(targets=[...])` call. Do not page through the file.');
+      const batchTool = getListedMcpToolNames().has('node') ? 'node' : 'context';
+      out.push('', `> Choose exact names from this outline. Batch 1–8 precise symbol/member/text/file-region targets with one \`${batchTool}(targets=[...])\` call. Do not page through the file.`);
       return this.textResult(this.truncateOutput(out.join('\n')));
     }
 
@@ -4140,11 +4183,11 @@ export class ToolHandler {
   private formatDeclDef(cg: CodeGraph, node: Node, includeDefinitionTrail: boolean = true): string {
     if (this.omitRelationshipDetails()) return '';
     const CAP = 6;
-    const parameters = cppParameterKey(node);
+    const parameters = cppOverloadKey(node);
     const sameOverload = (candidateId: string): boolean => {
       if (parameters === null) return true;
       const candidate = cg.getNode(candidateId);
-      const candidateParameters = candidate ? cppParameterKey(candidate) : null;
+      const candidateParameters = candidate ? cppOverloadKey(candidate) : null;
       return Boolean(candidateParameters !== null && cppParameterKeysMatch(parameters, candidateParameters));
     };
     // Filter in SQLite so a popular symbol's call edges are not materialized
@@ -4850,7 +4893,7 @@ export class ToolHandler {
   private async resolveRelationshipTarget(
     cg: CodeGraph,
     args: Record<string, unknown>,
-    tool: 'callers' | 'callees' | 'impact',
+    tool: RelationshipTool,
   ): Promise<RelationshipTargetResolution> {
     const symbolValue = this.validateString(args.symbol, 'symbol', 512);
     if (typeof symbolValue !== 'string') return { result: symbolValue };
@@ -4882,9 +4925,11 @@ export class ToolHandler {
       return { result: this.errorResult('signature must not be blank') };
     }
 
-    const lookup = this.findAllSymbols(cg, symbol);
+    const lookup = tool === 'refs'
+      ? { nodes: this.exactReferenceTargets(cg, symbol), note: '' }
+      : this.findAllSymbols(cg, symbol);
     if (lookup.nodes.length === 0) {
-      const needle = this.rawEvidenceNeedle(symbol);
+      const needle = tool === 'refs' ? null : this.rawEvidenceNeedle(symbol);
       const evidence = needle
         ? await this.renderRawEvidence(cg, [{ label: symbolText, needle, path: file }])
         : '';
@@ -4895,7 +4940,7 @@ export class ToolHandler {
     const allCandidates = lookup.nodes;
     const narrowed = this.narrowSymbolMatches(allCandidates, file, line);
     if (!narrowed.fileMatched || !narrowed.lineMatched) {
-      const needle = this.rawEvidenceNeedle(symbol);
+      const needle = tool === 'refs' ? null : this.rawEvidenceNeedle(symbol);
       const evidence = needle && file
         ? await this.renderRawEvidence(cg, [{ label: symbolText, needle, path: file }])
         : '';
@@ -4911,7 +4956,17 @@ export class ToolHandler {
 
     let selected = this.preferContainerMatches(narrowed.matches, line, signature);
     if (signature) {
-      const signatureMatches = this.matchingNodesBySignature(selected, signature);
+      // A separately supplied C++ signature may also assert an owner. Apply
+      // that assertion before comparing parameter types across overloads.
+      let signatureScope = selected;
+      if (tool === 'refs' && args.signature !== undefined) {
+        const parsed = parseCallableLookup(signature);
+        if (parsed.signature && parsed.symbol.includes('::') && parsed.symbol !== symbol) {
+          const ownerMatches = new Set(this.exactReferenceTargets(cg, parsed.symbol).map(node => node.id));
+          signatureScope = selected.filter(node => ownerMatches.has(node.id));
+        }
+      }
+      const signatureMatches = this.matchingNodesBySignature(signatureScope, signature);
       if (signatureMatches.length === 0) {
         return {
           result: this.textResult([
@@ -4944,6 +4999,19 @@ export class ToolHandler {
         lookupNote,
       },
     };
+  }
+
+  private exactReferenceTargets(cg: CodeGraph, symbol: string): Node[] {
+    const nodes = cg.getNodesBySymbolExact(symbol);
+    if (!symbol.includes('::') && !symbol.includes('.')) return nodes;
+    // In C++ A::method names a semantic owner. A directory named A is
+    // insufficient evidence that another class's method is the requested one.
+    const requested = canonicalQualifiedName(symbol);
+    return nodes.filter(node => {
+      if (node.language !== 'cpp' || node.kind === 'file') return true;
+      const actual = canonicalQualifiedName(node.qualifiedName);
+      return actual === requested || actual.endsWith(`::${requested}`);
+    });
   }
 
   /** Group selected nodes by logical overload and include their paired endpoint. */
@@ -5024,7 +5092,7 @@ export class ToolHandler {
       parameterKeys: new Map(),
       definitionsByDeclaration: new Map(),
       candidatesByName,
-      definitionEdgeSources: new Map(),
+      remainingFallbackComparisons: MCP_RELATIONSHIP_MAX_FALLBACK_COMPARISONS,
     };
   }
 
@@ -5072,8 +5140,8 @@ export class ToolHandler {
     );
     const compatible = (left: Node, right: Node): boolean => {
       if (left.name !== right.name) return false;
-      const leftKey = cppParameterKey(left);
-      const rightKey = cppParameterKey(right);
+      const leftKey = cppOverloadKey(left);
+      const rightKey = cppOverloadKey(right);
       if (leftKey !== null && rightKey !== null) return cppParameterKeysMatch(leftKey, rightKey);
       const normalize = (value: string | undefined) => (value ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
       const leftSignature = normalize(left.signature);
@@ -5119,48 +5187,22 @@ export class ToolHandler {
     // and duplicate definitions should never be silently merged).
     if (left.isDeclaration !== true && right.isDeclaration !== true) return false;
 
-    const leftParameters = this.relationshipParameterKey(left, cache);
-    const rightParameters = this.relationshipParameterKey(right, cache);
-    const bothCFamily = (left.language === 'c' || left.language === 'cpp') &&
-      (right.language === 'c' || right.language === 'cpp');
-    if (
-      bothCFamily &&
-      leftParameters !== null &&
-      rightParameters !== null &&
-      cppParameterKeysMatch(leftParameters, rightParameters)
-    ) {
-      if (
-        left.qualifiedName === right.qualifiedName ||
-        cppCallableOwnersMatch(left, right)
-      ) return true;
-    }
+    const leftKey = this.relationshipParameterKey(left, cache);
+    const rightKey = this.relationshipParameterKey(right, cache);
+    if (leftKey === null || rightKey === null || !cppParameterKeysMatch(leftKey, rightKey)) return false;
 
-    // A valid synthesized declaration/definition edge is definitive. Check the
-    // requested pair directly instead of resolving the declaration through a
-    // fresh same-name query and sort for every comparison.
-    const linkedDefinition = (declaration: Node, definition: Node): boolean => {
-      if (definition.isDeclaration === true || leftParameters === null || rightParameters === null) return false;
-      if (!cppParameterKeysMatch(leftParameters, rightParameters)) return false;
-      let sources = cache?.definitionEdgeSources.get(declaration.id);
-      if (!sources) {
-        sources = new Set(
-          cg.getIncomingEdges(declaration.id, ['defines'])
-            .filter((edge) => edge.kind === 'defines')
-            .map((edge) => edge.source),
-        );
-        cache?.definitionEdgeSources.set(declaration.id, sources);
-      }
-      return sources.has(definition.id);
-    };
-    if (left.isDeclaration && linkedDefinition(left, right)) return true;
-    if (right.isDeclaration && linkedDefinition(right, left)) return true;
-    return false;
+    // A declaration shared by two implementations cannot identify either one.
+    // Pair only through a unique definition, including when both sides are declarations.
+    const leftDefinition = left.isDeclaration ? this.indexedDefinitionForDeclaration(cg, left, cache) : left;
+    if (!leftDefinition) return false;
+    const rightDefinition = right.isDeclaration ? this.indexedDefinitionForDeclaration(cg, right, cache) : right;
+    return leftDefinition.id === rightDefinition?.id;
   }
 
   private relationshipParameterKey(node: Node, cache?: RelationshipOverloadCache): string | null {
-    if (!cache) return cppParameterKey(node);
+    if (!cache) return cppOverloadKey(node);
     if (!cache.parameterKeys.has(node.id)) {
-      cache.parameterKeys.set(node.id, cppParameterKey(node));
+      cache.parameterKeys.set(node.id, cppOverloadKey(node));
     }
     return cache.parameterKeys.get(node.id) ?? null;
   }
@@ -5171,7 +5213,7 @@ export class ToolHandler {
   }
 
   private formatRelationshipAmbiguity(
-    tool: 'callers' | 'callees' | 'impact',
+    tool: RelationshipTool,
     symbol: string,
     groups: Node[][],
   ): string {
@@ -5198,7 +5240,7 @@ export class ToolHandler {
   }
 
   private formatRelationshipSignatureMiss(
-    tool: 'callers' | 'callees' | 'impact',
+    tool: RelationshipTool,
     symbol: string,
     signature: string,
     candidates: Node[],
@@ -5277,7 +5319,7 @@ export class ToolHandler {
       '> Exact candidates:',
       ...candidates,
       ...more,
-      '> Copy the intended candidate signature into `signature` (batch context) or use its exact file/definition line.',
+      '> Use the exact definition file and line, or copy the full signature when the request accepts `signature`.',
     ].join('\n');
   }
 
@@ -5301,9 +5343,9 @@ export class ToolHandler {
     };
     const others = this.findSymbolMatches(cg, symbol).filter(sameCallableFamily);
     if (others.length === 0) return '';
-    const selectedKey = cppParameterKey(selected);
+    const selectedKey = cppOverloadKey(selected);
     const relevant = others.filter((node) => {
-      const key = cppParameterKey(node);
+      const key = cppOverloadKey(node);
       return key === null || selectedKey === null || !cppParameterKeysMatch(key, selectedKey);
     });
     if (relevant.length === 0) return '';
@@ -5325,7 +5367,7 @@ export class ToolHandler {
 
   /** Strict signature matcher used when a relationship target must not guess. */
   private matchingNodesBySignature(matches: Node[], signatureHint: string): Node[] {
-    const normalize = (value: string) => value.replace(/\s+/g, ' ').trim().toLowerCase();
+    const normalize = (value: string) => value.replace(/\s+/g, ' ').trim();
     const stripReturnType = (value: string) => {
       const paren = value.indexOf('(');
       if (paren < 0) return value;
@@ -5333,19 +5375,24 @@ export class ToolHandler {
       const callable = prefix.split(/\s+/).at(-1) ?? prefix;
       return callable + value.slice(paren);
     };
+    // C++ identifiers (including user-defined parameter types) are case-sensitive.
+    // Other languages retain the existing case-insensitive signature hint contract.
+    const fold = (node: Node, value: string) => node.language === 'cpp' ? value : value.toLowerCase();
     const wanted = stripReturnType(normalize(signatureHint));
-    const exact = matches.filter((node) => normalize(node.signature ?? '') === wanted);
+    const exact = matches.filter((node) => fold(node, normalize(node.signature ?? '')) === fold(node, wanted));
     if (exact.length > 0) return exact;
-    const callableExact = matches.filter((node) => stripReturnType(normalize(node.signature ?? '')) === wanted);
+    const callableExact = matches.filter((node) => fold(node, stripReturnType(normalize(node.signature ?? ''))) === fold(node, wanted));
     if (callableExact.length > 0) return callableExact;
     const canonicalCpp = matches.filter((node) => {
       if (node.language !== 'cpp') return false;
-      const wantedKey = cppParameterKey({ name: node.name, signature: signatureHint });
-      const nodeKey = cppParameterKey(node);
+      const wantedKey = cppOverloadKey({ name: node.name, signature: signatureHint });
+      const nodeKey = cppOverloadKey(node);
       return wantedKey !== null && nodeKey !== null && cppParameterKeysMatch(wantedKey, nodeKey);
     });
     if (canonicalCpp.length > 0) return canonicalCpp;
-    const containing = matches.filter((node) => stripReturnType(normalize(node.signature ?? '')).includes(wanted));
+    const containing = matches.filter((node) =>
+      (node.language !== 'cpp' || cppOverloadKey({ name: node.name, signature: signatureHint }) === null) &&
+      fold(node, stripReturnType(normalize(node.signature ?? ''))).includes(fold(node, wanted)));
     return containing;
   }
 
@@ -5369,34 +5416,42 @@ export class ToolHandler {
       return null;
     }
 
+    const cFamily = declaration.language === 'c' || declaration.language === 'cpp';
     const sameOverload = (candidate: Node): boolean => {
-      if (candidate.isDeclaration === true) return false;
-      const candidateParameters = this.relationshipParameterKey(candidate, cache);
-      return candidateParameters !== null &&
-        cppParameterKeysMatch(candidateParameters, declarationParameters);
+      if (candidate.isDeclaration || candidate.name !== declaration.name) return false;
+      if (candidate.language !== declaration.language &&
+          !(cFamily && (candidate.language === 'c' || candidate.language === 'cpp'))) return false;
+      if (candidate.qualifiedName !== declaration.qualifiedName &&
+          !cppCallableOwnersMatch(candidate, declaration, true)) return false;
+      const key = this.relationshipParameterKey(candidate, cache);
+      return key !== null && cppParameterKeysMatch(key, declarationParameters);
     };
-
+    const linked = new Map<string, Node>();
     for (const edge of cg.getIncomingEdges(declaration.id, ['defines'])) {
-      if (edge.kind !== 'defines') continue;
+      if (edge.kind !== 'defines' || linked.has(edge.source)) continue;
       const candidate = cg.getNode(edge.source);
-      if (candidate && sameOverload(candidate)) {
-        cache?.definitionsByDeclaration.set(declaration.id, candidate);
-        return candidate;
+      if (candidate && sameOverload(candidate)) linked.set(candidate.id, candidate);
+      if (linked.size > 1) break;
+    }
+    let definition = linked.size === 1 ? linked.values().next().value ?? null : null;
+    if (linked.size === 0 && cFamily) {
+      // Older indexes may lack the defines edge. Count compatible definitions,
+      // failing closed when the shared lookup exhausts its comparison budget.
+      const candidates = cache?.candidatesByName.get(declaration.name) ?? cg.getNodesByName(declaration.name);
+      for (const candidate of candidates) {
+        if (cache && cache.remainingFallbackComparisons <= 0) {
+          definition = null;
+          break;
+        }
+        if (cache) cache.remainingFallbackComparisons--;
+        if (!sameOverload(candidate)) continue;
+        if (definition && definition.id !== candidate.id) {
+          definition = null;
+          break;
+        }
+        definition = candidate;
       }
     }
-
-    // Be robust to an older index that contains both nodes but is missing the
-    // synthesized edge. Compare the immediate callable owner so same-signature
-    // methods on unrelated classes do not get paired.
-    const candidates = cache?.candidatesByName.get(declaration.name) ??
-      cg.getNodesByName(declaration.name);
-    const matchingDefinitions = candidates.filter((candidate) =>
-      sameOverload(candidate) &&
-      cppCallableOwnersMatch(candidate, declaration)
-    );
-    const definition = matchingDefinitions.length > 0
-      ? this.rankExactSymbolNodes(matchingDefinitions)[0] ?? null
-      : null;
     cache?.definitionsByDeclaration.set(declaration.id, definition);
     return definition;
   }
@@ -5426,11 +5481,11 @@ export class ToolHandler {
     const matchesById = new Map(matches.map((node) => [node.id, node]));
     for (const node of matches) {
       if (node.isDeclaration) continue;
-      const definitionParameters = cppParameterKey(node);
+      const definitionParameters = cppOverloadKey(node);
       for (const edge of cg.getOutgoingEdges(node.id, ['defines'])) {
         if (edge.kind !== 'defines' || definitionParameters === null) continue;
         const declaration = matchesById.get(edge.target);
-        const declarationParameters = declaration ? cppParameterKey(declaration) : null;
+        const declarationParameters = declaration ? cppOverloadKey(declaration) : null;
         if (
           declaration?.isDeclaration &&
           declarationParameters !== null &&
@@ -5718,22 +5773,20 @@ export class ToolHandler {
   private formatRelationshipList(
     entries: RelatedSymbolRelationships[],
     title: string,
-    definitionLabel: 'caller' | 'definition',
-    sitesFirst: boolean,
+    tool: 'callers' | 'callees',
   ): string {
     const lines: string[] = [`## ${title} (${entries.length} found)`, ''];
 
     for (const entry of entries) {
-      const formattedSites = formatRelationshipSites(
-        entry.sites,
-        MCP_RELATIONSHIP_SITE_LIMIT_PER_NODE,
-      );
-      const definition = `${definitionLabel}: ${formatDefinitionLocation(entry.node)}`;
-      const details = sitesFirst
-        ? [...formattedSites.lines, definition]
-        : [definition, ...formattedSites.lines];
-      lines.push(`- ${entry.node.name} (${entry.node.kind})`);
-      for (const detail of details) lines.push(`  - ${detail}`);
+      const formattedSites = tool === 'callers'
+        ? formatCallerSites(entry, MCP_RELATIONSHIP_SITE_LIMIT_PER_NODE)
+        : formatRelationshipSites(entry.sites, MCP_RELATIONSHIP_SITE_LIMIT_PER_NODE);
+      if (tool === 'callers') {
+        lines.push(...formattedSites.lines);
+      } else {
+        lines.push(`- ${entry.node.name} (${entry.node.kind})`, `  - definition: ${formatDefinitionLocation(entry.node)}`);
+        for (const site of formattedSites.lines) lines.push(`  - ${site}`);
+      }
       if (formattedSites.omitted > 0) {
         lines.push(`  - … +${formattedSites.omitted} more relationship sites`);
       }

@@ -71,6 +71,7 @@ const LEGACY_BLOCK = [
   '## CodeGraph',
   '',
   'Prefer `codegraph_search` / `codegraph_callers` over grep.',
+  'List files with `codegraph_files` and trace changes with `impact`.',
   '<!-- CODEGRAPH_END -->',
 ].join('\n');
 
@@ -993,6 +994,8 @@ describe('Installer targets — partial-state idempotency', () => {
     expect(body).toContain('# My project rules');
     expect(body).toContain('Use tabs.');
     expect(body).not.toContain('Prefer `codegraph_search`');
+    expect(body).not.toMatch(/codegraph_files|`impact`/);
+    expect(body).toContain('`refs`');
     expect(body).toContain('search(queries=[...])');
     expect(body).not.toContain('codegraph_explore');
     expect(result.files.find((f) => f.path.endsWith('CLAUDE.md'))?.action).toBe('updated');

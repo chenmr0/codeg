@@ -40,7 +40,7 @@ Add the MCP server to `~/.claude.json`:
 }
 ```
 
-To auto-allow the five default tools, add these entries to `~/.claude/settings.json`.
+To auto-allow the six default tools, add these entries to `~/.claude/settings.json`.
 
 ```json
 {
@@ -50,7 +50,8 @@ To auto-allow the five default tools, add these entries to `~/.claude/settings.j
       "mcp__codegraph__search",
       "mcp__codegraph__node",
       "mcp__codegraph__text_search",
-      "mcp__codegraph__callers"
+      "mcp__codegraph__callers",
+      "mcp__codegraph__refs"
     ]
   }
 }

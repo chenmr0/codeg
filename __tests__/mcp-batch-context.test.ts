@@ -35,10 +35,11 @@ describe('MCP bounded batch context and literal search', () => {
       [
         'export function relationTarget() { return 1; }',
         'export function relationCaller() {',
-        '  relationTarget();',
-        '  relationTarget();',
-        '  return relationTarget();',
+        '  relationTarget(); relationTarget();',
+        '  relationTarget(); relationTarget();',
+        '  return relationTarget() + relationTarget();',
         '}',
+        'export function anotherCaller() { return relationTarget(); }',
         '',
       ].join('\n'),
     );
@@ -773,7 +774,7 @@ describe('MCP bounded batch context and literal search', () => {
   it('applies the same capitalization correction to relationship tools', async () => {
     const out = await output('callers', { symbol: 'FIRST' });
     expect(out).toMatch(/Case-insensitive exact-name correction/i);
-    expect(out).toContain('second (function)');
+    expect(out).toContain('calls in `second`');
   });
 
   it('uses search path as a soft exact-candidate hint and skips line after a path miss', async () => {
@@ -864,11 +865,18 @@ describe('MCP bounded batch context and literal search', () => {
     expect(out).toContain('int ObDtlBasicChannel::push_back_send_list() { return 0; }');
   });
 
-  it('shows every direct call site together with caller and callee definition ranges', async () => {
-    const callers = await output('callers', { symbol: 'relationTarget' });
-    expect(callers).toContain('relationCaller (function)');
-    expect(callers).toContain('call sites: src/relations.ts:3, src/relations.ts:4, src/relations.ts:5');
-    expect(callers).toContain('caller: src/relations.ts:2-6');
+  it('shows bounded caller rows with columns while refs and callees retain their own views', async () => {
+    const callers = await output('callers', { symbol: 'relationTarget', limit: 1 });
+    const sites = callers.split('\n').filter(line => line.includes(' — calls in '));
+    expect(sites).toEqual(['3:3', '3:21', '4:3', '4:21', '5:10'].map(position =>
+      `- \`src/relations.ts:${position}\` — calls in \`relationCaller\`（调用方范围 2–6 行）`,
+    ));
+    expect(callers).toContain('+1 more relationship sites');
+    expect(callers).not.toContain('anotherCaller');
+
+    const refs = await output('refs', { symbol: 'relationTarget' });
+    expect(refs).toContain('`src/relations.ts:5:29` — calls in `relationCaller`');
+    expect(refs).not.toContain('调用方范围');
 
     const callees = await output('callees', { symbol: 'relationCaller' });
     expect(callees).toContain('relationTarget (function)');
@@ -1042,8 +1050,7 @@ describe('MCP bounded batch context and literal search', () => {
       expect(out).toMatch(/No (callers|callees|impact) traversal was run/i);
       expect(out).toContain('push_back_send_list(ObDtlLinkedBuffer *buffer)');
       expect(out).toContain('push_back_send_list()');
-      expect(out).not.toContain('first (function)');
-      expect(out).not.toContain('second (function)');
+      expect(out).not.toMatch(/calls in `(?:first|second)`|(?:first|second) \(function\)/);
     }
   });
 
@@ -1052,8 +1059,8 @@ describe('MCP bounded batch context and literal search', () => {
       symbol: 'push_back_send_list',
       signature: 'push_back_send_list(ObDtlLinkedBuffer *buffer)',
     });
-    expect(callers).toContain('second (function)');
-    expect(callers).not.toContain('first (function)');
+    expect(callers).toContain('`second`');
+    expect(callers).not.toContain('`first`');
 
     const callees = await output('callees', {
       symbol: 'int push_back_send_list(ObDtlLinkedBuffer *buffer)',
@@ -1086,8 +1093,8 @@ describe('MCP bounded batch context and literal search', () => {
       file: 'overloads.cpp',
       line: 2,
     });
-    expect(callers).toContain('first (function)');
-    expect(callers).not.toContain('second (function)');
+    expect(callers).toContain('`first`');
+    expect(callers).not.toContain('`second`');
 
     const badLine = await output('impact', {
       symbol: 'push_back_send_list',
@@ -1350,7 +1357,7 @@ describe('MCP bounded batch context and literal search', () => {
       targets: [{ symbol: 'first' }, { symbol: '   ' }],
     });
     expect(single.isError).not.toBe(true);
-    expect(singleOut).toMatch(/One precise context target was supplied/i);
+    expect(singleOut).toContain('1/1 targets resolved');
     expect(singleOut).toContain('return helper(1)');
     expect(invalid.isError).toBe(true);
     expect(empty.isError).toBe(true);
@@ -1376,15 +1383,17 @@ describe('MCP bounded batch context and literal search', () => {
   });
 
   it('auto-converts one or several bare file targets into compact symbol outlines', async () => {
+    vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'context');
     const single = await handler.execute('context', {
       targets: [{ file: 'src/flow.ts' }],
     });
     const singleOut = single.content.map((c) => c.text).join('\n');
     expect(single.isError).not.toBe(true);
-    expect(singleOut).toContain('Automatically converted bare context file target');
+    expect(singleOut).toContain('Automatically converted bare file target');
     expect(singleOut).toContain('### Symbols');
     expect(singleOut).toContain('`first`');
     expect(singleOut).not.toContain('2\texport function first');
+    expect(singleOut).not.toMatch(/`node\b/);
 
     const batch = await handler.execute('context', {
       targets: [
@@ -1469,16 +1478,22 @@ describe('MCP bounded batch context and literal search', () => {
   });
 
   it('recovers an exact global symbol for an identifier missing in the literal path', async () => {
-    const out = await output('text_search', {
+    const args = {
       queries: ['wide_alpha'],
       path: 'src/flow.ts',
       contextLines: 0,
-    });
+    };
+    const out = await output('text_search', args);
     expect(out).toMatch(/wide_alpha.*0 matches/i);
     expect(out).toMatch(/Exact symbol recovery/i);
     expect(out).toContain('src/wide_alpha.ts');
     expect(out).toContain('export function wide_alpha()');
     expect(out).toMatch(/do not call `search` or Grep/i);
+
+    vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'text_search');
+    const restricted = await output('text_search', args);
+    expect(restricted).toContain('export function wide_alpha()');
+    expect(restricted).not.toMatch(/`search\b/);
   });
 
   it('rejects unbounded or malformed literal searches', async () => {
