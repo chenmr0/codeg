@@ -2054,8 +2054,7 @@ export class ToolHandler {
     const limit = clamp(rawLimit, 1, 100);
     const kinds = kind ? [kind as NodeKind] : undefined;
 
-    // Exact-first, fuzzy-fallback — mirrors findSymbolMatches / findAllSymbols
-    // so the agent tool surface is internally consistent. A bare name is
+    // Exact by default; only search explicitly opts into fuzzy fallback. A bare name is
     // resolved through the direct exact-name index (idx_nodes_name), NOT FTS:
     // FTS caps + BM25-ranks, so a heavily-overloaded name (tokio's `poll`,
     // 50+ defs) buries the wanted def below the fetch limit and the agent
@@ -2586,10 +2585,9 @@ export class ToolHandler {
         let resolvedAnyManifestItem = false;
         if (target.symbols?.length) {
           for (const wanted of target.symbols) {
-            let allMatches = typeof cg.getNodesBySymbolExact === 'function'
+            const allMatches = typeof cg.getNodesBySymbolExact === 'function'
               ? cg.getNodesBySymbolExact(wanted.symbol)
               : cg.getNodesByName(wanted.symbol);
-            if (allMatches.length === 0) allMatches = this.findCaseInsensitiveSymbolMatches(cg, wanted.symbol);
             if (allMatches.length === 0) {
               const label = wanted.signature ?? wanted.symbol;
               misses.push(`- symbol \`${label}\` expected in ${resolved.file.path}: not found in the graph`);
@@ -3158,8 +3156,7 @@ export class ToolHandler {
       .filter(({ query, count }) => count === 0 && isIdentifierLikeTextQuery(query))
       .filter(({ query }) => {
         const symbol = parseCallableLookup(query).symbol;
-        return cg.getNodesBySymbolExact(symbol).length > 0 ||
-          this.findCaseInsensitiveSymbolMatches(cg, symbol).length > 0;
+        return cg.getNodesBySymbolExact(symbol).length > 0;
       });
     const recoveries: Array<{ query: string; text: string }> = [];
     for (const { query } of symbolRecoveryQueries.slice(0, MCP_TEXT_SEARCH_MAX_SYMBOL_RECOVERIES)) {
@@ -4789,40 +4786,12 @@ export class ToolHandler {
   }
 
   /**
-   * Find a symbol by name, handling disambiguation when multiple matches exist.
-   * Returns the best match and a note about alternatives if any.
-   */
-  /**
-   * Find ALL definitions matching a name, ranked, so codegraph_node can return
-   * every overload instead of guessing one (the wrong guess → a Read). Keepers
-   * rank before generated stubs (.pb.go etc.); stable within a group preserves
-   * FTS order. Returns [] when nothing matches; a qualified lookup that finds no
-   * exact match returns [] rather than a misleading fuzzy file hit (#173); a
-   * bare name with no exact match falls back to the single top fuzzy result.
+   * Enumerate every exact definition, including overloads, without a capped
+   * name search. Misses go back to the caller for scoped raw-source evidence;
+   * capitalization correction and approximate names are search-only opt-ins.
    */
   private findSymbolMatches(cg: CodeGraph, symbol: string): Node[] {
-    const isQualified = /[.\/]|::/.test(symbol);
-
-    // For a bare name, enumerate EVERY exact-name definition via the direct index
-    // (not FTS, which caps + ranks): tokio's `poll` has 50+ defs and the one the
-    // caller wants (`Harness::poll` at harness.rs:153) ranks below any search cut,
-    // so it could be neither rendered nor pinned by the file/line disambiguator —
-    // and the agent Read it. With the full set, the multi-overload render + the
-    // file/line filter can both reach it.
-    if (!isQualified) {
-      const exact = cg.getNodesBySymbolExact(symbol);
-      if (exact.length > 0) {
-        return this.rankExactSymbolNodes(exact);
-      }
-      const corrected = this.findCaseInsensitiveSymbolMatches(cg, symbol);
-      if (corrected.length > 0) return corrected;
-      // No exact match — use the single top fuzzy result (e.g. a file basename).
-      const fuzzy = cg.searchNodes(symbol, { limit: 10 });
-      return fuzzy[0] ? [fuzzy[0].node] : [];
-    }
-
-    const exact = this.rankExactSymbolNodes(cg.getNodesBySymbolExact(symbol));
-    return exact.length > 0 ? exact : this.findCaseInsensitiveSymbolMatches(cg, symbol);
+    return this.rankExactSymbolNodes(cg.getNodesBySymbolExact(symbol));
   }
 
   /**
@@ -5545,75 +5514,13 @@ export class ToolHandler {
     return out.join('\n');
   }
 
-  /**
-   * Find ALL symbols matching a name. Relationship tools use this candidate set
-   * for exact overload disambiguation; they never aggregate distinct groups.
-   *
-   * Bare names go through the direct exact-name index (`getNodesByName`) — not FTS,
-   * which caps + ranks — so a heavily-overloaded name or a name that is a prefix of
-   * another symbol's name resolves correctly. When no exact match exists, the single
-   * top fuzzy result is returned with a `⚠️ No exact match` warning note so the caller
-   * knows the returned neighborhood belongs to a closest match, not the queried name.
-   * Qualified names use the uncapped exact-symbol path; a qualified lookup
-   * with no exact match returns empty (no silent fuzzy fallback, per #173).
-   */
+  /** Exact candidates for relationship disambiguation; never substitute a similar name. */
   private findAllSymbols(cg: CodeGraph, symbol: string): { nodes: Node[]; note: string } {
-    const isQualified = /[.\/]|::/.test(symbol);
-
-    // Bare name: enumerate EVERY exact-name definition via the direct index
-    // (not FTS, which caps + ranks). Mirrors `findSymbolMatches` — a heavily
-    // overloaded name (>50 FTS hits) or a name that is a prefix of another
-    // symbol's name must not silently fall back to the first FTS prefix hit.
-    if (!isQualified) {
-      let exact = cg.getNodesBySymbolExact(symbol);
-      let correctionNote = '';
-      if (exact.length === 0) {
-        exact = this.findCaseInsensitiveSymbolMatches(cg, symbol);
-        if (exact.length > 0) correctionNote = `\n\n> Case-insensitive exact-name correction applied for "${symbol}".`;
-      }
-      if (exact.length > 0) {
-        const ranked = this.rankExactSymbolNodes(exact);
-        if (ranked.length === 1) {
-          return { nodes: [ranked[0]!], note: correctionNote };
-        }
-        const locations = ranked.map(r =>
-          `${r.kind} at ${r.filePath}:${r.startLine}`
-        );
-        const note = `${correctionNote}\n\n> **Note:** Found ${ranked.length} exact symbols named "${symbol}": ${locations.join(', ')}`;
-        return { nodes: ranked, note };
-      }
-      // No exact match — fall back to the single top fuzzy result, with a
-      // warning so callers/callees/impact do not silently return the wrong
-      // symbol's neighborhood when the queried name is a prefix of a real one.
-      const fuzzy = cg.searchNodes(symbol, { limit: 10 });
-      if (fuzzy.length === 0) return { nodes: [], note: '' };
-      const node = fuzzy[0]!.node;
-      const note = `\n\n> ⚠️ No exact match for "${symbol}". Showing closest match: ${node.name}`;
-      return { nodes: [node], note };
-    }
-
-    let exactMatches = this.rankExactSymbolNodes(cg.getNodesBySymbolExact(symbol));
-    let correctionNote = '';
-    if (exactMatches.length === 0) {
-      exactMatches = this.findCaseInsensitiveSymbolMatches(cg, symbol);
-      if (exactMatches.length > 0) correctionNote = `\n\n> Case-insensitive exact-name correction applied for "${symbol}".`;
-    }
-    if (exactMatches.length === 0) return { nodes: [], note: '' };
-
-    if (exactMatches.length === 1) {
-      return { nodes: [exactMatches[0]!], note: correctionNote };
-    }
-
-    // Same generated-file down-rank as findSymbol — keeps callers/callees
-    // /impact aggregation aligned (a query against "Send" returns the
-    // hand-written implementations before the protobuf scaffold).
-    const ranked = exactMatches;
-
-    const locations = ranked.map(r =>
-      `${r.kind} at ${r.filePath}:${r.startLine}`
-    );
-    const note = `${correctionNote}\n\n> **Note:** Found ${ranked.length} exact symbols named "${symbol}": ${locations.join(', ')}`;
-    return { nodes: ranked, note };
+    const nodes = this.findSymbolMatches(cg, symbol);
+    if (nodes.length <= 1) return { nodes, note: '' };
+    const locations = nodes.map(node => `${node.kind} at ${node.filePath}:${node.startLine}`);
+    const note = `\n\n> **Note:** Found ${nodes.length} exact symbols named "${symbol}": ${locations.join(', ')}`;
+    return { nodes, note };
   }
 
   /**

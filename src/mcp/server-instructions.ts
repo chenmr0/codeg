@@ -13,6 +13,8 @@ const TOOL_ROUTES: Record<string, string> = {
   candidates with a warning. Exact raw-source fallback applies in both strict and
   fuzzy modes. Fuzzy mode recovers a wrong owner only when the owner itself is absent.`,
   node: `- Exact symbol and location → \`node(symbol=..., file=..., line=..., includeCode=true)\`.
+  Node/context symbol lookups use exact case-sensitive names. Index misses use
+  raw-source evidence without capitalization or similar-name recovery.
   For an exact file and line use \`node(file=..., offset=..., limit<=500)\`.
   Single-target file mode accepts \`{ file, symbolsOnly: true }\` for an outline or
   \`{ file, offset, limit<=500 }\` for nearby source. It rejects bare/full-file reads.
@@ -30,6 +32,7 @@ const TOOL_ROUTES: Record<string, string> = {
   identifier can recover an exact symbol. Generated directories are skipped unless
   \`includeGenerated=true\` or the path identifies one exact generated file.`,
   callers: `- To find who calls a symbol, use \`callers\`. Results are grouped by caller.
+  Relationship lookups use exact case-sensitive names without similar-name recovery.
   Select with file + line or signature. Distinct overloads are kept separate.
   A virtual-dispatch family includes call sites attached to the base declaration.`,
   refs: `- To list individual source positions that use one definition, use \`refs\`.

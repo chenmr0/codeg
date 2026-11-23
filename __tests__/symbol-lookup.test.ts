@@ -92,9 +92,10 @@ describe.skipIf(!HAS_SQLITE)('matchesSymbol — module-qualified lookups (#173)'
     findAllSymbols = (handler as any).findAllSymbols.bind(handler);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     handler?.closeAll();
     cg?.destroy();
+    await cg?.whenIdle();
     rmTree(projectRoot);
   });
 
@@ -152,16 +153,10 @@ describe.skipIf(!HAS_SQLITE)('matchesSymbol — module-qualified lookups (#173)'
 
   it('does not silently fall back to a prefix-named symbol for a bare name with no exact match', () => {
     // `run_due` is a prefix of `run_due_tasks` but is not itself an exact name.
-    // Old behavior: FTS prefix search returned `run_due_tasks`, exactMatches was
-    // empty, and the code silently returned `run_due_tasks` as if it were the
-    // query. The fix surfaces this as a warned closest-match fallback.
     const all = findAllSymbols(cg, 'run_due');
-    expect(all.nodes.length).toBe(1);
-    // The returned node is the closest fuzzy match, NOT a phantom `run_due`.
-    expect(all.nodes[0]!.name).toBe('run_due_tasks');
-    // The warning must make the non-exact nature visible to the caller.
-    expect(all.note).toMatch(/No exact match.*run_due/);
-    expect(all.note).toContain('run_due_tasks');
+    expect(all.nodes).toEqual([]);
+    expect(all.note).toBe('');
+    expect(findSymbolMatches(cg, 'run_due')).toEqual([]);
   });
 
   it('returns empty for a qualified lookup whose last part exists in the wrong module (no silent fuzzy fallback)', () => {
@@ -220,9 +215,10 @@ describe.skipIf(!HAS_SQLITE)('matchesSymbol — dotted lookups (regression for #
     findSymbolMatches = (handler as any).findSymbolMatches.bind(handler);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     handler?.closeAll();
     cg?.destroy();
+    await cg?.whenIdle();
     rmTree(projectRoot);
   });
 

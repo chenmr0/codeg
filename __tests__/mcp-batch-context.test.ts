@@ -259,6 +259,7 @@ describe('MCP bounded batch context and literal search', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     handler?.closeAll();
     fixtureConnection?.close();
@@ -771,10 +772,44 @@ describe('MCP bounded batch context and literal search', () => {
     expect(out).toContain('NamedContainer (class)');
   });
 
-  it('applies the same capitalization correction to relationship tools', async () => {
-    const out = await output('callers', { symbol: 'FIRST' });
-    expect(out).toMatch(/Case-insensitive exact-name correction/i);
-    expect(out).toContain('calls in `second`');
+  it('keeps relationship misses exact even when search fuzzy mode is enabled', async () => {
+    vi.stubEnv('CODEGRAPH_SEARCH_FUZZY', '1');
+    const search = vi.spyOn(CodeGraph.prototype, 'searchNodes');
+    for (const tool of ['callers', 'callees', 'impact']) {
+      const out = await output(tool, { symbol: 'FIRST', file: 'src/flow.ts' });
+      expect(out).toContain('not found');
+      expect(out).not.toContain('calls in `second`');
+      expect(out).not.toContain('Case-insensitive');
+    }
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  it('keeps single and batch node misses scoped to raw source without a name search', async () => {
+    vi.stubEnv('CODEGRAPH_SEARCH_FUZZY', '1');
+    const search = vi.spyOn(CodeGraph.prototype, 'searchNodes');
+    const target = { symbol: 'PATH_SCOPED_RAW_MARKER', file: 'src/raw_scope_target.ts', line: 1 };
+    for (const args of [target, { targets: [target] }, {
+      targets: [{ file: target.file, symbols: [target.symbol] }],
+    }]) {
+      const out = await output('node', args);
+      expect(out).toContain('src/raw_scope_target.ts');
+      expect(out).toContain('belongs to the requested file');
+      expect(out).not.toContain('must not leak');
+    }
+    for (const symbol of ['FIRST', 'helpe', 'NamedContainer.METHOD']) {
+      const out = await output('node', { symbol, file: 'src/flow.ts', includeCode: true });
+      expect(out).toContain('not found');
+      expect(out).not.toContain('### helper');
+      expect(out).not.toContain('### first');
+    }
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  it('does not run a global name search to recover a missed literal identifier', async () => {
+    const search = vi.spyOn(CodeGraph.prototype, 'searchNodes');
+    const out = await output('text_search', { path: 'src/flow.ts', queries: ['FIRST', 'helpe'] });
+    expect(out).not.toContain('Case-insensitive');
+    expect(search).not.toHaveBeenCalled();
   });
 
   it('uses search path as a soft exact-candidate hint and skips line after a path miss', async () => {
