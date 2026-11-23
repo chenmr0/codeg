@@ -28,4 +28,6 @@
 // switching to this branch's extraction behavior.
 // v45: Restore C macros with multiline replacement-list comments and refresh
 // C++ overload edges affected by comments in source-spelled macro signatures.
-export const EXTRACTION_VERSION = 45;
+// v46: Re-resolve ordinary C++ overload calls using the call's argument count.
+// v47: Rebuild stored call edges after retiring ordinary C++ overload refinement.
+export const EXTRACTION_VERSION = 47;
