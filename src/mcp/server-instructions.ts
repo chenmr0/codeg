@@ -31,7 +31,7 @@ const TOOL_ROUTES: Record<string, string> = {
   narrow path and several queries. The repository root is too broad. A zero-match
   identifier can recover an exact symbol. Generated directories are skipped unless
   \`includeGenerated=true\` or the path identifies one exact generated file.`,
-  callers: `- To find who calls a symbol, use \`callers\`. Results are grouped by caller.
+  callers: `- To find a directed path X → Y, use callers(symbol=Y, from={symbol:X}) with file/line or signature when ambiguous. Search is internally bounded to 16 calls; no depth parameter is exposed. An incomplete or depth-limited search is not proof of disconnection.\n- To find who calls a symbol, use \`callers\`. Results are grouped by caller.
   Relationship lookups use exact case-sensitive names without similar-name recovery.
   Select with file + line or signature. Distinct overloads are kept separate.
   A virtual-dispatch family includes call sites attached to the base declaration.`,

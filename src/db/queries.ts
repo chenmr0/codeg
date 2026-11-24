@@ -2241,6 +2241,16 @@ export class QueryBuilder {
   /**
    * Get outgoing edges from a node
    */
+  /** Bounded adjacency for call paths, including explicit declaration bindings. */
+  getCallPathEdges(id: string, direction: 'outgoing' | 'incoming', limit: number): Edge[] {
+    const column = direction === 'outgoing' ? 'source' : 'target';
+    const rows = this.db.prepare(`SELECT * FROM edges WHERE
+      (${column} = ? AND kind = 'calls') OR
+      ((source = ? OR target = ?) AND kind = 'defines') LIMIT ?`)
+      .all(id, id, id, Math.max(1, Math.min(20001, Math.floor(limit)))) as EdgeRow[];
+    return rows.map(rowToEdge);
+  }
+
   getOutgoingEdges(sourceId: string, kinds?: EdgeKind[], provenance?: string): Edge[] {
     if ((kinds && kinds.length > 0) || provenance) {
       let sql = 'SELECT * FROM edges WHERE source = ?';

@@ -272,6 +272,36 @@ describe('MCP bounded batch context and literal search', () => {
   const output = async (tool: string, args: Record<string, unknown>) =>
     (await handler.execute(tool, args)).content.map((c) => c.text).join('\n');
 
+  it('callers path mode connects exact endpoints and keeps the default direct callers', async () => {
+    const out = await output('callers', { symbol: 'helper', from: { symbol: 'second', file: 'src/flow.ts' } });
+    expect(out).toContain('从静态索引找到调用路径 · 2 次调用');
+    expect(await handler.execute('callers', { symbol: 'helper', from: { symbol: 'second' } })).not.toHaveProperty('structuredContent');
+    expect(out).toContain('second'); expect(out).toContain('first'); expect(out).toContain('helper');
+    expect(out).toContain('src/flow.ts:');
+    const reverse = await output('callers', { symbol: 'second', from: { symbol: 'helper' } });
+    expect(reverse).toContain('当前静态索引中未找到调用路径');
+    const coverage = vi.spyOn(handler as any, 'legacyCoverageUnverified').mockReturnValue(true);
+    const unverified = await output('callers', { symbol: 'second', from: { symbol: 'helper' } });
+    expect(unverified).toContain('调用路径搜索未完成');
+    expect(unverified).not.toContain('当前静态索引中未找到调用路径');
+    coverage.mockRestore();
+
+    const missing = await output('callers', { symbol: 'helper', from: { symbol: 'UnknownExactEndpoint' } });
+    expect(missing).toContain('调用路径端点未确定');
+    expect(missing).not.toContain('当前静态索引中未找到调用路径');
+    const ambiguous = await output('callers', { symbol: 'helper', from: { symbol: 'rankedTarget' } });
+    expect(ambiguous).toContain('调用路径端点未确定');
+    expect(ambiguous).not.toContain('当前静态索引中未找到调用路径');
+    const badHint = await output('callers', { symbol: 'helper', from: { symbol: 'second', line: 9999 } });
+    expect(badHint).toContain('调用路径端点未确定');
+
+    const direct = await output('callers', { symbol: 'first' });
+    expect(direct).toContain('second'); expect(direct).not.toContain('从静态索引找到调用路径');
+    const schema = getStaticTools().find(t => t.name === 'callers')!.inputSchema as any;
+    expect(schema.properties).toHaveProperty('from');
+    expect(schema.properties).not.toHaveProperty('maxDepth');
+  });
+
   it('publishes both optimized MCP tools when requested', () => {
     vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'context,text_search');
     const names = getStaticTools().map((tool) => tool.name);

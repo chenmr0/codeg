@@ -1572,21 +1572,69 @@ program
  */
 program
   .command('callers <symbol>')
-  .description('Find all functions/methods that call a specific symbol')
+  .description('Find direct callers, or a directed call path from --from to <symbol>')
   .option('-p, --path <path>', 'Project path')
-  .option('-l, --limit <number>', 'Maximum results', '20')
+  .option('--from <symbol>', 'Starting function/method for a directed call path')
+  .option('--from-file <file>', 'Starting symbol file (requires --from)')
+  .option('--from-line <number>', 'Starting symbol definition line (requires --from)')
+  .option('--from-signature <signature>', 'Starting symbol signature (requires --from)')
+  .option('--file <file>', 'Target symbol file')
+  .option('--line <number>', 'Target symbol definition line')
+  .option('--signature <signature>', 'Target symbol signature')
+  .option('-l, --limit <number>', 'Maximum direct callers; does not limit path depth', '20')
   .option('-j, --json', 'Output as JSON')
-  .action(async (symbol: string, options: { path?: string; limit?: string; json?: boolean }) => {
+  .action(async (symbol: string, options: {
+    path?: string; limit?: string; json?: boolean; from?: string;
+    fromFile?: string; fromLine?: string; fromSignature?: string;
+    file?: string; line?: string; signature?: string;
+  }) => {
     const projectPath = resolveProjectPath(options.path);
 
     try {
+      if (options.from === undefined && [options.fromFile, options.fromLine, options.fromSignature].some(value => value !== undefined)) {
+        throw new Error('--from-file, --from-line and --from-signature require --from');
+      }
+      const parseLine = (value: string | undefined, flag: string) => {
+        if (value === undefined) return undefined;
+        if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 1) {
+          throw new Error(`${flag} must be a positive integer`);
+        }
+        return Number(value);
+      };
+      const line = parseLine(options.line, '--line');
+      const fromLine = parseLine(options.fromLine, '--from-line');
+      const useSharedHandler = options.from !== undefined || options.file !== undefined || line !== undefined || options.signature !== undefined;
       if (!isQueryProject(projectPath)) {
         error(`CodeGraph not initialized in ${projectPath}`);
         process.exit(1);
       }
 
       const { default: CodeGraph } = await loadCodeGraph();
-      const cg = await openQueryGraph(CodeGraph, projectPath);
+      // ToolHandler owns the read-generation pin; do not pass it an already pinned raw graph.
+      const cg = useSharedHandler
+        ? await CodeGraph.open(projectPath, { readOnly: true })
+        : await openQueryGraph(CodeGraph, projectPath);
+      if (useSharedHandler) {
+        const { ToolHandler } = await import('../mcp/tools');
+        const handler = new ToolHandler(cg);
+        try {
+          const result = await handler.execute('callers', {
+            projectPath: cg.getProjectRoot(), symbol, file: options.file, line, signature: options.signature,
+            limit: Number(options.limit),
+            ...(options.from !== undefined ? { from: {
+              symbol: options.from, file: options.fromFile, line: fromLine, signature: options.fromSignature,
+            } } : {}),
+          }, { transport: 'cli' });
+          if (options.json) console.log(JSON.stringify(options.from !== undefined ? result.structuredContent ?? result : result, null, 2));
+          else console.log(result.content.map(item => item.text).join('\n'));
+          if (result.isError) process.exitCode = 1;
+        } finally {
+          handler.closeAll();
+          cg.close();
+          await cg.whenIdle();
+        }
+        return;
+      }
       const limit = parseInt(options.limit || '20', 10);
 
       // exact: the argument IS a precise symbol name. The non-exact path goes

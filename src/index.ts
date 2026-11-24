@@ -2986,6 +2986,13 @@ export class CodeGraph {
   /**
    * Get outgoing edges from a node
    */
+  getCallPathEdges(id: string, direction: 'outgoing' | 'incoming', limit: number): Edge[] {
+    return this.withReadView(view => {
+      if (view !== this) return view.getCallPathEdges(id, direction, limit);
+      return this.queries.getCallPathEdges(id, direction, limit);
+    });
+  }
+
   getOutgoingEdges(nodeId: string, kinds?: EdgeKind[]): Edge[] {
     return this.withReadView(view => {
       if (view !== this) return view.getOutgoingEdges(nodeId, kinds);

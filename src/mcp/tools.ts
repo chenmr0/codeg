@@ -1,3 +1,5 @@
+import { findCallPath } from './call-path';
+import { formatCallPath } from './call-path-output';
 import { isStrictProjectBindingCurrent, type StrictProjectBinding } from './strict-project-binding';
 import { getListedMcpToolNames, isMcpToolAllowed } from './tool-visibility';
 import { getExploreBudget } from '../upstream-explore/mcp/budget-policy';
@@ -345,9 +347,12 @@ export interface ToolResult {
     text: string;
   }>;
   isError?: boolean;
+  structuredContent?: Record<string, unknown>;
 }
 
 export interface ToolExecutionOptions {
+  /** Internal CLI reuse; MCP's tool allowlist does not configure local commands. */
+  transport?: 'cli';
   /** Internal strict-session binding; never supplied through tool arguments. */
   boundProject?: StrictProjectBinding;
   /** Internal commit-on-send sink; never returned on the wire. */
@@ -740,11 +745,17 @@ export const tools: ToolDefinition[] = [
   {
     name: 'callers',
     annotations: { readOnlyHint: true },
-    description: 'List callers of one exact symbol/overload, with up to five sites per caller. Each source site shows its 1-based position, qualified caller name and enclosing line range. Use file and line or signature to select an overload. Ordinary C++ calls may link to a different overload. Ambiguous lookups return candidates with no graph traversal. For an exact override, callers include call sites attached to the base virtual declaration.',
+    description: 'With from, find an indexed directed call path from that exact endpoint to symbol, with call sites and explicit incomplete/not-found outcomes. Without from, list callers of one exact symbol/overload, with up to five sites per caller. Each source site shows its 1-based position, qualified caller name and enclosing line range. Use file and line or signature to select an overload. Ordinary C++ calls may link to a different overload. Ambiguous lookups return candidates with no graph traversal. For an exact override, callers include call sites attached to the base virtual declaration.',
     inputSchema: {
       type: 'object',
       properties: {
         ...relationshipTargetProperties,
+        from: {
+          type: 'object',
+          description: 'Optional exact start of a directed call path to symbol. Omit to list direct callers. No depth parameter; bounded search reports incomplete explicitly.',
+          properties: { ...relationshipTargetProperties },
+          required: ['symbol'],
+        },
         limit: {
           type: 'number',
           description: 'Maximum number of callers to return (default: 20)',
@@ -1803,7 +1814,7 @@ export class ToolHandler {
       const catchUpAdmission = await this.awaitCatchUpBudget();
       // Honor the optional tool allowlist (CODEGRAPH_MCP_TOOLS): a trimmed
       // surface rejects ablated tools defensively even if a client cached them.
-      if (!isMcpToolAllowed(toolName)) {
+      if (this.exploreSession.getStore()?.transport !== 'cli' && !isMcpToolAllowed(toolName)) {
         return this.errorResult(`Tool ${toolName} is disabled via CODEGRAPH_MCP_TOOLS`);
       }
       // Cross-cutting input validation. All tools accept an optional
@@ -3202,7 +3213,53 @@ export class ToolHandler {
   /**
    * Handle codegraph_callers
    */
+  private async handleCallPath(args: Record<string, unknown>): Promise<ToolResult> {
+    if (!args.from || typeof args.from !== 'object' || Array.isArray(args.from)) {
+      return this.errorResult('from must be an object containing an exact symbol and optional file/line/signature.');
+    }
+    const from = args.from as Record<string, unknown>;
+    if (Object.keys(from).some(key => !['symbol', 'file', 'line', 'signature'].includes(key))) {
+      return this.errorResult('from accepts only symbol, file, line, signature.');
+    }
+    const cg = this.getCodeGraph(args.projectPath as string | undefined);
+    // refs uses strict owner assertions and never scans raw text on endpoint misses.
+    const start = await this.resolveRelationshipTarget(cg, from, 'refs');
+    const unresolved = (endpoint: 'from' | 'to', result: ToolResult) => {
+      const detail = result.content.map(c => c.text).join('\n')
+        .replace('No refs traversal', 'No path traversal').replace('Retry `refs`', 'Retry `callers`');
+      const hint = endpoint === 'from'
+        ? 'MCP: set file/line/signature inside from. CLI: use --from-file/--from-line/--from-signature.'
+        : 'MCP: set file/line/signature on the target. CLI: use --file/--line/--signature.';
+      return this.callPathResponse('调用路径端点未确定 (' + endpoint + ')\n\n' + detail + '\n' + hint,
+        { status: 'PATH_ENDPOINT_UNRESOLVED', endpoint, message: detail, hint });
+    };
+    if ('result' in start) return unresolved('from', start.result);
+    const end = await this.resolveRelationshipTarget(cg, args, 'refs');
+    if ('result' in end) return unresolved('to', end.result);
+    if ([...start.target.nodes, ...end.target.nodes].some(n => !['function', 'method'].includes(n.kind))) {
+      return this.callPathResponse('调用路径端点未确定：起点和终点必须是函数或方法。',
+        { status: 'PATH_ENDPOINT_UNRESOLVED', reason: 'non_callable_endpoint' });
+    }
+    const result = findCallPath(cg, start.target.nodes, end.target.nodes,
+      (a, b) => this.sameRelationshipOverload(cg, a, b));
+    if (result.status === 'not_found' && (this.relationshipsPending() || this.legacyCoverageUnverified())) {
+      result.status = 'incomplete';
+      result.reason = 'relationship_coverage_unverified';
+    }
+
+    const formatted = formatCallPath(result, start.target.primary, end.target.primary);
+    return this.callPathResponse(formatted.text, formatted.json);
+  }
+
+  private callPathResponse(text: string, data: Record<string, unknown>): ToolResult {
+    return {
+      ...this.textResult(text),
+      ...(this.exploreSession.getStore()?.transport === 'cli' ? { structuredContent: data } : {}),
+    };
+  }
+
   private async handleCallers(args: Record<string, unknown>): Promise<ToolResult> {
+    if (args.from !== undefined) return this.handleCallPath(args);
     const cg = this.getCodeGraph(args.projectPath as string | undefined);
     const limit = clamp((args.limit as number) || 20, 1, 100);
     const resolved = await this.resolveRelationshipTarget(cg, args, 'callers');
