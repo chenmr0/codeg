@@ -29,6 +29,7 @@ import { isLanguageEnabled } from '../extraction/language-scope';
 import { memoryBudgetBytes } from './memory-budget';
 import { stripCommentsForRegex } from './strip-comments';
 import { cFnPointerDispatchEdges } from './c-fnptr-synthesizer';
+import { cppSpecializationArguments } from './cpp-templates';
 import {
   cppCallableOwnersMatch,
   cppParameterKey,
@@ -518,7 +519,8 @@ function flutterBuildEdges(queries: QueryBuilder, ctx: ResolutionContext): Edge[
  */
 function* cppOverrideEdges(
   queries: QueryBuilder,
-  subclassIds?: ReadonlySet<string>
+  subclassIds?: ReadonlySet<string>,
+  ctx?: ResolutionContext
 ): IterableIterator<Edge> {
   const seen = new Set<string>();
   const methodsOf = (classId: string): Node[] =>
@@ -526,6 +528,8 @@ function* cppOverrideEdges(
       .getOutgoingEdges(classId, ['contains'])
       .map((e) => queries.getNodeById(e.target))
       .filter((n): n is Node => !!n && n.kind === 'method');
+  // Explicit specializations of member templates are never virtual (#2609).
+  const overridable = (m: Node): boolean => !ctx || cppSpecializationArguments(m, ctx) === null;
   const classes: Iterable<Node> = subclassIds
     ? [...subclassIds]
         .map((id) => queries.getNodeById(id))
@@ -537,12 +541,12 @@ function* cppOverrideEdges(
     for (const ext of queries.getOutgoingEdges(cls.id, ['extends'])) {
       const base = queries.getNodeById(ext.target);
       if (!base || base.language !== 'cpp' || base.id === cls.id) continue;
-      const baseMethods = new Map(methodsOf(base.id).map((m) => [m.name, m]));
+      const baseMethods = new Map(methodsOf(base.id).filter(overridable).map((m) => [m.name, m]));
       let added = 0;
       for (const m of subMethods) {
         if (added >= MAX_CALLBACKS_PER_CHANNEL) break;
         const bm = baseMethods.get(m.name);
-        if (!bm || bm.id === m.id) continue;
+        if (!bm || bm.id === m.id || !overridable(m)) continue;
         const key = `${bm.id}>${m.id}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -2320,7 +2324,7 @@ export async function synthesizeCallbackEdges(
     // retain the extension-based behavior, including sidecar file languages.
     { name: 'pascalEdges', enabled: isLanguageEnabled('pascal'), run: () => pascalFormEdges(ctx) },
     { name: 'flutterEdges', enabled: has('dart'), run: () => flutterBuildEdges(queries, ctx) },
-    { name: 'cppEdges', enabled: has('cpp'), run: () => cppOverrideEdges(queries) },
+    { name: 'cppEdges', enabled: has('cpp'), run: () => cppOverrideEdges(queries, undefined, ctx) },
     { name: 'cppDeclDef', enabled: has('cpp'), run: () => cppDeclDefEdges(queries) },
     { name: 'cDeclDef', enabled: has('c'), run: () => cDeclDefEdges(queries) },
     { name: 'varDeclDef', enabled: has('c', 'cpp'), run: () => cCppVarDeclDefEdges(queries) },

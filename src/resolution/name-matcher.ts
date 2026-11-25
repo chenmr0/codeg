@@ -13,9 +13,19 @@ import { cppDeclaratorRegex as buildDeclaratorRegex, lastDeclarationBefore } fro
 import {
   cppAliasedClass,
   cppAliasedTypeName,
+  cppTemplateParameters,
   resolveCppAliasedType,
+  stripCppTemplateArguments,
 } from './cpp-type-aliases';
 import { cppMacroNamespaceFrames, cppNamespaceAliases } from './cpp-namespaces';
+import {
+  cppQualifierArguments,
+  cppQualifierSpecializationPool,
+  cppSpecializationPool,
+  cppTemplateArgumentsEnd,
+  splitCppTopLevel,
+} from './cpp-templates';
+import { cppLiteralsBlanked, cppNonCodeLines } from './cpp-raw-strings';
 
 /**
  * Try to resolve a path-like reference (e.g., "snippets/drawer-menu.liquid")
@@ -311,7 +321,8 @@ export function matchByExactName(
   ref: UnresolvedRef,
   context: ResolutionContext
 ): ResolvedRef | null {
-  const candidates = applyCppMemberScopeGate(applyReferenceGates(context.getNodesByName(ref.referenceName), ref), ref, context);
+  const rawCandidates = applyCppMemberScopeGate(applyReferenceGates(context.getNodesByName(ref.referenceName), ref), ref, context);
+  const candidates = cppSpecializationPool(rawCandidates, ref, context);
 
   if (candidates.length === 0) {
     return null;
@@ -439,10 +450,27 @@ export function matchByQualifiedName(
     (ref.language === 'cpp' || ref.language === 'c') && ref.referenceName.startsWith('::')
       ? ref.referenceName.slice(2)
       : ref.referenceName;
+
+  // A C++ name qualified by a template parameter of the enclosing scope
+  // (`CacheShard::ComputeHash` inside `template <class CacheShard>`) names a
+  // dependent member — never match an unrelated class via suffix (#2723).
+  if (ref.language === 'cpp' && lookupName.includes('::') && !ref.referenceName.startsWith('::')) {
+    const caller = context.getNodeById?.(ref.fromNodeId);
+    const head = lookupName.slice(0, lookupName.indexOf('::'));
+    if (caller && head && cppTemplateParameters(caller, context).has(head)) {
+      return null;
+    }
+  }
+
   const qualifiedCandidates = context.getNodesByQualifiedName(lookupName);
-  const candidates = ref.referenceKind === 'instantiates' || isCppInheritance(ref)
+  const gatedCandidates = ref.referenceKind === 'instantiates' || isCppInheritance(ref)
     ? applyReferenceGates(qualifiedCandidates, ref)
     : qualifiedCandidates;
+  const candidates = cppSpecializationPool(
+    cppQualifierSpecializationPool(gatedCandidates, ref, context),
+    ref,
+    context,
+  );
 
   if (candidates.length === 1) {
     return {
@@ -462,18 +490,31 @@ export function matchByQualifiedName(
       ? applyReferenceGates(namedCandidates, ref)
       : namedCandidates;
     const isCppScoped = (ref.language === 'cpp' || ref.language === 'c') && lookupName.includes('::');
-    for (const candidate of partialCandidates) {
-      const matched = isCppScoped
-        ? candidate.qualifiedName === lookupName || candidate.qualifiedName.endsWith(`::${lookupName}`)
-        : candidate.qualifiedName.endsWith(lookupName);
-      if (matched) {
-        return {
-          original: ref,
-          targetNodeId: candidate.id,
-          confidence: 0.85,
-          resolvedBy: 'qualified-name',
-        };
-      }
+    const matchedList = cppSpecializationPool(
+      cppQualifierSpecializationPool(
+        partialCandidates.filter((candidate) =>
+          isCppScoped
+            ? candidate.qualifiedName === lookupName || candidate.qualifiedName.endsWith(`::${lookupName}`)
+            : candidate.qualifiedName === lookupName ||
+              candidate.qualifiedName.endsWith(`::${lookupName}`) ||
+              candidate.qualifiedName.endsWith(`.${lookupName}`),
+        ),
+        ref,
+        context,
+      ),
+      ref,
+      context,
+    );
+    if (matchedList.length > 0) {
+      const ownLang = matchedList.filter((c) => sameLanguageFamily(c.language, ref.language));
+      const pool = ownLang.length > 0 ? ownLang : matchedList;
+      const chosen = pool.length === 1 ? pool[0]! : findBestMatch(ref, pool, context) ?? pool[0]!;
+      return {
+        original: ref,
+        targetNodeId: chosen.id,
+        confidence: 0.85,
+        resolvedBy: 'qualified-name',
+      };
     }
   }
 
@@ -564,6 +605,9 @@ function resolveMethodOnType(
       }
     }
   }
+  if (ref.language === 'cpp' && matches.length > 0) {
+    matches = cppSpecializationPool(cppQualifierSpecializationPool(matches, ref, context), ref, context);
+  }
   if (matches.length === 0) {
     // Conformance fallback: the method may be defined on a supertype `typeName`
     // extends, or on a protocol / trait it conforms to (e.g. a Swift protocol-
@@ -618,10 +662,10 @@ const CPP_NON_TYPE_TOKENS = new Set([
 ]);
 
 function normalizeCppTypeName(typeName: string): string | null {
-  const normalized = typeName
+  const unwrapped = unwrapCppHolderType(typeName);
+  const normalized = stripCppTemplateArguments(unwrapped)
     .replace(/\b(const|volatile|mutable|typename|class|struct)\b/g, ' ')
     .replace(/[&*]+/g, ' ')
-    .replace(/<[^>]*>/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -633,14 +677,117 @@ function normalizeCppTypeName(typeName: string): string | null {
   return last;
 }
 
-// Large sources use compact declaration evidence. Small sources and external
-// contexts retain the same backward scan and forward header fallback.
-function inferCppReceiverType(
+/** Extract top-level template arguments from a written C++ type like `std::map<K, V>`. */
+function extractCppTemplateArgs(rawType: string): string[] | null {
+  const open = rawType.indexOf('<');
+  if (open < 0) return null;
+  const end = cppTemplateArgumentsEnd(rawType, open);
+  if (end <= open) return null;
+  const args = splitCppTopLevel(rawType.slice(open + 1, end));
+  return args.length > 0 ? args : null;
+}
+
+const CPP_HOLDER_WRAPPERS = new Set([
+  'unique_ptr', 'shared_ptr', 'weak_ptr', 'optional', 'StatusOr', 'reference_wrapper',
+]);
+
+const CPP_SEQ_CONTAINERS = new Set([
+  'vector', 'list', 'deque', 'set', 'multiset', 'unordered_set', 'flat_hash_set',
+  'array', 'span', 'small_vector', 'autovector',
+]);
+
+const CPP_MAP_CONTAINERS = new Set([
+  'map', 'multimap', 'unordered_map', 'flat_hash_map', 'btree_map',
+]);
+
+/**
+ * Unwrap C++ standard smart-pointer / holder wrappers (`std::unique_ptr<T>`,
+ * `std::shared_ptr<T>`, `std::optional<T>`, `absl::StatusOr<T>`) and container
+ * iterators (`std::vector<T>::iterator` -> `T`, `std::map<K, V>::iterator` ->
+ * `std::pair<K, V>`) so member calls resolve on the held/element type.
+ */
+function unwrapCppHolderType(rawType: string, depth = 0): string {
+  if (depth > 2) return rawType;
+  const clean = rawType
+    .replace(/\b(?:const|volatile|mutable|typename|struct|class)\b/g, ' ')
+    .replace(/[*&]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!clean.includes('<')) return rawType;
+
+  // Container iterator: `std::vector<T>::const_iterator` or `std::map<K, V>::iterator`
+  const iterMatch = clean.match(/^(.+?)\s*::\s*(?:const_)?(?:reverse_)?iterator$/);
+  if (iterMatch && iterMatch[1]) {
+    const container = iterMatch[1].trim();
+    const containerHead = stripCppTemplateArguments(container).split('::').filter(Boolean).pop() ?? '';
+    const args = extractCppTemplateArgs(container);
+    if (args && args.length >= 1) {
+      if (CPP_SEQ_CONTAINERS.has(containerHead)) {
+        return unwrapCppHolderType(args[0]!, depth + 1);
+      }
+      if (CPP_MAP_CONTAINERS.has(containerHead) && args.length >= 2) {
+        return `std::pair<${args[0]!}, ${args[1]!}>`;
+      }
+    }
+  }
+
+  // Smart pointer / optional / StatusOr wrapper: `std::unique_ptr<Foo, Del>`
+  const open = clean.indexOf('<');
+  if (open > 0) {
+    const end = cppTemplateArgumentsEnd(clean, open);
+    // Only unwrap when the `<...>` reaches the end of the type (not `SkipList<K, V>::Iterator`).
+    if (end > open && clean.slice(end + 1).trim() === '') {
+      const head = clean.slice(0, open).split('::').filter(Boolean).pop() ?? '';
+      if (CPP_HOLDER_WRAPPERS.has(head)) {
+        const args = splitCppTopLevel(clean.slice(open + 1, end));
+        if (args[0]) return unwrapCppHolderType(args[0], depth + 1);
+      }
+    }
+  }
+  return rawType;
+}
+
+/** Extract the element type of a C++ container for range-based `for` loops. */
+function unwrapCppContainerElement(rawType: string): string | null {
+  const clean = rawType
+    .replace(/\b(?:const|volatile|mutable|typename|struct|class)\b/g, ' ')
+    .replace(/[*&]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const open = clean.indexOf('<');
+  if (open <= 0) return null;
+  const end = cppTemplateArgumentsEnd(clean, open);
+  if (end <= open) return null;
+  const head = clean.slice(0, open).split('::').filter(Boolean).pop() ?? '';
+  const args = splitCppTopLevel(clean.slice(open + 1, end));
+  if (args.length >= 1 && CPP_SEQ_CONTAINERS.has(head)) return args[0]!;
+  if (args.length >= 2 && CPP_MAP_CONTAINERS.has(head)) return `std::pair<${args[0]!}, ${args[1]!}>`;
+  return null;
+}
+
+/** Match multi-declarator lines such as `Widget first, *second;` for `receiverName`. */
+function matchMultiDeclarator(line: string, escapedReceiver: string): string | null {
+  const re = new RegExp(
+    `(?:^|[;{(])\\s*(?:(?:const|volatile|static|mutable|extern|thread_local|register|typename|struct|class)\\s+)*` +
+    `([A-Za-z_][\\w:]*(?:\\s*<[^;=(){}]+>)?)\\s+(?:[*&\\s]*[A-Za-z_]\\w*(?:\\s*=[^,;]+)?\\s*,\\s*)+[*&\\s]*\\b${escapedReceiver}\\b\\s*(?=[;=,)\\[{(]|$)`,
+  );
+  const m = line.match(re);
+  return m?.[1] ?? null;
+}
+
+/**
+ * Infer the full written raw C++ type of `receiverName` (retaining template
+ * arguments such as `UnownedPtr<DB>` or `std::map<K, V>::iterator`), using
+ * `CppReceiverDeclarationCache` on large files and raw-string/block-comment
+ * masking on ordinary source scans.
+ */
+function inferCppReceiverRawType(
   receiverName: string,
   ref: UnresolvedRef,
   context: ResolutionContext,
   depth = 0,
 ): string | null {
+  if (depth > 3) return null;
   const indexed = context.getCppReceiverDeclarations?.(ref.filePath, receiverName);
   const lines = indexed ? null : context.getFileLines
     ? context.getFileLines(ref.filePath)
@@ -652,33 +799,48 @@ function inferCppReceiverType(
   const escapedReceiver = receiverName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const receiverPattern = new RegExp(`\\b${escapedReceiver}\\b`);
   const declaratorRegex = buildDeclaratorRegex(escapedReceiver);
+  const rangeForRegex = new RegExp(
+    `\\bfor\\s*\\(\\s*(?:const\\s+)?auto\\s*[&*]*\\s*\\b${escapedReceiver}\\b\\s*:\\s*([A-Za-z_]\\w*)`,
+  );
+  const bareDeclaratorLineRegex = new RegExp(`^\\s*[*&]*\\s*${escapedReceiver}\\b\\s*(?=[;=,)\\[{(]|$)`);
+  const nonCode = indexed ? null : cppNonCodeLines(ref.filePath, context);
 
-  // Only source-spelled evidence is reused. In particular, an auto initializer
-  // is evaluated against the CURRENT graph, even when its line is cached.
   const start = indexed ? lastDeclarationBefore(indexed.declarations, callLineIndex) : callLineIndex;
   for (let i = start; i >= 0; i--) {
     const declaration = indexed?.declarations[i];
-    const line = indexed ? indexed.lineText(declaration!.line) : lines![i];
-    if (!line || (!indexed && !receiverPattern.test(line))) continue;
+    const rawLine = indexed ? indexed.lineText(declaration!.line) : lines![i];
+    if (!rawLine || (!indexed && !receiverPattern.test(rawLine))) continue;
+    const line = nonCode ? cppLiteralsBlanked(rawLine, i + 1, nonCode) : rawLine;
+    if (!line.trim()) continue;
 
-    const rawType = declaration ? declaration.rawType : line.match(declaratorRegex)?.[1];
+    // Range-based for: `for (const auto& item : items)`
+    if (!indexed) {
+      const rf = line.match(rangeForRegex);
+      if (rf && rf[1] && rf[1] !== receiverName) {
+        const containerType = inferCppReceiverRawType(rf[1], ref, context, depth + 1);
+        const elem = containerType ? unwrapCppContainerElement(containerType) : null;
+        if (elem) return elem;
+      }
+    }
+
+    let rawType = declaration
+      ? declaration.rawType
+      : line.match(declaratorRegex)?.[1] ?? matchMultiDeclarator(line, escapedReceiver) ?? undefined;
+
+    // Multi-line declaration: type on line `i - 1`, declarator on line `i`.
+    if (rawType === undefined && !indexed && i > 0 && bareDeclaratorLineRegex.test(line)) {
+      const prevLine = nonCode ? cppLiteralsBlanked(lines![i - 1]!, i, nonCode) : lines![i - 1]!;
+      const prevType = prevLine.match(/([A-Za-z_][\w:]*(?:\s*<[^;=(){}]+>)?(?:\s*[*&]+)?)\s*$/)?.[1];
+      if (prevType && normalizeCppTypeName(prevType)) rawType = prevType;
+    }
+
     if (rawType !== undefined) {
       const normalized = normalizeCppTypeName(rawType);
       if (normalized === 'auto') {
-        // `auto x = Foo::instance();` — the declared type is deduced; recover it
-        // from the initializer (call return type / construction) (#645).
         const initType = inferCppAutoInitializerType(line, receiverName, ref, context, depth);
         if (initType) return initType;
-        // No usable initializer on this line — keep scanning earlier ones.
       } else if (normalized) {
-        if (ref.language === 'cpp') {
-          const aliased = resolveCppAliasedType(rawType, ref, context);
-          if (aliased === null) return null;
-          if (aliased) {
-            return cppAliasedClass(aliased, context, ref) ?? cppAliasedTypeName(aliased);
-          }
-        }
-        return normalized;
+        return rawType.trim();
       }
     }
   }
@@ -693,19 +855,9 @@ function inferCppReceiverType(
     if (!context.fileExists(headerPath)) continue;
     const headerIndex = context.getCppReceiverDeclarations?.(headerPath, receiverName);
     if (headerIndex) {
-      // Headers retain the original FORWARD scan and skip auto declarations.
       for (const declaration of headerIndex.declarations) {
         const normalized = normalizeCppTypeName(declaration.rawType);
-        if (normalized && normalized !== 'auto') {
-          if (ref.language === 'cpp') {
-            const aliased = resolveCppAliasedType(declaration.rawType, ref, context);
-            if (aliased === null) return null;
-            if (aliased) {
-              return cppAliasedClass(aliased, context, ref) ?? cppAliasedTypeName(aliased);
-            }
-          }
-          return normalized;
-        }
+        if (normalized && normalized !== 'auto') return declaration.rawType.trim();
       }
       continue;
     }
@@ -713,27 +865,212 @@ function inferCppReceiverType(
       ? context.getFileLines(headerPath)
       : context.readFile(headerPath)?.split(/\r?\n/);
     if (!headerLines) continue;
+    const headerNonCode = cppNonCodeLines(headerPath, context);
 
-    for (const line of headerLines) {
-      if (!receiverPattern.test(line)) continue;
-      const declaratorMatch = line.match(declaratorRegex);
-      if (!declaratorMatch) continue;
-      const rawHeaderType = declaratorMatch[1] ?? '';
+    for (let h = 0; h < headerLines.length; h++) {
+      const rawLine = headerLines[h]!;
+      if (!receiverPattern.test(rawLine)) continue;
+      const line = cppLiteralsBlanked(rawLine, h + 1, headerNonCode);
+      const rawHeaderType = line.match(declaratorRegex)?.[1] ?? matchMultiDeclarator(line, escapedReceiver);
+      if (!rawHeaderType) continue;
       const normalized = normalizeCppTypeName(rawHeaderType);
-      if (normalized && normalized !== 'auto') {
-        if (ref.language === 'cpp') {
-          const aliased = resolveCppAliasedType(rawHeaderType, ref, context);
-          if (aliased === null) return null;
-          if (aliased) {
-            return cppAliasedClass(aliased, context, ref) ?? cppAliasedTypeName(aliased);
-          }
-        }
-        return normalized;
-      }
+      if (normalized && normalized !== 'auto') return rawHeaderType.trim();
     }
   }
 
   return null;
+}
+
+/** Resolve a written C++ raw type (aliases + holder/iterator unwrapping) to a class name. */
+function resolveCppTypeFromRaw(
+  rawType: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+): string | null {
+  if (ref.language === 'cpp') {
+    const unwrapped = unwrapCppHolderType(rawType);
+    const aliased = resolveCppAliasedType(unwrapped, ref, context);
+    if (aliased === null) return null;
+    if (aliased) {
+      return cppAliasedClass(aliased, context, ref) ?? cppAliasedTypeName(aliased);
+    }
+    return normalizeCppTypeName(unwrapped);
+  }
+  return normalizeCppTypeName(rawType);
+}
+
+// Large sources use compact declaration evidence. Small sources and external
+// contexts retain the same backward scan and forward header fallback.
+function inferCppReceiverType(
+  receiverName: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  depth = 0,
+): string | null {
+  const rawType = inferCppReceiverRawType(receiverName, ref, context, depth);
+  return rawType ? resolveCppTypeFromRaw(rawType, ref, context) : null;
+}
+
+/**
+ * Look up the raw declared type of field `fieldName` on C++ class `ownerType`
+ * or one of its supertypes (up to depth 4). Supports inherited member chains
+ * such as `options.statistics->getTickerCount()` (#2628).
+ */
+function lookupCppFieldRawType(
+  ownerType: string,
+  fieldName: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  depth = 0,
+): string | null {
+  if (depth > 4) return null;
+  const want = `${ownerType}::${fieldName}`;
+  const candidates = context.getNodesByName(fieldName).filter(
+    (n) =>
+      (n.kind === 'field' || n.kind === 'property') &&
+      (n.language === 'cpp' || n.language === 'c') &&
+      (n.qualifiedName === want || n.qualifiedName.endsWith(`::${want}`)),
+  );
+  for (const field of candidates) {
+    if (field.signature) {
+      const idx = field.signature.lastIndexOf(fieldName);
+      if (idx > 0) {
+        const raw = field.signature.slice(0, idx).trim();
+        if (raw && normalizeCppTypeName(raw)) return raw;
+      }
+    }
+    const lines = context.getFileLines?.(field.filePath) ?? context.readFile(field.filePath)?.split(/\r?\n/);
+    const line = lines?.[field.startLine - 1];
+    if (line) {
+      const escaped = fieldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const m = line.match(buildDeclaratorRegex(escaped))?.[1] ?? matchMultiDeclarator(line, escaped);
+      if (m && normalizeCppTypeName(m)) return m.trim();
+    }
+  }
+  if (context.getSupertypes) {
+    for (const base of context.getSupertypes(ownerType, ref.language)) {
+      const via = lookupCppFieldRawType(base, fieldName, ref, context, depth + 1);
+      if (via) return via;
+    }
+  }
+  return null;
+}
+
+/**
+ * Follow a dotted C++ receiver chain (`options.statistics`, `it.second`) to
+ * the raw type of its final segment (#2601, #2628).
+ */
+function resolveCppMemberChainRawType(
+  chain: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+): string | null {
+  const parts = chain.split('.').filter(Boolean);
+  if (parts.length < 2) return null;
+  let currentRaw = inferCppReceiverRawType(parts[0]!, ref, context);
+  if (!currentRaw) return null;
+
+  for (let i = 1; i < parts.length; i++) {
+    const step = parts[i]!;
+    const unwrapped = unwrapCppHolderType(currentRaw);
+    if (step === 'first' || step === 'second') {
+      const head = stripCppTemplateArguments(unwrapped).split('::').filter(Boolean).pop() ?? '';
+      if (head === 'pair') {
+        const args = extractCppTemplateArgs(unwrapped);
+        if (args && args.length >= 2) {
+          currentRaw = step === 'first' ? args[0]! : args[1]!;
+          continue;
+        }
+      }
+    }
+    const owner = resolveCppTypeFromRaw(unwrapped, ref, context);
+    if (!owner) return null;
+    let nextRaw = lookupCppFieldRawType(owner, step, ref, context);
+    if (!nextRaw) {
+      const arrowTarget = resolveCppOperatorArrowRawType(currentRaw, ref, context, 0);
+      const arrowOwner = arrowTarget ? resolveCppTypeFromRaw(arrowTarget, ref, context) : null;
+      if (arrowOwner) nextRaw = lookupCppFieldRawType(arrowOwner, step, ref, context);
+    }
+    if (!nextRaw) return null;
+    currentRaw = nextRaw;
+  }
+  return currentRaw;
+}
+
+/**
+ * Follow a project C++ class's `operator->` (or `operator*`) to its target raw
+ * type, binding the class's template parameters to the written arguments of
+ * `rawType` (`UnownedPtr<DB>`'s `T* operator->()` -> `DB*`, `FileSystemPtr`'s
+ * `std::shared_ptr<FileSystem> operator->()` -> `FileSystem`) (#2735).
+ */
+function resolveCppOperatorArrowRawType(
+  rawType: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  hops = 0,
+): string | null {
+  if (hops > 2) return null;
+  const unwrapped = unwrapCppHolderType(rawType);
+  const owner = resolveCppTypeFromRaw(unwrapped, ref, context);
+  if (!owner) return null;
+
+  const arrowOps = context.getMethodMatches
+    ? context.getMethodMatches(owner, 'operator->', 'cpp')
+    : context.getNodesByName('operator->').filter(
+        (n) => n.kind === 'method' && n.language === 'cpp' &&
+          (n.qualifiedName === `${owner}::operator->` || n.qualifiedName.endsWith(`::${owner}::operator->`)),
+      );
+  const ops = arrowOps.length > 0
+    ? arrowOps
+    : (context.getMethodMatches
+      ? context.getMethodMatches(owner, 'operator*', 'cpp')
+      : context.getNodesByName('operator*').filter(
+          (n) => n.kind === 'method' && n.language === 'cpp' &&
+            (n.qualifiedName === `${owner}::operator*` || n.qualifiedName.endsWith(`::${owner}::operator*`)),
+        ));
+  if (ops.length === 0) return null;
+
+  const op = ops[0]!;
+  // Read full return type from source head so template parameters (`T*`) and
+  // wrappers (`std::shared_ptr<FileSystem>`) are preserved even when returnType
+  // stripped template arguments.
+  let retRaw: string | null = null;
+  const lines = context.getFileLines?.(op.filePath) ?? context.readFile(op.filePath)?.split(/\r?\n/);
+  const head = lines?.slice(Math.max(0, op.startLine - 1), op.startLine + 2).join(' ') ?? '';
+  const opMatch = head.match(/([A-Za-z_][\w:]*(?:\s*<[^;{}]+>)?(?:\s*[*&]+)?)\s*(?:[A-Za-z_]\w*::)*operator\s*(?:->|\*)\s*\(/);
+  if (opMatch && opMatch[1]) {
+    retRaw = opMatch[1].trim();
+  } else if (op.returnType) {
+    retRaw = op.returnType;
+  }
+  if (!retRaw) return null;
+
+  // Bind the class's template parameters (`UnownedPtr<DB>` -> `T` => `DB`).
+  const clsNode = context.getNodesByName(owner).find(
+    (n) => n.language === 'cpp' && (n.kind === 'class' || n.kind === 'struct') && n.typeParameters && n.typeParameters.length > 0,
+  );
+  const writtenArgs = extractCppTemplateArgs(unwrapped);
+  if (clsNode?.typeParameters && writtenArgs && writtenArgs.length > 0) {
+    let bound = retRaw;
+    for (let i = 0; i < clsNode.typeParameters.length; i++) {
+      const param = clsNode.typeParameters[i];
+      const arg = writtenArgs[i]?.trim();
+      if (param && arg) {
+        bound = bound.replace(new RegExp(`(?<![\\w$])${param.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w$])`, 'g'), arg);
+      }
+    }
+    retRaw = bound;
+  }
+
+  const nextUnwrapped = unwrapCppHolderType(retRaw);
+  const nextOwner = resolveCppTypeFromRaw(nextUnwrapped, ref, context);
+  if (!nextOwner || nextOwner === owner) return null;
+  // If `operator->` returns a non-pointer class (another smart pointer), chain `->`.
+  if (arrowOps.length > 0 && !retRaw.includes('*') && nextUnwrapped === retRaw) {
+    const deeper = resolveCppOperatorArrowRawType(retRaw, ref, context, hops + 1);
+    if (deeper) return deeper;
+  }
+  return nextUnwrapped;
 }
 
 /**
@@ -1105,10 +1442,21 @@ export function matchMethodCall(
       // Inheritance remains supported; existing alias heuristics stay unchanged.
       return resolveMethodOnType(objectOrClass!, methodName!, ref, context, 0.85, 'qualified-name');
     }
+    // A qualified call through a class template specialization (`formatter<int>::format`)
+    // never falls through to another class's method (#2725).
+    if (
+      cppQualifierArguments(ref, context) !== null &&
+      context.getNodesByName(objectOrClass!).some((n) => n.language === 'cpp' && (n.kind === 'class' || n.kind === 'struct'))
+    ) {
+      return null;
+    }
   }
 
   if (ref.language === 'cpp' && dotMatch) {
-    const inferredType = inferCppReceiverType(objectOrClass!, ref, context);
+    const rawInferredType = objectOrClass!.includes('.')
+      ? resolveCppMemberChainRawType(objectOrClass!, ref, context)
+      : inferCppReceiverRawType(objectOrClass!, ref, context);
+    const inferredType = rawInferredType ? resolveCppTypeFromRaw(rawInferredType, ref, context) : null;
     if (inferredType) {
       const typedMatch = resolveMethodOnType(
         inferredType,
@@ -1120,6 +1468,22 @@ export function matchMethodCall(
       );
       if (typedMatch) {
         return typedMatch;
+      }
+      // Project smart pointers / iterators implementing `operator->` / `operator*` (#2735).
+      if (rawInferredType) {
+        const arrowRaw = resolveCppOperatorArrowRawType(rawInferredType, ref, context, 0);
+        const arrowType = arrowRaw ? resolveCppTypeFromRaw(arrowRaw, ref, context) : null;
+        if (arrowType) {
+          const arrowMatch = resolveMethodOnType(
+            arrowType,
+            methodName!,
+            ref,
+            context,
+            0.9,
+            'instance-method',
+          );
+          if (arrowMatch) return arrowMatch;
+        }
       }
       // A source-spelled PARAMETER is strong receiver evidence. If its
       // indexed class has no such method, don't fall back to another class's

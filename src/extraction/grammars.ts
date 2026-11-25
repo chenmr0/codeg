@@ -340,6 +340,10 @@ export function detectLanguage(filePath: string, source?: string): Language {
     const code = maskCStyleCommentsAndLiterals(source);
     if (looksLikeCpp(code)) return 'cpp';
     if (looksLikeObjc(code)) return 'objc';
+    // Declaration-only C++ headers (#3397) — checked after Objective-C,
+    // whose `NSArray<NSString *> *` generics and block parameter lists share
+    // its shapes.
+    if (findCppDeclarationSyntax(source) !== null) return 'cpp';
   }
 
   return lang;
@@ -454,6 +458,127 @@ export function maskCStyleCommentsAndLiterals(source: string): string {
  */
 function looksLikeCpp(code: string): boolean {
   return /\bnamespace\b|\bclass\s+\w+(?:\s+final)?\s*[:{;]|\btemplate\s*<|\b(?:public|private|protected)\s*:|\bvirtual\b|\busing\s+(?:namespace\b|\w+\s*=|\w+::)|\b(?:constexpr|consteval|constinit|noexcept|decltype|nullptr)\b|\benum\s+(?:class|struct)\s+\w+|\b(?:static_cast|reinterpret_cast|const_cast|dynamic_cast)\s*<|\bstd::/.test(code);
+}
+
+const C_NOISE_RE = /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:[^"\\\n]|\\(?:\r\n|[\s\S]))*"|'(?:[^'\\\n]|\\(?:\r\n|[\s\S]))*'/g;
+const C_DIRECTIVE_RE = /^[ \t]*#(?:[^\\\n]|\\(?:\r\n|[\s\S]))*/gm;
+
+function cDeclarationView(source: string): string {
+  return source.replace(C_NOISE_RE, ' ').replace(C_DIRECTIVE_RE, '');
+}
+
+const CPP_ID = String.raw`[A-Za-z_]\w*`;
+const CPP_QID = String.raw`${CPP_ID}(?:::${CPP_ID})*`;
+const CPP_TEMPLATE_ARGS = String.raw`<[\w\s:*,]*(?:<[\w\s:*,]*>[\w\s:*,]*)*>`;
+const C_STATEMENT_START = String.raw`(?:^|[;{}])\s*`;
+
+const CPP_CONST_REF_RE = new RegExp(
+  String.raw`\bconst\s+(?:(?:unsigned|signed|short|long|struct|union|enum|class|typename)\s+)*` +
+    String.raw`${CPP_QID}(?:${CPP_TEMPLATE_ARGS})?(?:\s*\*)*\s*&(?![&=])|\bconst\s*&(?![&=])`
+);
+
+const CPP_TEMPLATE_DECLARATION_RE = new RegExp(
+  C_STATEMENT_START +
+    String.raw`(?:(?:extern|static|inline|const|volatile|typedef|constexpr|thread_local|mutable)\s+)*` +
+    String.raw`${CPP_QID}${CPP_TEMPLATE_ARGS}[\s*&]*(?:const\b[\s*&]*)?${CPP_ID}\s*[;=(\[{]`
+);
+
+const CPP_FUNCTION_HEAD_RE = new RegExp(
+  C_STATEMENT_START + String.raw`((?:${CPP_QID}(?:${CPP_TEMPLATE_ARGS})?[\s*&]+){1,8})(${CPP_ID})\s*\(`,
+  'g'
+);
+
+const C_STATEMENT_KEYWORDS = new Set([
+  'return', 'else', 'if', 'while', 'for', 'switch', 'do', 'case', 'default', 'goto', 'break', 'continue',
+  'sizeof', 'asm', '__asm', '__asm__',
+]);
+
+const C_DECL_SPECIFIERS = new Set([
+  'extern', 'static', 'inline', '__inline', '__inline__', 'const', 'volatile', 'register', 'typedef',
+  'restrict', '__restrict', '__extension__', 'thread_local', '_Thread_local', '__thread', 'constexpr',
+]);
+
+const C_NOT_FUNCTION_NAMES = new Set([
+  'if', 'while', 'for', 'switch', 'return', 'sizeof', 'typeof', '__typeof', '__typeof__', 'typeof_unqual',
+  '_Alignof', 'alignof', '__alignof__', '_Alignas', 'alignas', '_Atomic', '_Generic', '_Static_assert',
+  'static_assert', '__attribute', '__attribute__', '__declspec', 'asm', '__asm', '__asm__', 'volatile',
+  '__volatile__', 'decltype', 'noexcept', 'throw', 'defined', '__builtin_offsetof', '__builtin_va_arg',
+]);
+
+function topLevelParameters(code: string, open: number): string | null {
+  let depth = 0;
+  let nested = false;
+  let close = -1;
+  const end = Math.min(code.length, open + 4000);
+  for (let i = open + 1; i < end && close < 0; i++) {
+    const ch = code.charCodeAt(i);
+    if (ch === 0x3b /* ; */ || ch === 0x7b /* { */ || ch === 0x7d /* } */) return null;
+    if (ch === 0x28 /* ( */ || ch === 0x5b /* [ */) {
+      depth++;
+      nested = true;
+    } else if (ch === 0x29 /* ) */ || ch === 0x5d /* ] */) {
+      if (depth === 0) {
+        if (ch !== 0x29) return null;
+        close = i;
+      } else depth--;
+    }
+  }
+  if (close < 0) return null;
+  let params = code.slice(open + 1, close);
+  if (!/[&=<]/.test(params)) return null;
+  while (nested && /[([]/.test(params)) {
+    const flat = params.replace(/\([^()[\]]*\)|\[[^()[\]]*\]/g, ' ');
+    if (flat === params) return null;
+    params = flat;
+  }
+  return params;
+}
+
+const CPP_REFERENCE_PARAMETER_RE = /[\w>*]&(?=[\s,]|$)|[\w>*]\s+&(?=[A-Za-z_])|[\w>*]\s*&\s*(?:,|$)/;
+const CPP_DEFAULT_ARGUMENT_RE = new RegExp(
+  String.raw`(?:^|,)\s*(?:${CPP_QID}(?:${CPP_TEMPLATE_ARGS})?[\s*&]+)+${CPP_ID}\s*=(?!=)`
+);
+const CPP_TEMPLATE_PARAMETER_RE = new RegExp(
+  String.raw`(?:^|,)\s*(?:(?:const|volatile|struct|class|typename|enum)\s+)*${CPP_QID}${CPP_TEMPLATE_ARGS}`
+);
+
+function hasCppParameterSyntax(params: string): boolean {
+  return (
+    CPP_REFERENCE_PARAMETER_RE.test(params) ||
+    CPP_DEFAULT_ARGUMENT_RE.test(params) ||
+    CPP_TEMPLATE_PARAMETER_RE.test(params)
+  );
+}
+
+/**
+ * Heuristic: does a `.h` file declare something with syntax only C++ has
+ * (#3397)? Covers declaration-only C++ headers with reference parameters,
+ * default arguments, or template-instantiated types.
+ */
+export function findCppDeclarationSyntax(source: string): string | null {
+  if (/^[ \t]*#[ \t]*import\b/m.test(source)) return null;
+  const code = cDeclarationView(source);
+  if (code.includes('@')) return null;
+
+  const constRef = CPP_CONST_REF_RE.exec(code);
+  if (constRef) return constRef[0].trim();
+  const templateDecl = CPP_TEMPLATE_DECLARATION_RE.exec(code);
+  if (templateDecl) return templateDecl[0].replace(/^[;{}]/, '').trim();
+
+  CPP_FUNCTION_HEAD_RE.lastIndex = 0;
+  for (let m = CPP_FUNCTION_HEAD_RE.exec(code); m; m = CPP_FUNCTION_HEAD_RE.exec(code)) {
+    const name = m[2]!;
+    if (C_NOT_FUNCTION_NAMES.has(name) || /^_*[A-Z][A-Z0-9_]*$/.test(name)) continue;
+    const words = m[1]!.replace(/<[^<>]*(?:<[^<>]*>[^<>]*)*>/g, ' ').match(/[A-Za-z_]\w*/g) ?? [];
+    if (words.some((w) => C_STATEMENT_KEYWORDS.has(w))) continue;
+    if (words.every((w) => C_DECL_SPECIFIERS.has(w))) continue;
+    const open = m.index + m[0].length - 1;
+    const params = topLevelParameters(code, open);
+    if (params !== null && hasCppParameterSyntax(params)) {
+      return `${m[0].replace(/^[;{}]/, '').trim()}${params})`;
+    }
+  }
+  return null;
 }
 
 /**

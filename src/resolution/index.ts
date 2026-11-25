@@ -43,6 +43,9 @@ import { ResolutionTextCache } from './text-cache';
 import { CppReceiverDeclarationCache } from './cpp-receiver-index';
 import { refineCppOverload } from './cpp-overload';
 import { isCppSupertypeRef, matchCppSupertype, clearCppSupertypeMemos } from './cpp-supertypes';
+import { isCppConstructorRef, matchCppConstructor } from './cpp-constructor';
+import { clearCppTemplateMemos } from './cpp-templates';
+import { clearCppRawStringMemos } from './cpp-raw-strings';
 import { clearCppTypeAliasMemos } from './cpp-type-aliases';
 import { clearCppNamespaceMemos } from './cpp-namespaces';
 import { measureResolution, ResolutionDiagnostics } from './diagnostics';
@@ -458,6 +461,8 @@ export class ReferenceResolver {
       clearCppTypeAliasMemos(this.context);
       clearCppSupertypeMemos(this.context);
       clearCppNamespaceMemos(this.context);
+      clearCppTemplateMemos(this.context);
+      clearCppRawStringMemos(this.context);
     }
   }
 
@@ -1042,6 +1047,12 @@ export class ReferenceResolver {
     // scoping directly and never falls through to generic name heuristics.
     if (isCppSupertypeRef(ref)) {
       return matchCppSupertype(ref, this.context);
+    }
+
+    // C++ stack construction (`ns::T::T/<arity>`) resolves directly to the
+    // matching constructor overload and never falls through to generic matchers.
+    if (isCppConstructorRef(ref)) {
+      return matchCppConstructor(ref, this.context);
     }
 
     // Function-as-value references (`&fn`, `&Cls::method`, callback tables)

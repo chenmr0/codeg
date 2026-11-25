@@ -28,11 +28,57 @@ function findDeclaratorQualifiedId(declarator: SyntaxNode): SyntaxNode | undefin
   return undefined;
 }
 
+/**
+ * Strip balanced `<...>` template argument lists from a C++ type or qualified
+ * name (e.g. `Box<T>::get` -> `Box::get`, `std::map<K, std::vector<V>>` -> `std::map`).
+ */
+export function stripCppTemplateArgs(text: string): string {
+  if (!text.includes('<')) return text.trim();
+  let out = '';
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === '<') {
+      depth++;
+    } else if (ch === '>') {
+      if (depth > 0) depth--;
+      else out += ch;
+    } else if (depth === 0) {
+      out += ch;
+    }
+  }
+  return out.replace(/\s+/g, ' ').trim();
+}
+
+function cppQualifiedIdName(qid: SyntaxNode): SyntaxNode | null {
+  let name: SyntaxNode | null = qid;
+  while (name?.type === 'qualified_identifier') name = getChildByField(name, 'name');
+  return name;
+}
+
+function cppDefinedName(name: SyntaxNode, source: string): string {
+  const own = name.type === 'template_function' ? getChildByField(name, 'name') : null;
+  return stripCppTemplateArgs(getNodeText(own ?? name, source)).trim();
+}
+
+function cppSpecializedFunctionName(node: SyntaxNode, source: string): string | undefined {
+  if (node.type !== 'function_definition') return undefined;
+  let declarator = getChildByField(node, 'declarator');
+  while (declarator && (declarator.type === 'pointer_declarator' || declarator.type === 'reference_declarator')) {
+    declarator = getChildByField(declarator, 'declarator') || declarator.namedChild(0);
+  }
+  if (declarator?.type !== 'function_declarator') return undefined;
+  const inner = getChildByField(declarator, 'declarator');
+  return inner?.type === 'template_function' ? cppDefinedName(inner, source) : undefined;
+}
+
 function extractCppQualifiedMethodName(node: SyntaxNode, source: string): string | undefined {
   const declarator = getChildByField(node, 'declarator');
   if (!declarator) return undefined;
   const qid = findDeclaratorQualifiedId(declarator);
-  if (!qid) return undefined;
+  if (!qid) return cppSpecializedFunctionName(node, source);
+  const name = cppQualifiedIdName(qid);
+  if (name) return cppDefinedName(name, source);
   const parts = getNodeText(qid, source).trim().split('::').map(part => part.trim()).filter(Boolean);
   return parts[parts.length - 1];
 }
@@ -42,9 +88,23 @@ function extractCppReceiverType(node: SyntaxNode, source: string): string | unde
   if (!declarator) return undefined;
   const qid = findDeclaratorQualifiedId(declarator);
   if (!qid) return undefined;
-  const text = getNodeText(qid, source).trim();
-  const parts = text.split('::').map(part => part.trim()).filter(Boolean);
-  return parts.length > 1 ? (text.startsWith('::') ? '::' : '') + parts.slice(0, -1).join('::') : undefined;
+  const name = cppQualifiedIdName(qid);
+  let scopes: string;
+  if (name) {
+    scopes = source.slice(qid.startIndex, name.startIndex).trimEnd();
+    if (!scopes.endsWith('::')) return undefined;
+  } else {
+    const text = getNodeText(qid, source).trim();
+    const parts = text.split('::').map(part => part.trim()).filter(Boolean);
+    if (parts.length <= 1) return undefined;
+    scopes = (text.startsWith('::') ? '::' : '') + parts.slice(0, -1).join('::');
+  }
+  const leadingGlobal = scopes.startsWith('::');
+  const parts = scopes.split('::').map(part => part.trim()).filter(Boolean);
+  if (parts.length === 0) return undefined;
+  const receiver = stripCppTemplateArgs(parts.join('::'));
+  if (!receiver) return undefined;
+  return leadingGlobal ? `::${receiver}` : receiver;
 }
 
 /**

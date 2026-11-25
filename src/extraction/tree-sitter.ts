@@ -21,6 +21,7 @@ import { generateNodeId, getNodeText, getChildByField, getPrecedingDocstring } f
 import type { LanguageExtractor, ExtractorContext } from './tree-sitter-types';
 import { EXTRACTORS } from './languages';
 import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './languages/cpp-brace-scopes';
+import { stripCppTemplateArgs } from './languages/c-cpp';
 import { FN_REF_SPECS, captureFnRefCandidates, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile } from './generated-detection';
 import { LiquidExtractor } from './liquid-extractor';
@@ -549,13 +550,11 @@ function normalizeCppConversionType(type: string): string {
     .replace(/\s+/g, ' ');
 }
 
-function normalizeCppCallableName(name: string, receiverType?: string): string {
+function normalizeCppCallableName(name: string, _receiverType?: string): string {
   const trimmedName = name.trim();
   const templateId = trimmedName.match(/^(~?[A-Za-z_]\w*)\s*<[\s\S]+>$/);
-  if (templateId && receiverType) {
-    const receiverTail = receiverType.split('::').pop()?.trim() ?? '';
-    const receiverBase = receiverTail.replace(/<[^<>]*>\s*$/, '');
-    if (receiverBase === templateId[1]!.replace(/^~/, '')) return templateId[1]!;
+  if (templateId && templateId[1] !== 'operator') {
+    return templateId[1]!;
   }
   const conversionOperator = trimmedName.match(/^operator\s+([A-Za-z_:][\s\S]*)$/);
   if (conversionOperator) {
@@ -6811,7 +6810,12 @@ export class TreeSitterExtractor {
             }
           }
           if (property) {
-            const methodName = getNodeText(property, this.source);
+            if (this.language === 'cpp' && property.type === 'template_method') {
+              property = getChildByField(property, 'name') ?? property;
+            }
+            const methodName = this.language === 'cpp'
+              ? stripCppTemplateArgs(getNodeText(property, this.source))
+              : getNodeText(property, this.source);
             // Include receiver name for qualified resolution (e.g., console.print → "console.print")
             // This helps the resolver distinguish method calls from bare function calls
             // (e.g., Python's console.print() vs builtin print())
@@ -6829,6 +6833,13 @@ export class TreeSitterExtractor {
               } else {
                 calleeName = methodName;
               }
+            } else if (
+              (this.language === 'cpp' || this.language === 'c') &&
+              receiver &&
+              (receiver.type === 'field_expression' || receiver.type === 'parenthesized_expression' || receiver.type === 'pointer_expression')
+            ) {
+              const chain = this.extractCppReceiverChain(receiver, 0);
+              calleeName = chain && !SKIP_RECEIVERS.has(chain) ? `${chain}.${methodName}` : methodName;
             } else if (
               (this.language === 'cpp' ||
                 this.language === 'c' ||
@@ -6909,6 +6920,11 @@ export class TreeSitterExtractor {
           } else {
             calleeName = getNodeText(func, this.source);
           }
+        } else if (this.language === 'cpp' && (func.type === 'template_function' || func.type === 'qualified_identifier')) {
+          // Strip explicit template arguments (`WireFormatLite::ReadPrimitive<int32_t, ...>()`
+          // -> `WireFormatLite::ReadPrimitive`, `formatter<int>::format()` -> `formatter::format`).
+          // Resolution reads the call-site `<...>` from source to select specializations.
+          calleeName = stripCppTemplateArgs(getNodeText(func, this.source)).replace(/\s+/g, '');
         } else {
           calleeName = getNodeText(func, this.source);
         }
@@ -6934,6 +6950,109 @@ export class TreeSitterExtractor {
         column: node.startPosition.column,
       });
     }
+  }
+
+  /**
+   * Flatten a C/C++ receiver expression (`options.statistics`, `it->second`,
+   * `(*it)`) into a dotted identifier chain so resolution can follow field
+   * types and iterator dereferences. Returns null for complex expressions.
+   */
+  private extractCppReceiverChain(node: SyntaxNode, depth: number): string | null {
+    if (depth > 4) return null;
+    if (node.type === 'identifier' || node.type === 'field_identifier') {
+      const name = getNodeText(node, this.source).trim();
+      return name === 'this' ? null : name;
+    }
+    if (node.type === 'parenthesized_expression') {
+      const inner = node.namedChild(0);
+      return inner ? this.extractCppReceiverChain(inner, depth + 1) : null;
+    }
+    if (node.type === 'pointer_expression') {
+      const text = getNodeText(node, this.source).trim();
+      if (!text.startsWith('*')) return null;
+      const arg = getChildByField(node, 'argument') ?? node.namedChild(0);
+      return arg ? this.extractCppReceiverChain(arg, depth + 1) : null;
+    }
+    if (node.type === 'field_expression') {
+      const arg = getChildByField(node, 'argument') ?? node.namedChild(0);
+      const field = getChildByField(node, 'field') ?? node.namedChild(1);
+      if (!arg || !field) return null;
+      const fieldName = getNodeText(field, this.source).trim();
+      if (!/^[A-Za-z_]\w*$/.test(fieldName)) return null;
+      if (arg.type === 'this') return fieldName;
+      const left = this.extractCppReceiverChain(arg, depth + 1);
+      return left ? `${left}.${fieldName}` : null;
+    }
+    return null;
+  }
+
+  /**
+   * C++ stack / direct-initialization construction (`Widget w;`, `Widget w(1);`,
+   * `Widget w{1, 2};`) (#1035, #1839). Emits `instantiates` for initialized
+   * declarations and `calls` (`ns::T::T/<arity>`) for every constructed object.
+   */
+  private cppStackConstructions(node: SyntaxNode): { instantiates: boolean; arities: number[] } {
+    const none = { instantiates: false, arities: [] };
+    const typeNode = getChildByField(node, 'type');
+    if (
+      !typeNode ||
+      (typeNode.type !== 'type_identifier' &&
+        typeNode.type !== 'template_type' &&
+        typeNode.type !== 'qualified_identifier')
+    ) {
+      return none;
+    }
+    let instantiates = false;
+    const arities: number[] = [];
+    for (let i = 0; i < node.namedChildCount; i++) {
+      const child = node.namedChild(i);
+      if (!child) continue;
+      if (child.type === 'storage_class_specifier' && getNodeText(child, this.source) === 'extern') return none;
+      if (child.type === 'identifier' || child.type === 'array_declarator') {
+        if (child.type === 'array_declarator' && !this.cppObjectArray(child)) continue;
+        arities.push(0);
+        continue;
+      }
+      if (child.type !== 'init_declarator') continue;
+      const declarator = getChildByField(child, 'declarator');
+      if (declarator?.type !== 'identifier' && declarator?.type !== 'array_declarator') continue;
+      const value = getChildByField(child, 'value');
+      if (!value || (value.type !== 'argument_list' && value.type !== 'initializer_list')) continue;
+      instantiates = true;
+      if (declarator.type === 'identifier') {
+        arities.push(value.namedChildren.filter((c) => c.type !== 'comment').length);
+      } else if (this.cppObjectArray(declarator)) {
+        const dimensions: number[] = [];
+        let array: SyntaxNode | null = declarator;
+        while (array?.type === 'array_declarator') {
+          const size = getChildByField(array, 'size')?.text ?? '';
+          dimensions.unshift(/^\d+$/.test(size) && Number.isSafeInteger(Number(size)) ? Number(size) : NaN);
+          array = getChildByField(array, 'declarator');
+        }
+        const elements = (list: SyntaxNode, depth: number): void => {
+          const entries = list.namedChildren.filter((c) => c.type !== 'comment');
+          let elided = false;
+          for (const entry of entries) {
+            if (depth + 1 < dimensions.length) {
+              if (entry.type === 'initializer_list') elements(entry, depth + 1);
+              else elided = true;
+            } else {
+              arities.push(entry.type === 'initializer_list'
+                ? entry.namedChildren.filter((c) => c.type !== 'comment').length : 1);
+            }
+          }
+          if (!elided && (entries.length === 0 || dimensions[depth]! > entries.length)) arities.push(0);
+        };
+        elements(value, 0);
+      }
+    }
+    return { instantiates, arities };
+  }
+
+  private cppObjectArray(node: SyntaxNode): boolean {
+    let element = getChildByField(node, 'declarator');
+    while (element?.type === 'array_declarator') element = getChildByField(element, 'declarator');
+    return element?.type === 'identifier';
   }
 
   /**
@@ -7458,6 +7577,29 @@ export class TreeSitterExtractor {
 
       // Static-member / value-read: `Enum.value`, `Type.CONST`, `Foo::BAR`.
       this.extractStaticMemberRef(node);
+
+      // C++ stack / direct-initialization construction (`T obj;`, `T obj(1);`, `T obj{1, 2};`).
+      if (nodeType === 'declaration' && this.language === 'cpp') {
+        const { instantiates, arities } = this.cppStackConstructions(node);
+        if (instantiates) this.extractInstantiation(node);
+        const callerId = this.nodeStack[this.nodeStack.length - 1];
+        const typeNode = getChildByField(node, 'type');
+        if (callerId && typeNode && arities.length > 0) {
+          const className = stripCppTemplateArgs(getNodeText(typeNode, this.source)).replace(/\s+/g, '');
+          const name = className.split('::').filter(Boolean).pop();
+          if (name) {
+            for (const arity of arities) {
+              this.unresolvedReferences.push({
+                fromNodeId: callerId,
+                referenceName: `${className}::${name}/${arity}`,
+                referenceKind: 'calls',
+                line: node.startPosition.row + 1,
+                column: node.startPosition.column,
+              });
+            }
+          }
+        }
+      }
 
       // Local variable type annotations inside a body — `const items: Foo[] = []`,
       // `const x: SomeType = svc.load()`. We deliberately do NOT create nodes for
