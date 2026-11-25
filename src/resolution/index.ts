@@ -18,6 +18,7 @@ import {
 } from './types';
 import {
   matchReference,
+  matchByFilePath,
   matchFunctionRef,
   matchDottedCallChain,
   matchScopedCallChain,
@@ -46,6 +47,8 @@ import { isCppSupertypeRef, matchCppSupertype, clearCppSupertypeMemos } from './
 import { isCppConstructorRef, matchCppConstructor } from './cpp-constructor';
 import { clearCppTemplateMemos } from './cpp-templates';
 import { clearCppRawStringMemos } from './cpp-raw-strings';
+import { clearCppMacroVisibility } from './cpp-macro-visibility';
+import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCppTypeAliasMemos } from './cpp-type-aliases';
 import { clearCppNamespaceMemos } from './cpp-namespaces';
 import { measureResolution, ResolutionDiagnostics } from './diagnostics';
@@ -463,6 +466,8 @@ export class ReferenceResolver {
       clearCppNamespaceMemos(this.context);
       clearCppTemplateMemos(this.context);
       clearCppRawStringMemos(this.context);
+      clearCppMacroVisibility(this.context);
+      clearCppIncluderMemos(this.context);
     }
   }
 
@@ -580,6 +585,12 @@ export class ReferenceResolver {
         this.nodesByKindCache.set(kind, result);
         return result;
       },
+
+      iterateNodesByKind: (kind: Node['kind']) => this.queries.iterateNodesByKind(kind),
+
+      resolveImport: (ref: UnresolvedRef) =>
+        resolveViaImport(ref, this.context) ??
+        (ref.referenceKind === 'imports' ? matchByFilePath(ref, this.context) : null),
 
       fileExists: (filePath: string) => {
         // Canonicalize so a symlink path hits the canonical (realpath-relative)

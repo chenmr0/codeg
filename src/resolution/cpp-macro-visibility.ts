@@ -1,0 +1,380 @@
+/**
+ * Is a C/C++ call's name a function-like macro visible at the call site (#1838)?
+ *
+ * `TRACE_POINT(1)` parses as a call_expression, so extraction records a
+ * `calls` ref named `TRACE_POINT`. If the translation unit defines
+ * `#define TRACE_POINT(value) ...` (in the file itself or through an
+ * `#include`), the "call" is a macro expansion — and binding it to a
+ * same-spelled free function in an unrelated file (or a case-insensitive fuzzy
+ * match like `SWAP` -> `swap`) fabricates a false caller/callee edge.
+ *
+ * Adapted for this branch: function-like macros are indexed as `kind === 'macro'`
+ * (or `constant` with `#define` signature), and file reads use non-evicting
+ * `context.scanFile` to avoid thrashing the hot file LRU on large C++ repos.
+ */
+import * as path from 'path';
+import type { ResolutionContext, UnresolvedRef } from './types';
+import { resolveImportPath } from './import-resolver';
+
+type Truth = boolean | undefined;
+type FileEvent =
+  | { kind: 'define' | 'undef'; name: string; line: number; functionLike: boolean; value: string; wrapsItself: boolean }
+  | { kind: 'include'; quote: string; spec: string; line: number }
+  | { kind: 'branch'; op: string; expression: string; guard: boolean; line: number }
+  | { kind: 'once'; line: number };
+type Event = { line: number; defined: Truth };
+type Timeline = { events: Map<string, Event[]>; cutoff: number };
+type Cache = {
+  summaries: Map<string, FileEvent[]>;
+  includes: Map<string, string | null>;
+  byBasename: Map<string, string[]> | null;
+  roots: Map<string, Timeline>;
+};
+
+const memo = new WeakMap<ResolutionContext, Cache>();
+const ROOT_TIMELINE_CAP = 32;
+const WALK_EVENT_BUDGET = 1_000_000;
+const NO_CUTS: string[] = [];
+
+const CPP_FUNCTION_MACRO_SIG = /^\s*#\s*define\s+(?:\/\*[\s\S]*?\*\/\s*)*[A-Za-z_]\w*(?:\\\r?\n)*\(/;
+const CPP_DEFINE_SIG = /^\s*#\s*define\b/;
+
+const and = (a: Truth, b: Truth): Truth =>
+  a === false || b === false ? false : a === true && b === true ? true : undefined;
+const or = (a: Truth, b: Truth): Truth =>
+  a === true || b === true ? true : a === false && b === false ? false : undefined;
+const not = (a: Truth): Truth => (a === undefined ? undefined : !a);
+
+export function clearCppMacroVisibility(context: ResolutionContext): void {
+  memo.delete(context);
+}
+
+/** True when a node represents a `#define` macro (function-like or object-like). */
+export function isCppMacroNode(n: { kind: string; signature?: string }): boolean {
+  return n.kind === 'macro' || (n.kind === 'constant' && CPP_DEFINE_SIG.test(n.signature ?? ''));
+}
+
+/** True when a node represents a function-like `#define NAME(...)` macro. */
+function isFunctionLikeMacroNode(n: { kind: string; signature?: string }): boolean {
+  if (!isCppMacroNode(n)) return false;
+  return CPP_FUNCTION_MACRO_SIG.test(n.signature ?? '');
+}
+
+/**
+ * Is this C/C++ bare `calls` ref a function-like macro expansion visible at
+ * the call site? Returns true when:
+ *  - the index knows the name as a function-like `#define` macro AND either
+ *    no non-macro node shares the name (prevents case-insensitive fuzzy matches
+ *    such as `SWAP` -> `swap`), or
+ *  - walking the translation unit's `#include` / `#ifdef` / `#define` / `#undef`
+ *    timeline proves the function-like macro is definitely active at `ref.line`.
+ */
+export function isVisibleCppMacro(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  if (ref.language !== 'c' && ref.language !== 'cpp') return false;
+  if (ref.referenceKind !== 'calls' || !/^\w+$/.test(ref.referenceName)) return false;
+
+  const sameName = context.getNodesByName(ref.referenceName);
+  if (!sameName.some(isFunctionLikeMacroNode)) return false;
+  if (!sameName.some((n) => !isCppMacroNode(n))) return true;
+
+  const cache = cacheFor(context);
+  const rootKey = `${ref.language}\0${ref.filePath}`;
+  let timeline = cache.roots.get(rootKey);
+  if (!timeline) {
+    timeline = walkTranslationUnit(ref.filePath, ref.language, context, cache);
+    if (cache.roots.size >= ROOT_TIMELINE_CAP) {
+      cache.roots.delete(cache.roots.keys().next().value!);
+    }
+    cache.roots.set(rootKey, timeline);
+  }
+  if (ref.line >= timeline.cutoff) return false;
+  const before = (timeline.events.get(ref.referenceName) ?? []).filter((e) => e.line <= ref.line);
+  return before.length > 0 && before[before.length - 1]!.defined === true;
+}
+
+function cacheFor(context: ResolutionContext): Cache {
+  let cache = memo.get(context);
+  if (!cache) {
+    cache = { summaries: new Map(), includes: new Map(), byBasename: null, roots: new Map() };
+    memo.set(context, cache);
+  }
+  return cache;
+}
+
+/** Blank C++ raw string literals (`R"delim(...)delim"`) preserving newlines. */
+function maskRawStrings(source: string): string {
+  if (source.indexOf('R"') === -1) return source;
+  const re = /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|\b(?:u8|[LuU])?R"([^ \t\v\f\r\n()\\]{0,16})\(|"(?:\\[\s\S]|[^"\\])*(?:"|$)|(?<!\w)(?:u8|[LuU])?'(?:\\[\s\S]|[^'\\])*(?:'|$)/g;
+  const parts: string[] = [];
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(source)) !== null) {
+    if (m[1] === undefined) continue;
+    const closer = `)${m[1]}"`;
+    const close = source.indexOf(closer, re.lastIndex);
+    const end = close < 0 ? source.length : close + closer.length;
+    parts.push(source.slice(last, m.index), source.slice(m.index, end).replace(/[^\r\n]/g, ' '));
+    last = re.lastIndex = end;
+  }
+  if (last === 0) return source;
+  parts.push(source.slice(last));
+  return parts.join('');
+}
+
+function summarize(file: string, context: ResolutionContext, cache: Cache): FileEvent[] {
+  const cached = cache.summaries.get(file);
+  if (cached) return cached;
+  const events: FileEvent[] = [];
+  const raw = context.scanFile ? context.scanFile(file) : context.readFile(file);
+  const lines = directiveLines(raw ?? '');
+  for (let i = 0; i < lines.length; i++) {
+    const text = lines[i]!;
+    const branch = text.match(/^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)$/);
+    if (branch) {
+      events.push({
+        kind: 'branch',
+        op: branch[1]!,
+        expression: branch[2]!,
+        guard: guardsItself(lines, i, branch[1]!, branch[2]!),
+        line: i + 1,
+      });
+      continue;
+    }
+    const directive = text.match(/^\s*#\s*(define|undef)\s+(\w+)(\(?)/);
+    if (directive) {
+      events.push({
+        kind: directive[1] as 'define' | 'undef',
+        name: directive[2]!,
+        line: i + 1,
+        functionLike: directive[3] === '(',
+        value: text.slice(directive[0].length),
+        wrapsItself: directive[3] === '(' && callsItself(lines, i, directive[2]!),
+      });
+      continue;
+    }
+    const include = text.match(/^\s*#\s*include\s*([<"])([^>"]+)[>"]/);
+    if (include) events.push({ kind: 'include', quote: include[1]!, spec: include[2]!, line: i + 1 });
+    if (/^\s*#\s*pragma\s+once\b/.test(text)) events.push({ kind: 'once', line: i + 1 });
+  }
+  cache.summaries.set(file, events);
+  return events;
+}
+
+export function directiveLines(source: string): string[] {
+  const out: string[] = [];
+  let inBlock = false;
+  for (const raw of maskRawStrings(source).split(/\r?\n/)) {
+    let text = raw;
+    if (inBlock) {
+      const end = text.indexOf('*/');
+      if (end < 0) {
+        out.push('');
+        continue;
+      }
+      text = text.slice(end + 2);
+      inBlock = false;
+    }
+    const directive = /^\s*#/.test(text);
+    let kept = '';
+    let quote = '';
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i]!;
+      if (quote) {
+        if (c === '\\') i++;
+        else if (c === quote) quote = '';
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        quote = c;
+        continue;
+      }
+      if (c === '/' && text[i + 1] === '/') {
+        kept = text.slice(0, i);
+        break;
+      }
+      if (c === '/' && text[i + 1] === '*') {
+        const end = text.indexOf('*/', i + 2);
+        if (end < 0) {
+          inBlock = true;
+          kept = text.slice(0, i);
+          break;
+        }
+        text = text.slice(0, i) + ' ' + text.slice(end + 2);
+        i--;
+        continue;
+      }
+    }
+    out.push(directive ? kept || text : raw);
+  }
+  return out;
+}
+
+function callsItself(lines: string[], index: number, name: string): boolean {
+  let text = lines[index]!;
+  for (let j = index; /\\\s*$/.test(lines[j]!) && j + 1 < lines.length; j++) text += ' ' + lines[j + 1]!;
+  const body = text.slice(text.indexOf('(') + 1);
+  return new RegExp(`(?:\\b${name}\\s*\\(|\\(\\s*${name}\\s*\\)\\s*\\()`).test(body);
+}
+
+function guardsItself(lines: string[], index: number, op: string, expression: string): boolean {
+  const name =
+    op === 'ifndef'
+      ? expression.trim()
+      : expression.match(/^\s*!\s*defined\s*(?:\(\s*(\w+)\s*\)|(\w+))\s*$/)?.slice(1).find(Boolean);
+  if (!name || !/^\w+$/.test(name)) return false;
+  for (let j = index + 1; j < lines.length; j++) {
+    const text = lines[j]!;
+    if (!/^\s*#/.test(text)) continue;
+    return new RegExp(`^\\s*#\\s*define\\s+${name}(?:\\s*$|\\()`).test(text);
+  }
+  return false;
+}
+
+function resolveInclude(
+  file: string,
+  quote: string,
+  spec: string,
+  language: UnresolvedRef['language'],
+  context: ResolutionContext,
+  cache: Cache
+): string | null {
+  const key = `${language}\0${file}\0${quote}${spec}`;
+  const cached = cache.includes.get(key);
+  if (cached !== undefined) return cached;
+  const local = path.posix.normalize(path.posix.join(path.posix.dirname(file), spec.replace(/\\/g, '/')));
+  let target =
+    quote === '"' && !local.startsWith('../') && !path.posix.isAbsolute(local) && context.fileExists(local)
+      ? local
+      : resolveImportPath(spec, file, language, context);
+  if (!target) {
+    if (!cache.byBasename) {
+      cache.byBasename = new Map();
+      for (const f of context.getAllFiles()) {
+        const base = f.slice(f.lastIndexOf('/') + 1);
+        const list = cache.byBasename.get(base);
+        if (list) list.push(f);
+        else cache.byBasename.set(base, [f]);
+      }
+    }
+    const normalized = spec.replace(/\\/g, '/');
+    const matches = (cache.byBasename.get(normalized.slice(normalized.lastIndexOf('/') + 1)) ?? []).filter(
+      (f) => f === normalized || f.endsWith('/' + normalized)
+    );
+    if (matches.length === 1) target = matches[0]!;
+  }
+  cache.includes.set(key, target);
+  return target;
+}
+
+function walkTranslationUnit(
+  rootFile: string,
+  language: UnresolvedRef['language'],
+  context: ResolutionContext,
+  cache: Cache
+): Timeline {
+  const timeline = new Map<string, Event[]>();
+  const definitions = new Map<string, { defined: Truth; value: Truth; macro: Truth }>();
+  const scanning = new Set<string>();
+  const macroNames = new Set<string>();
+  const once = new Map<string, Truth>();
+  let version = 0;
+  const cuts: string[] = [];
+  const visits = new Map<string, { inherited: Truth; start: number; end: number; cuts: string[] }>();
+  let budget = WALK_EVENT_BUDGET;
+  let cutoff = Infinity;
+
+  const condition = (expression: string): Truth => {
+    const text = expression.trim();
+    if (/^(?:0x[\da-f]+|\d+)[uUlL]*$/i.test(text)) return Number(text.replace(/[uUlL]+$/, '')) !== 0;
+    const def = text.match(/^(!)?\s*defined\s*(?:\(\s*(\w+)\s*\)|(\w+))$/);
+    if (def) {
+      const known = definitions.get(def[2] ?? def[3]!)?.defined;
+      return def[1] ? not(known) : known;
+    }
+    return /^\w+$/.test(text) ? definitions.get(text)?.value : undefined;
+  };
+
+  const scan = (file: string, inherited: Truth, includeLine?: number): void => {
+    if (inherited === false || once.get(file) === true || cutoff !== Infinity) return;
+    if (scanning.has(file)) {
+      cuts.push(file);
+      return;
+    }
+    const seen = visits.get(file);
+    if (
+      seen && seen.inherited === inherited && seen.start === seen.end && seen.end === version &&
+      seen.cuts.every((c) => scanning.has(c))
+    ) {
+      cuts.push(...seen.cuts);
+      return;
+    }
+    const start = version;
+    const firstCut = cuts.length;
+    scanning.add(file);
+    let active: Truth = inherited;
+    const frames: Array<{ parent: Truth; taken: Truth }> = [];
+    for (const ev of summarize(file, context, cache)) {
+      const line = includeLine ?? ev.line;
+      if (cutoff === Infinity && --budget < 0) cutoff = line;
+      if (cutoff !== Infinity) break;
+      if (ev.kind === 'branch') {
+        if (ev.op === 'if' || ev.op === 'ifdef' || ev.op === 'ifndef') {
+          const known = definitions.get(ev.expression.trim())?.defined;
+          let selected = ev.op === 'if' ? condition(ev.expression) : ev.op === 'ifndef' ? not(known) : known;
+          if (selected === undefined && ev.guard) selected = true;
+          frames.push({ parent: active, taken: selected });
+          active = and(active, selected);
+        } else if (ev.op === 'endif') {
+          active = frames.pop()?.parent ?? inherited;
+        } else {
+          const frame = frames[frames.length - 1];
+          if (frame) {
+            const test = ev.op === 'else' ? true : condition(ev.expression);
+            active = and(frame.parent, and(not(frame.taken), test));
+            frame.taken = or(frame.taken, test);
+          }
+        }
+        continue;
+      }
+      if (active === false) continue;
+      if (ev.kind === 'once') {
+        const next = or(once.get(file) ?? false, active);
+        if (next !== (once.get(file) ?? false)) version++;
+        once.set(file, next);
+        continue;
+      }
+      if (ev.kind === 'include') {
+        const target = resolveInclude(file, ev.quote, ev.spec, language, context, cache);
+        if (target) scan(target, active, line);
+        continue;
+      }
+      const prior = definitions.get(ev.name);
+      const defining = ev.kind === 'define';
+      const macro = defining && ev.functionLike && !ev.wrapsItself;
+      const now = active === true ? macro : prior?.macro === macro ? macro : undefined;
+      const next = {
+        defined: defining ? or(prior?.defined, active) : and(prior?.defined, not(active)),
+        value: defining && active === true ? condition(ev.value) : undefined,
+        macro: now,
+      };
+      if (next.defined !== prior?.defined || next.value !== prior?.value || next.macro !== prior?.macro) version++;
+      definitions.set(ev.name, next);
+      if (ev.functionLike && !macroNames.has(ev.name)) {
+        macroNames.add(ev.name);
+        version++;
+      }
+      if (macroNames.has(ev.name)) {
+        const events = timeline.get(ev.name) ?? [];
+        events.push({ line, defined: now });
+        timeline.set(ev.name, events);
+      }
+    }
+    scanning.delete(file);
+    const own = cuts.length > firstCut ? [...new Set(cuts.splice(firstCut))] : NO_CUTS;
+    cuts.push(...own);
+    visits.set(file, { inherited, start, end: version, cuts: own });
+  };
+
+  scan(rootFile, true);
+  return { events: timeline, cutoff };
+}

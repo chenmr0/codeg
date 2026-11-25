@@ -93,6 +93,10 @@ export interface ResolutionContext {
   getNodesByQualifiedName(qualifiedName: string): Node[];
   /** Get all nodes of a kind */
   getNodesByKind(kind: Node['kind']): Node[];
+  /** Stream all nodes of a kind without materializing an array */
+  iterateNodesByKind?(kind: Node['kind']): IterableIterator<Node>;
+  /** Resolve an import / #include reference to its target file node */
+  resolveImport?(ref: UnresolvedRef): ResolvedRef | null;
   /** Check if a file exists */
   fileExists(filePath: string): boolean;
   /** Read file content */

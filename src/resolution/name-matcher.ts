@@ -26,6 +26,9 @@ import {
   splitCppTopLevel,
 } from './cpp-templates';
 import { cppLiteralsBlanked, cppNonCodeLines } from './cpp-raw-strings';
+import { isCppMacroNode, isVisibleCppMacro } from './cpp-macro-visibility';
+import { cppIncluders, isCppReachableViaInclude } from './cpp-includers';
+import { isTestFile } from '../search/query-utils';
 
 /**
  * Try to resolve a path-like reference (e.g., "snippets/drawer-menu.liquid")
@@ -314,6 +317,46 @@ function applyCppMemberScopeGate(candidates: Node[], ref: UnresolvedRef, context
   });
 }
 
+const C_SOURCE_EXT = /\.(?:c|cc|cpp|cxx)$/i;
+
+function isCppTestPath(filePath: string): boolean {
+  if (isTestFile(filePath)) return true;
+  const lower = filePath.replace(/\\/g, '/').toLowerCase();
+  return (
+    lower.startsWith('unittest/') || lower.includes('/unittest/') ||
+    lower.startsWith('mittest/') || lower.includes('/mittest/') ||
+    lower.startsWith('gtest/') || lower.includes('/gtest/')
+  );
+}
+
+/**
+ * Filter C/C++ candidates by translation-unit visibility (#2684):
+ * - Production callers do not link to test-file symbols unless the caller
+ *   includes that file (directly or through a companion header).
+ * - `static` C/C++ functions defined in another `.c`/`.cpp` file are
+ *   translation-unit local and invisible unless that file is included.
+ */
+function applyCppVisibilityGate(
+  candidates: Node[],
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+): Node[] {
+  if (ref.language !== 'c' && ref.language !== 'cpp') return candidates;
+  if (candidates.length === 0) return candidates;
+  const callerIsTest = isCppTestPath(ref.filePath);
+  return candidates.filter((c) => {
+    if (c.language !== 'c' && c.language !== 'cpp') return true;
+    if (c.filePath === ref.filePath) return true;
+    if (!callerIsTest && isCppTestPath(c.filePath)) {
+      if (!isCppReachableViaInclude(c.filePath, ref.filePath, context)) return false;
+    }
+    if (c.kind === 'function' && c.isExported === false && C_SOURCE_EXT.test(c.filePath)) {
+      if (!cppIncluders(c.filePath, context).has(ref.filePath)) return false;
+    }
+    return true;
+  });
+}
+
 /**
  * Try to resolve a reference by exact name match
  */
@@ -321,7 +364,24 @@ export function matchByExactName(
   ref: UnresolvedRef,
   context: ResolutionContext
 ): ResolvedRef | null {
-  const rawCandidates = applyCppMemberScopeGate(applyReferenceGates(context.getNodesByName(ref.referenceName), ref), ref, context);
+  let rawCandidates = applyCppVisibilityGate(
+    applyCppMemberScopeGate(applyReferenceGates(context.getNodesByName(ref.referenceName), ref), ref, context),
+    ref,
+    context,
+  );
+  // When a function-like `#define` macro is definitely visible at a C/C++ call
+  // site, never bind the expansion to an unrelated same-named function (#1838).
+  // Conversely, if a function-like macro is NOT active here (e.g. `#undef`'d or
+  // un-included) and a real non-macro symbol exists, prefer the real symbol.
+  if (isVisibleCppMacro(ref, context)) {
+    rawCandidates = rawCandidates.filter(isCppMacroNode);
+  } else if (
+    ref.referenceKind === 'calls' &&
+    (ref.language === 'c' || ref.language === 'cpp') &&
+    rawCandidates.some((n) => !isCppMacroNode(n))
+  ) {
+    rawCandidates = rawCandidates.filter((n) => !isCppMacroNode(n));
+  }
   const candidates = cppSpecializationPool(rawCandidates, ref, context);
 
   if (candidates.length === 0) {
@@ -463,9 +523,13 @@ export function matchByQualifiedName(
   }
 
   const qualifiedCandidates = context.getNodesByQualifiedName(lookupName);
-  const gatedCandidates = ref.referenceKind === 'instantiates' || isCppInheritance(ref)
-    ? applyReferenceGates(qualifiedCandidates, ref)
-    : qualifiedCandidates;
+  const gatedCandidates = applyCppVisibilityGate(
+    ref.referenceKind === 'instantiates' || isCppInheritance(ref)
+      ? applyReferenceGates(qualifiedCandidates, ref)
+      : qualifiedCandidates,
+    ref,
+    context,
+  );
   const candidates = cppSpecializationPool(
     cppQualifierSpecializationPool(gatedCandidates, ref, context),
     ref,
@@ -486,9 +550,13 @@ export function matchByQualifiedName(
   const lastName = parts[parts.length - 1];
   if (lastName) {
     const namedCandidates = context.getNodesByName(lastName);
-    const partialCandidates = ref.referenceKind === 'instantiates' || isCppInheritance(ref)
-      ? applyReferenceGates(namedCandidates, ref)
-      : namedCandidates;
+    const partialCandidates = applyCppVisibilityGate(
+      ref.referenceKind === 'instantiates' || isCppInheritance(ref)
+        ? applyReferenceGates(namedCandidates, ref)
+        : namedCandidates,
+      ref,
+      context,
+    );
     const isCppScoped = (ref.language === 'cpp' || ref.language === 'c') && lookupName.includes('::');
     const matchedList = cppSpecializationPool(
       cppQualifierSpecializationPool(
@@ -1702,17 +1770,19 @@ function computePathProximity(filePath1: string, filePath2: string): number {
 function findBestMatch(
   ref: UnresolvedRef,
   candidates: Node[],
-  _context: ResolutionContext
+  context: ResolutionContext
 ): Node | null {
   // Prioritization rules:
   // 1. Same file > different file
-  // 2. Directory proximity (same module/package > different module)
-  // 3. Same language > different language
-  // 4. Functions/methods > classes/types (for call references)
-  // 5. Exported > non-exported
+  // 2. C/C++ `#include` transitive reachability (declared in an included header)
+  // 3. Directory proximity (same module/package > different module)
+  // 4. Same language > different language
+  // 5. Functions/methods > classes/types (for call references)
+  // 6. Exported > non-exported
 
   let bestScore = -1;
   let bestNode: Node | null = null;
+  const checkCppInclude = (ref.language === 'c' || ref.language === 'cpp') && candidates.length > 1;
 
   for (const candidate of candidates) {
     let score = 0;
@@ -1720,14 +1790,19 @@ function findBestMatch(
     // Same file bonus
     if (candidate.filePath === ref.filePath) {
       score += 100;
+    } else if (checkCppInclude && isCppReachableViaInclude(candidate.filePath, ref.filePath, context)) {
+      score += 60;
     }
 
     // Directory proximity bonus — strongly prefer same module/package
     score += computePathProximity(ref.filePath, candidate.filePath);
 
-    // Language matching: strongly prefer same language, penalize cross-language
+    // Language matching: strongly prefer same language / same language family
+    // (e.g. C `.h` headers included by C++ `.cpp` files), penalize cross-language.
     if (candidate.language === ref.language) {
       score += 50;
+    } else if (sameLanguageFamily(candidate.language, ref.language)) {
+      score += 45;
     } else {
       score -= 80;
     }
@@ -1784,6 +1859,10 @@ export function matchFuzzy(
   ref: UnresolvedRef,
   context: ResolutionContext
 ): ResolvedRef | null {
+  // A visible function-like C/C++ macro (`SWAP(a, b)`) must never fuzzy-match
+  // a differently-cased function (`swap`) (#1838).
+  if (isVisibleCppMacro(ref, context)) return null;
+
   const lowerName = ref.referenceName.toLowerCase();
 
   // Use pre-built lowercase index for O(1) lookup instead of scanning all nodes
@@ -1796,7 +1875,15 @@ export function matchFuzzy(
   const kindCandidates = ref.referenceKind === 'instantiates' || isCppInheritance(ref)
     ? applyTargetKindGate(candidates, ref)
     : candidates.filter((n) => callableKinds.has(n.kind));
-  const callableCandidates = applyCppMemberScopeGate(applyLanguageGate(kindCandidates, ref), ref, context);
+  const callableCandidates = cppSpecializationPool(
+    applyCppVisibilityGate(
+      applyCppMemberScopeGate(applyLanguageGate(kindCandidates, ref), ref, context),
+      ref,
+      context,
+    ),
+    ref,
+    context,
+  );
 
   // Prefer same-language matches
   const sameLanguageCandidates = callableCandidates.filter(n => n.language === ref.language);
