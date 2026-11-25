@@ -117,7 +117,11 @@ export function cppTemplateArgumentsAfter(text: string, name: string, from: numb
 }
 
 function fileLines(filePath: string, context: ResolutionContext): readonly string[] {
-  return context.getFileLines?.(filePath) ?? context.readFile(filePath)?.split(/\r?\n/) ?? [];
+  return (
+    context.getFileLines?.(filePath) ??
+    (context.scanFile ? context.scanFile(filePath) : context.readFile(filePath))?.split(/\r?\n/) ??
+    []
+  );
 }
 
 /**
@@ -129,17 +133,25 @@ export function cppSpecializationArguments(n: Node, context: ResolutionContext):
   if (n.language !== 'cpp' || (n.kind !== 'function' && n.kind !== 'method')) return null;
   // A constructor's signature is its parameter list `(const Action<Func>&)` — never specialized by name.
   if (n.signature?.startsWith('(')) return null;
+  // Fast path: C++ definitions and prototypes store `retType name<args>(params)` in
+  // `n.signature`. When a non-truncated signature has no `<`, the symbol cannot be
+  // an explicit specialization — avoid reading the source file completely.
+  if (n.signature && !n.signature.includes('<') && n.signature.length < 195) return null;
+
   let memo = CPP_SPECIALIZATION_ARGUMENTS.get(context);
   if (!memo) CPP_SPECIALIZATION_ARGUMENTS.set(context, (memo = new Map()));
   const hit = memo.get(n.id);
   if (hit !== undefined) return hit;
 
-  const lines = fileLines(n.filePath, context);
-  const head = lines.slice(Math.max(0, n.startLine - 1), n.startLine + 11).join('\n').slice(n.startColumn);
-  // Only an explicit specialization (`template <>`) or specialization head has `<args>` directly after the declarator name.
+  let head: string;
+  if (n.signature && n.signature.length < 195) {
+    head = n.signature;
+  } else {
+    const lines = fileLines(n.filePath, context);
+    head = lines.slice(Math.max(0, n.startLine - 1), n.startLine + 11).join('\n').slice(n.startColumn);
+  }
   const args = cppTemplateArgumentsAfter(head, n.name, 0);
   if (args) {
-    // Reject if the `<args>` appear inside the parameter list rather than before `(`.
     const namePos = head.indexOf(n.name);
     const parenPos = head.indexOf('(');
     if (parenPos >= 0 && namePos >= 0 && parenPos < namePos) {
@@ -202,6 +214,7 @@ export function cppQualifierArguments(ref: UnresolvedRef, context: ResolutionCon
  */
 export function cppSpecializationOwnerArguments(n: Node, context: ResolutionContext): string[] | null {
   if (n.language !== 'cpp' || (n.kind !== 'method' && n.kind !== 'function')) return null;
+  if (n.signature && !n.signature.includes('<') && n.signature.length < 195) return null;
   const segments = n.qualifiedName.split('::');
   if (segments.length < 2) return null;
   let memo = CPP_SPECIALIZATION_OWNER_ARGUMENTS.get(context);

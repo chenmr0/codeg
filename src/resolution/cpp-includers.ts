@@ -22,11 +22,13 @@ interface Include {
 interface Memo {
   byName: Map<string, Include[]> | null;
   byStem: Map<string, Include[]> | null;
+  /** `${language}\0${dir}\0${spec}` -> resolved indexed file path (or null). */
   targets: Map<string, string | null>;
   includers: Map<string, ReadonlySet<string>>;
   sameStemHeaders: Map<string, string[]>;
 }
 
+const EMPTY_SET: ReadonlySet<string> = new Set();
 const MEMO = new WeakMap<ResolutionContext, Memo>();
 
 export function clearCppIncluderMemos(context: ResolutionContext): void {
@@ -67,20 +69,32 @@ const toInclude = (n: Pick<Node, 'id' | 'name' | 'filePath' | 'language' | 'star
 });
 
 function includedFile(include: Include, context: ResolutionContext, memo: Memo): string | null {
-  const hit = memo.targets.get(include.id);
+  const dir = dirOf(include.file);
+  const key = `${include.language}\0${dir}\0${include.spec}`;
+  const hit = memo.targets.get(key);
   if (hit !== undefined) return hit;
-  const resolved = context.resolveImport?.({
-    fromNodeId: include.id,
-    referenceName: include.spec,
-    referenceKind: 'imports',
-    line: include.line,
-    column: include.column,
-    filePath: include.file,
-    language: include.language,
-  });
-  const target = resolved ? context.getNodeById?.(resolved.targetNodeId) : null;
-  const file = target?.kind === 'file' ? target.filePath : null;
-  memo.targets.set(include.id, file);
+
+  // Fast path: direct relative or project-root path hit avoids full import-resolver work.
+  const normalizedSpec = include.spec.replace(/\\/g, '/');
+  let file: string | null = null;
+  if (!normalizedSpec.startsWith('.') && context.fileExists(normalizedSpec)) {
+    file = normalizedSpec;
+  } else if (!normalizedSpec.includes('..') && context.fileExists(dir + normalizedSpec)) {
+    file = dir + normalizedSpec;
+  } else {
+    const resolved = context.resolveImport?.({
+      fromNodeId: include.id,
+      referenceName: include.spec,
+      referenceKind: 'imports',
+      line: include.line,
+      column: include.column,
+      filePath: include.file,
+      language: include.language,
+    });
+    const target = resolved ? context.getNodeById?.(resolved.targetNodeId) : null;
+    file = target?.kind === 'file' ? target.filePath : null;
+  }
+  memo.targets.set(key, file);
   return file;
 }
 
@@ -138,6 +152,12 @@ export function cppIncluders(filePath: string, context: ResolutionContext): Read
   const hit = memo.includers.get(filePath);
   if (hit) return hit;
   const byName = includesByName(context, memo);
+  const rootName = fileName(filePath);
+  const rootDot = rootName.lastIndexOf('.');
+  if (!byName.has(rootName) && !(rootDot > 0 && byName.has(rootName.slice(0, rootDot)))) {
+    memo.includers.set(filePath, EMPTY_SET);
+    return EMPTY_SET;
+  }
   const found = new Set<string>();
   const queue = [filePath];
   for (let i = 0; i < queue.length; i++) {
@@ -153,8 +173,9 @@ export function cppIncluders(filePath: string, context: ResolutionContext): Read
       }
     }
   }
-  memo.includers.set(filePath, found);
-  return found;
+  const result = found.size === 0 ? EMPTY_SET : found;
+  memo.includers.set(filePath, result);
+  return result;
 }
 
 /** Companion headers sharing the same stem as `filePath` that `filePath` includes. */

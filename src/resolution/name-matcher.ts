@@ -348,7 +348,7 @@ function applyCppVisibilityGate(
     if (c.language !== 'c' && c.language !== 'cpp') return true;
     if (c.filePath === ref.filePath) return true;
     if (!callerIsTest && isCppTestPath(c.filePath)) {
-      if (!isCppReachableViaInclude(c.filePath, ref.filePath, context)) return false;
+      if (!cppIncluders(c.filePath, context).has(ref.filePath)) return false;
     }
     if (c.kind === 'function' && c.isExported === false && C_SOURCE_EXT.test(c.filePath)) {
       if (!cppIncluders(c.filePath, context).has(ref.filePath)) return false;
@@ -1782,7 +1782,13 @@ function findBestMatch(
 
   let bestScore = -1;
   let bestNode: Node | null = null;
-  const checkCppInclude = (ref.language === 'c' || ref.language === 'cpp') && candidates.length > 1;
+  // Cap include-closure scoring to bounded candidate pools so mega-overloaded
+  // names (`init`, `reset`, `is_valid` with 1,000+ candidates) never thrash
+  // the include/node caches on large C++ repos.
+  const checkCppInclude =
+    (ref.language === 'c' || ref.language === 'cpp') &&
+    candidates.length > 1 &&
+    candidates.length <= 32;
 
   for (const candidate of candidates) {
     let score = 0;
@@ -1790,7 +1796,11 @@ function findBestMatch(
     // Same file bonus
     if (candidate.filePath === ref.filePath) {
       score += 100;
-    } else if (checkCppInclude && isCppReachableViaInclude(candidate.filePath, ref.filePath, context)) {
+    } else if (
+      checkCppInclude &&
+      (cppIncluders(candidate.filePath, context).has(ref.filePath) ||
+        (candidates.length <= 16 && isCppReachableViaInclude(candidate.filePath, ref.filePath, context)))
+    ) {
       score += 60;
     }
 
@@ -1859,14 +1869,15 @@ export function matchFuzzy(
   ref: UnresolvedRef,
   context: ResolutionContext
 ): ResolvedRef | null {
-  // A visible function-like C/C++ macro (`SWAP(a, b)`) must never fuzzy-match
-  // a differently-cased function (`swap`) (#1838).
-  if (isVisibleCppMacro(ref, context)) return null;
-
   const lowerName = ref.referenceName.toLowerCase();
 
   // Use pre-built lowercase index for O(1) lookup instead of scanning all nodes
   const candidates = context.getNodesByLowerName(lowerName);
+  if (candidates.length === 0) return null;
+
+  // A visible function-like C/C++ macro (`SWAP(a, b)`) must never fuzzy-match
+  // a differently-cased function (`swap`) (#1838).
+  if (isVisibleCppMacro(ref, context)) return null;
 
   // Calls fuzzily match callable symbols. Explicit construction instead uses
   // the same hard semantic target gate as exact/qualified matching, including

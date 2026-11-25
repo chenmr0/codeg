@@ -24,16 +24,21 @@ type FileEvent =
   | { kind: 'once'; line: number };
 type Event = { line: number; defined: Truth };
 type Timeline = { events: Map<string, Event[]>; cutoff: number };
+type FileSummary = {
+  events: FileEvent[];
+  /** Standard whole-file `#ifndef GUARD` / `#define GUARD` macro name, if detected. */
+  includeGuard: string | null;
+};
 type Cache = {
-  summaries: Map<string, FileEvent[]>;
+  summaries: Map<string, FileSummary>;
   includes: Map<string, string | null>;
   byBasename: Map<string, string[]> | null;
   roots: Map<string, Timeline>;
 };
 
 const memo = new WeakMap<ResolutionContext, Cache>();
-const ROOT_TIMELINE_CAP = 32;
-const WALK_EVENT_BUDGET = 1_000_000;
+const ROOT_TIMELINE_CAP = 256;
+const WALK_EVENT_BUDGET = 200_000;
 const NO_CUTS: string[] = [];
 
 const CPP_FUNCTION_MACRO_SIG = /^\s*#\s*define\s+(?:\/\*[\s\S]*?\*\/\s*)*[A-Za-z_]\w*(?:\\\r?\n)*\(/;
@@ -121,7 +126,7 @@ function maskRawStrings(source: string): string {
   return parts.join('');
 }
 
-function summarize(file: string, context: ResolutionContext, cache: Cache): FileEvent[] {
+function summarize(file: string, context: ResolutionContext, cache: Cache): FileSummary {
   const cached = cache.summaries.get(file);
   if (cached) return cached;
   const events: FileEvent[] = [];
@@ -156,8 +161,41 @@ function summarize(file: string, context: ResolutionContext, cache: Cache): File
     if (include) events.push({ kind: 'include', quote: include[1]!, spec: include[2]!, line: i + 1 });
     if (/^\s*#\s*pragma\s+once\b/.test(text)) events.push({ kind: 'once', line: i + 1 });
   }
-  cache.summaries.set(file, events);
-  return events;
+  // Detect standard whole-file include guard (`#ifndef X_H` / `#define X_H` ... `#endif` as last event)
+  // so repeated inclusions of already-guarded headers skip in O(1) without re-walking every event.
+  let includeGuard: string | null = null;
+  const firstEv = events[0];
+  const secondEv = events[1];
+  const lastEv = events[events.length - 1];
+  if (
+    events.length >= 3 &&
+    firstEv?.kind === 'branch' &&
+    firstEv.guard &&
+    secondEv?.kind === 'define' &&
+    lastEv?.kind === 'branch' &&
+    lastEv.op === 'endif'
+  ) {
+    let depth = 0;
+    let closedEarly = false;
+    for (let k = 0; k < events.length - 1; k++) {
+      const ev = events[k]!;
+      if (ev.kind !== 'branch') continue;
+      if (ev.op === 'if' || ev.op === 'ifdef' || ev.op === 'ifndef') depth++;
+      else if (ev.op === 'endif') {
+        depth--;
+        if (depth <= 0) {
+          closedEarly = true;
+          break;
+        }
+      }
+    }
+    if (!closedEarly && depth === 1) {
+      includeGuard = secondEv.name;
+    }
+  }
+  const summary: FileSummary = { events, includeGuard };
+  cache.summaries.set(file, summary);
+  return summary;
 }
 
 export function directiveLines(source: string): string[] {
@@ -308,12 +346,16 @@ function walkTranslationUnit(
       cuts.push(...seen.cuts);
       return;
     }
+    const summary = summarize(file, context, cache);
+    if (summary.includeGuard && definitions.get(summary.includeGuard)?.defined === true) {
+      return;
+    }
     const start = version;
     const firstCut = cuts.length;
     scanning.add(file);
     let active: Truth = inherited;
     const frames: Array<{ parent: Truth; taken: Truth }> = [];
-    for (const ev of summarize(file, context, cache)) {
+    for (const ev of summary.events) {
       const line = includeLine ?? ev.line;
       if (cutoff === Infinity && --budget < 0) cutoff = line;
       if (cutoff !== Infinity) break;
