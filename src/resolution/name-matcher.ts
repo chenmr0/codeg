@@ -1509,6 +1509,10 @@ export function matchMethodCall(
         }
       }
     }
+    // A multi-segment C++ member chain (`a.b->m()`) is resolved ONLY when its
+    // field chain actually typed the receiver; never fall through to Strategy 3
+    // word-overlap guessing on an untyped field name (`in_arg.tenant_ids_.at`).
+    if (objectOrClass!.includes('.')) return null;
   }
 
   // Java/Kotlin: receiver may be a field whose name doesn't match the type by

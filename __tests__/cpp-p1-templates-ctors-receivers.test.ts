@@ -268,6 +268,11 @@ class Real {
  public:
   void run() {}
 };
+
+class UnfinishTableIds {
+ public:
+  int at(int i) { return i; }
+};
 `,
       'src/use.cpp': `#include "types.h"
 
@@ -278,7 +283,8 @@ void run_all(
     std::map<int, Entry>::iterator mit,
     std::vector<Entry>::iterator vit,
     UnownedPtr<DB> db_ptr,
-    FileSystemPtr fs_ptr) {
+    FileSystemPtr fs_ptr,
+    ExternalArg unknown_arg) {
   const char* tpl = R"cc(
     Fake item;
   )cc";
@@ -293,6 +299,7 @@ void run_all(
   (*vit)->flush();
   db_ptr->put();
   fs_ptr->open_file();
+  unknown_arg.tenant_ids_.at(0);
 }
 `,
     });
@@ -311,6 +318,7 @@ void run_all(
       expect(targetQns.has('Entry::flush')).toBe(true);
       expect(targetQns.has('DB::put')).toBe(true);
       expect(targetQns.has('FileSystem::open_file')).toBe(true);
+      expect(targetQns.has('UnfinishTableIds::at')).toBe(false);
     } finally {
       cg.close();
     }
