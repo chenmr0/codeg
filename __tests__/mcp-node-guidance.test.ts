@@ -18,14 +18,15 @@ describe('MCP codegraph_node context-budget guidance', () => {
 
   const nodeTool = () => getStaticTools().find((tool) => tool.name === 'node')!;
 
-  it('advertises symbol-first guarded file mode', () => {
+  it('advertises symbol-first structured extraction without plain file windows', () => {
     const tool = nodeTool();
     expect(tool.description).toMatch(/Prefer SYMBOL MODE/i);
-    expect(tool.description).toMatch(/Bare-file\/full-file reads are rejected/i);
+    expect(tool.description).toMatch(/Plain line-range and bare\/full-file reads are rejected/i);
+    expect(tool.description).toMatch(/native Read/i);
     expect(tool.description).not.toMatch(/use it whenever you would Read/i);
   });
 
-  it('publishes bounded file-window guidance without schema-rejecting an auto-correctable request', () => {
+  it('publishes structured node schema without top-level or batch offset/limit file windows', () => {
     const properties = nodeTool().inputSchema.properties;
     expect(properties.targets?.minItems).toBe(1);
     expect(properties.targets?.maxItems).toBe(8);
@@ -34,17 +35,17 @@ describe('MCP codegraph_node context-budget guidance', () => {
     expect(nodeTarget.properties.texts.maxItems).toBe(8);
     expect(nodeTarget.properties.outlineQueries.maxItems).toBe(8);
     expect(nodeTarget.properties.outlineLimit.maximum).toBe(80);
+    expect(nodeTarget.properties.offset).toBeUndefined();
+    expect(nodeTarget.properties.limit).toBeUndefined();
     expect(properties.expand?.enum).toEqual(['declaration_definition', 'none']);
     expect(properties.expectedMissing?.maxItems).toBe(8);
     expect(nodeTool().description).toMatch(/Native BATCH MODE/i);
-    expect(properties.limit?.minimum).toBe(1);
-    expect(properties.limit?.maximum).toBeUndefined();
-    expect(properties.limit?.description).toMatch(/safely clamped to 500/i);
-    expect(properties.offset?.minimum).toBe(1);
+    expect(properties.limit).toBeUndefined();
+    expect(properties.offset).toBeUndefined();
     expect(properties.outlineLimit?.maximum).toBe(80);
     expect(properties.includeRelations?.default).toBe(false);
     expect(properties.includeCode?.description).toMatch(/safely truncated/i);
-    expect(nodeTool().description).toMatch(/relations are omitted by default/i);
+    expect(nodeTool().description).toMatch(/relations omitted by default/i);
   });
 
   it('publishes bounded batch-context and symbol-search schemas', () => {
@@ -58,16 +59,17 @@ describe('MCP codegraph_node context-budget guidance', () => {
     expect(context.inputSchema.properties.targets?.maxItems).toBe(8);
     const contextTarget = context.inputSchema.properties.targets?.items as any;
     expect(contextTarget.properties.members.maxItems).toBe(32);
-    expect(contextTarget.properties.offset.description).toMatch(/defaults to 1/i);
-    expect(contextTarget.properties.limit.description).toMatch(/maximum 500/i);
-    expect(contextTarget.properties.text.description).toMatch(/assertion/i);
+    expect(contextTarget.properties.offset).toBeUndefined();
+    expect(contextTarget.properties.limit).toBeUndefined();
+    expect(contextTarget.properties.text.description).toMatch(/edit anchor/i);
     expect(contextTarget.properties.symbolsOnly.type).toBe('boolean');
     expect(contextTarget.properties.outlineQueries.maxItems).toBe(8);
     expect(contextTarget.properties.outlineLimit.maximum).toBe(80);
-    expect(context.description).toMatch(/members.*offset.*text/i);
+    expect(context.description).toMatch(/members.*text/i);
     expect(context.description).toMatch(/preflight/i);
     expect(context.description).toMatch(/bare.*file.*compact symbol outline/i);
     expect(context.description).toMatch(/JSON-stringified targets array is parsed automatically/i);
+    expect(context.description).toMatch(/native Read/i);
   });
 
   it('publishes exact overload hints for every relationship tool', () => {
@@ -89,31 +91,31 @@ describe('MCP codegraph_node context-budget guidance', () => {
       expect(instructions).not.toMatch(mentionsTool(tool));
       expect(JSON.stringify(getStaticTools())).not.toMatch(mentionsTool(tool));
     }
-    expect(instructions).toMatch(/exact file[^]*line[^]*node\(file=/i);
+    expect(instructions).not.toMatch(/node\(file=.*offset=/i);
     expect(instructions).not.toContain('use the host Read tool');
     expect(instructions).toContain('{ file, symbolsOnly: true }');
-    expect(instructions).toContain('{ file, offset, limit<=500 }');
-    expect(instructions).toMatch(/rejects bare\/full-file reads/i);
+    expect(instructions).not.toContain('{ file, offset, limit<=500 }');
+    expect(instructions).toMatch(/rejects bare\/full-file\s+and plain line-range/i);
     expect(instructions).toMatch(/ONE `node.*targets/i);
     expect(instructions).toContain('node(targets=[...])');
-    expect(instructions).toMatch(/Preflight is\s+decided by the 20K character budget/i);
+    expect(instructions).toMatch(/Preflight is decided by the 20K\s+character budget/i);
     expect(instructions).toMatch(/"queries":[^]*multi-pattern raw-source scan/i);
     expect(instructions).toMatch(/implementation\s+source[^]*compact[^]*declaration pointer/i);
     expect(instructions).toMatch(/virtual-dispatch[^]*family/i);
     expect(instructions).toContain('"includeCode": "if_unique"');
     expect(instructions).toMatch(/safely truncated[^]*missing portion/i);
-    expect(instructions).toMatch(/trails are off[^]*by default/i);
-    expect(instructions).toMatch(/selected container[^]*text[^]*file windows/i);
+    expect(instructions).toMatch(/trails are off by default/i);
+    expect(instructions).toMatch(/container with members[^]*text anchor[^]*file outline/i);
     expect(instructions).toMatch(/bare[^]*file[^]*compact symbol outline/i);
     expect(instructions).toMatch(/JSON-stringified[^]*parsed automatically/i);
     expect(instructions).not.toContain(`text_search`);
     expect(instructions).toContain('Use native Grep');
+    expect(instructions).toContain('Use native Read');
     expect(instructions).toContain('DECLARATION_ONLY');
     expect(instructions).toMatch(/compact\s+raw-source matches/i);
     expect(instructions).toMatch(/backend[^]*cache details[^]*omitted/i);
     expect(instructions).toMatch(/file[^]*line[^]*signature/i);
     expect(instructions).toMatch(/Distinct overloads are kept separate/i);
-    expect(instructions).toMatch(/Do not paginate[^]*file windows/i);
     expect(instructions).not.toMatch(/any time you'd use the `Read` tool/i);
   });
 
@@ -148,7 +150,8 @@ describe('MCP codegraph_node context-budget guidance', () => {
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('codegraph_wx_');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('最小充分上下文');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('symbolsOnly=true');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('limit<=500');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('limit<=500');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('直接使用原生 `Read`');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toMatch(mentionsTool('refs'));
     for (const tool of hiddenByDefault) {
       expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toMatch(mentionsTool(tool));

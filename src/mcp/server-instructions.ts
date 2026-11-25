@@ -15,18 +15,21 @@ const TOOL_ROUTES: Record<string, string> = {
   node: `- Exact symbol and location → \`node(symbol=..., file=..., line=..., includeCode=true)\`.
   Node/context symbol lookups use exact case-sensitive names. Index misses use
   raw-source evidence without capitalization or similar-name recovery.
-  For an exact file and line use \`node(file=..., offset=..., limit<=500)\`.
-  Single-target file mode accepts \`{ file, symbolsOnly: true }\` for an outline or
-  \`{ file, offset, limit<=500 }\` for nearby source. It rejects bare/full-file reads.
-  Do not paginate file windows. Outline filters match leaf symbol names.
+  Oversized symbols are safely truncated with the remaining \`file:start-end\`
+  range for native Read if needed.
+  Single-target file mode accepts \`{ file, symbolsOnly: true }\` for a compact
+  symbol outline (filters match leaf symbol names). It rejects bare/full-file
+  and plain line-range (\`offset\`/\`limit\`) reads; use native Read for known line
+  ranges.
 - For 1–8 precise targets, make ONE \`node(targets=[...])\` call. A target can be a
-  selected container with members, exact text anchors, or exact file windows.
-  A bare batch \`{file}\` target becomes a compact symbol outline. Overlapping ranges
-  and declaration/definition partners are deduplicated. Caller/callee trails are off
-  by default. JSON-stringified targets arrays are parsed automatically. Preflight is
-  decided by the 20K character budget. An over-budget plain-window batch emits no
-  partial source. For a generated artifact, retrieve the source-of-truth definition
-  and the generated edit boundary together, then run the generator after editing.`,
+  selected symbol, container with members, grouped \`{file, symbols, texts}\`,
+  exact text anchor, or file outline. A bare batch \`{file}\` target becomes a
+  compact symbol outline. Overlapping ranges and declaration/definition partners
+  are deduplicated. Caller/callee trails are off by default. JSON-stringified
+  targets arrays are parsed automatically. Preflight is decided by the 20K
+  character budget. For a generated artifact, retrieve the source-of-truth
+  definition and the generated edit boundary together, then run the generator
+  after editing.`,
   callers: `- To find a directed path X → Y, use callers(symbol=Y, from={symbol:X}) with file/line or signature when ambiguous. Search is internally bounded to 16 calls; no depth parameter is exposed. An incomplete or depth-limited search is not proof of disconnection.\n- To find who calls a symbol, use \`callers\`. Results are grouped by caller.
   Relationship lookups use exact case-sensitive names without similar-name recovery.
   Select with file + line or signature. Distinct overloads are kept separate.
@@ -35,7 +38,7 @@ const TOOL_ROUTES: Record<string, string> = {
   Select the definition with file + line or signature. Filter usage sites with
   path. Positions are 1-based. Pass nextOffset as offset with the same filters
   to continue.`,
-  context: `- For a bundle of 1–8 exact symbols, container members, file windows, or text
+  context: `- For a bundle of 1–8 exact symbols, container members, file outlines, or text
   anchors, use \`context(targets=[...])\`. Overlapping ranges are merged.`,
   callees: `- To find direct calls made by a symbol, use \`callees\`. Supply file + line
   or signature to select a particular overload.`,
@@ -73,11 +76,12 @@ ${routes.join('\n')}
 ## Evidence
 
 ${evidence}Use native Grep for literal text, macros and registration strings.
-Use native Read/grep/glob for unindexed or uncovered content, config/docs, edits
-not yet synced, explicit stale results, or evidence still missing after a listed
-tool's applicable fallbacks. State the fallback reason and read only the needed
-range. Per-file stale notices name affected files. A project-wide startup refresh
-warning can also cover other recently changed files. Queries proceed without
-waiting for sync by default. Stop once the returned evidence is sufficient.
+Use native Read for known raw line ranges, truncated symbol continuations,
+unindexed or uncovered content, config/docs, edits not yet synced, explicit
+stale results, or evidence still missing after a listed tool's applicable
+fallbacks. Read only the needed range. Per-file stale notices name affected
+files. A project-wide startup refresh warning can also cover other recently
+changed files. Queries proceed without waiting for sync by default. Stop once
+the returned evidence is sufficient.
 Compiler, tests, and linters remain the source of truth for live correctness.`;
 }

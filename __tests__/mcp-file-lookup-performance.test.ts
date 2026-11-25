@@ -104,7 +104,7 @@ describe('MCP indexed file lookup', () => {
     expect(batch).toContain('0/1 targets resolved');
     expect(batch).toContain('matches 2 indexed files');
     fs.writeFileSync(path.join(root, 'unindexed.ts'), 'const secret = "UNINDEXED_SECRET";');
-    const absent = await output('node', { file: 'unindexed.ts', offset: 1, limit: 1 });
+    const absent = await output('node', { file: 'unindexed.ts', symbolsOnly: true });
     expect(absent).toContain('No indexed file matches');
     expect(absent).not.toContain('UNINDEXED_SECRET');
   });

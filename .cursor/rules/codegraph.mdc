@@ -13,13 +13,13 @@ Use the CodeGraph tools listed by the current MCP session for indexed source. Th
 | Where is X defined? | `search` with a name or signature |
 | Who calls this overload? | `callers` with a signature or file and line |
 | Where is this definition used? | `refs` to list each indexed site, with an optional path filter |
-| What is the source of this function or file region? | `node` with a symbol or an exact file window |
+| What is the source of this function, class member, or file outline? | `node` with a symbol, container `members`, or `{ file, symbolsOnly: true }` (use native Read for plain line ranges) |
 | Which source files contain these literals? | native Grep with the relevant literals and path |
 
 ### Rules of thumb
 
 - Batch independent names in one `search` call, for example `{"queries":[{"query":"SymbolA"},{"query":"SymbolB"}],"includeCode":"if_unique"}`.
-- Batch 1–8 exact symbols, file ranges, or text anchors with `node(targets=[...])`. Reuse source already returned by a tool.
+- Batch 1–8 exact symbols, container members, file outlines, or text anchors with `node(targets=[...])`. Reuse source already returned by a tool.
 - Check staleness notices before relying on recently edited source. Read the affected range directly if its index entry is stale.
 
 ### If `.codegraph/` doesn't exist

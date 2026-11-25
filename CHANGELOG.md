@@ -17,6 +17,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Breaking Changes
 
 - 移除独立的 MCP `text_search`，文本定位使用原生 Grep。默认列出 explore、search、node、callers、refs，符号查询的原文兜底和 node.targets 文本锚点继续可用。
+- 移除 MCP `node` 与 `context` 的普通文件行窗口读取模式（`offset`/`limit`），收敛为按符号、容器成员、文件大纲和文本锚点提取结构化源码；已知原始行范围或大符号截断续读直接使用原生 Read（截断提示附带精确的 `file:start-end` 剩余行区间）。CLI `codegraph node` 保留原有 `--offset`/`--limit` 能力。
 
 - 默认索引 C/C++、Objective-C/Objective-C++、Python 和 Lua，可通过 `CODEGRAPH_ALL_LANGUAGES=1` 恢复全部语言支持；切换范围后的首次索引或同步会重建图谱，之后继续增量更新。
 

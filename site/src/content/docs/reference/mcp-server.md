@@ -17,7 +17,7 @@ Agents configured by the installer launch this automatically. When a `.codegraph
 |---|---|
 | `explore` | Read related source and follow a call path among named symbols |
 | `search` | Find one or more symbols by name or signature |
-| `node` | Read a symbol, file outline, line range, or batch of exact targets |
+| `node` | Read a symbol (with paired decl/def), file symbol outline, or batch of exact symbols, members, and text anchors (use native Read for plain line ranges) |
 | `callers` | Find direct callers of a specific definition or overload |
 | `refs` | List individual reference locations for a definition, with path filtering and pagination |
 

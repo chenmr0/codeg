@@ -1,9 +1,9 @@
 /**
- * Guarded codegraph_node MCP file mode. Agent calls must request either a
- * structural outline (`symbolsOnly`) or an explicit source window capped at
- * 500 lines. Oversized requests are corrected in-place; bare/full-file reads
- * and mixed symbol/file-window parameters are rejected before source reaches
- * the model.
+ * Structured codegraph_node MCP file-outline & symbol mode. File mode only
+ * renders structural symbol outlines (`symbolsOnly`); bare/full-file reads and
+ * plain file-window (`offset`/`limit`) reads are rejected and redirected to
+ * native Read. Oversized symbols are truncated with exact continuation line
+ * ranges for native Read.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
@@ -91,56 +91,26 @@ describe('codegraph_node guarded MCP file mode', () => {
     const out = result.content.map((c) => c.text).join('\n');
     expect(result.isError).toBe(true);
     expect(out).toMatch(/rejects bare|symbolsOnly/i);
+    expect(out).toMatch(/native Read/i);
     expect(out).not.toContain('const SETTING = 7');
   });
 
-  it('returns a bounded source window in Read-compatible numbered form', async () => {
-    const out = await text({ file: 'b.ts', offset: 1, limit: 7 });
-    // Byte-for-byte Read shape: line 1 is "1<TAB>import …", NOT space-padded.
-    expect(out).toMatch(/^1\timport \{ helper \} from '\.\/a';$/m);
-    expect(out).toContain('// a comment between symbols'); // inter-symbol gap (Read has it; old reconstruction dropped it)
-    expect(out).toContain('const SETTING = 7'); // top-level statement
-    expect(out).toContain('useHelper'); // the symbol body too
-    expect(out).not.toContain('```'); // Read has no code fence; neither do we
-  });
-
-  it('keeps repeated dependency paths out of file-window output', async () => {
-    const out = await text({ file: 'a.ts', offset: 1, limit: 7 });
-    expect(out).toMatch(/lines 1[–-]7 of 7/i);
-    expect(out).not.toMatch(/used by/i);
-    expect(out).not.toContain('src/b.ts');
-    expect(out).toContain('return x + 1'); // still returns the source
-  });
-
-  it('offset/limit narrow the window exactly like Read', async () => {
-    const out = await text({ file: 'big.ts', offset: 1000, limit: 3 });
-    // Window starts at the requested line, numbered exactly: "1000<TAB>  const v998 = 998;"
-    expect(out).toMatch(/^1000\t {2}const v998 = 998;$/m);
-    expect(out).not.toMatch(/^1\t/m); // line 1 is NOT shown
-    expect(out).toMatch(/lines 1000[–-]1002 of \d+/); // honest pagination note
-  });
-
-  it('an offset past EOF is reported, not a crash', async () => {
-    const out = await text({ file: 'a.ts', offset: 9999, limit: 10 });
-    expect(out).toMatch(/past the end/i);
-  });
-
-  it('rejects a partially bounded file window', async () => {
-    const onlyOffset = await h.execute('node', { file: 'big.ts', offset: 1 });
-    const onlyLimit = await h.execute('node', { file: 'big.ts', limit: 20 });
-    expect(onlyOffset.isError).toBe(true);
-    expect(onlyLimit.isError).toBe(true);
-    expect(onlyOffset.content[0]!.text).toMatch(/both offset and limit/i);
-    expect(onlyLimit.content[0]!.text).toMatch(/both offset and limit/i);
-  });
-
-  it('auto-clamps file windows over 500 lines instead of requiring a correction call', async () => {
-    const result = await h.execute('node', { file: 'big.ts', offset: 1, limit: 545 });
-    const out = result.content.map((item) => item.text).join('\n');
-    expect(result.isError).not.toBe(true);
-    expect(out).toMatch(/Requested 545 lines; safely clamped to 500/i);
-    expect(out).toMatch(/^500\t/m);
-    expect(out).not.toMatch(/^501\t/m);
+  it('rejects plain file-window reads (offset/limit) and redirects to native Read', async () => {
+    for (const args of [
+      { file: 'b.ts', offset: 1, limit: 7 },
+      { file: 'big.ts', offset: 1000, limit: 3 },
+      { file: 'big.ts', offset: 1 },
+      { file: 'big.ts', limit: 20 },
+      { file: 'a.ts', symbolsOnly: true, offset: 1, limit: 5 },
+    ]) {
+      const result = await h.execute('node', args);
+      const out = result.content.map((c) => c.text).join('\n');
+      expect(result.isError).toBe(true);
+      expect(out).toMatch(/does not support plain file-window reads|offset\/limit/i);
+      expect(out).toMatch(/native Read/i);
+      expect(out).not.toContain('const SETTING = 7');
+      expect(out).not.toContain('return x + 1');
+    }
   });
 
   it('does NOT dump a config/data file (yaml/properties) — #383 secret safety', async () => {
@@ -189,7 +159,11 @@ describe('codegraph_node guarded MCP file mode', () => {
     const huge = await text({ symbol: 'HugeClass', includeCode: true });
     expect(huge).toContain('```typescript');
     expect(huge).toContain('export class HugeClass');
-    expect(huge).toMatch(/Source truncated at line/i);
+    expect(huge).toMatch(/Source truncated at line (\d+)/i);
+    const truncMatch = huge.match(/Source truncated at line (\d+)[^]*continues through line (\d+) \(`src\/huge-class\.ts:(\d+)-(\d+)`\); use native Read/i);
+    expect(truncMatch).not.toBeNull();
+    expect(Number(truncMatch![3])).toBe(Number(truncMatch![1]) + 1);
+    expect(Number(truncMatch![4])).toBe(Number(truncMatch![2]));
     expect(huge.match(/```/g)).toHaveLength(2);
     expect(huge).not.toMatch(/Members \(/);
 
@@ -267,21 +241,15 @@ describe('codegraph_node guarded MCP file mode', () => {
     expect(out).not.toContain('method0');
   });
 
-  it('steers a partial file window away from pagination', async () => {
-    const out = await text({ file: 'big.ts', offset: 1, limit: 10 });
-    expect(out).toMatch(/do not.*next file window/i);
-    expect(out).not.toMatch(/pass `offset`\/`limit` for another range/i);
-  });
-
   it('rejects includeCode in file mode', async () => {
     const result = await h.execute('node', {
       file: 'a.ts',
       includeCode: true,
-      offset: 1,
-      limit: 5,
+      symbolsOnly: true,
     });
     expect(result.isError).toBe(true);
     expect(result.content[0]!.text).toMatch(/includeCode is only valid in symbol mode/i);
+    expect(result.content[0]!.text).toMatch(/native Read/i);
   });
 
   it('rejects symbol mode mixed with file-window arguments', async () => {
@@ -293,24 +261,9 @@ describe('codegraph_node guarded MCP file mode', () => {
       includeCode: true,
     });
     expect(result.isError).toBe(true);
-    expect(result.content[0]!.text).toMatch(/symbol mode cannot use offset/i);
+    expect(result.content[0]!.text).toMatch(/does not support plain file-window reads|offset\/limit/i);
     expect(result.content[0]!.text).toContain('Known symbol:');
     expect(result.content[0]!.text).toContain('Unknown symbol in file:');
-  });
-
-  it('auto-corrects symbolsOnly mixed with copied source-window fields', async () => {
-    const result = await h.execute('node', {
-      file: 'a.ts',
-      symbolsOnly: true,
-      offset: 1,
-      limit: 5,
-    });
-    const out = result.content[0]!.text;
-    expect(result.isError).not.toBe(true);
-    expect(out).toMatch(/Automatically used `symbolsOnly` outline mode/i);
-    expect(out).toContain('### Symbols');
-    expect(out).toContain('helper');
-    expect(out).not.toContain('return x + 1');
   });
 
   it('still works as a normal symbol lookup (no regression)', async () => {

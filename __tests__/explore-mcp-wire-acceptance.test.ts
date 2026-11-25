@@ -217,9 +217,14 @@ it.each(['explore', 'explore,node'])('makes the rendered follow-up executable ov
     expect(nodeSuggestion, text.slice(-2500)).not.toBeNull();
     const suggestedNode = nodeSuggestion![1]!;
     expect(names).toContain(suggestedNode);
-    const nodeResult = await rpc.request('tools/call', { name: suggestedNode, arguments: { file: 'oversized.ts', offset: Number(from), limit: 3 } });
+    const nodeResult = await rpc.request('tools/call', { name: suggestedNode, arguments: { symbol: 'wireOversized', includeCode: true } });
     expect(nodeResult.isError, JSON.stringify(nodeResult)).not.toBe(true);
-    expect(nodeResult.content.map((item: any) => item.text ?? '').join('\n')).toContain(lines[Number(from) - 1]!.trim());
+    const nodeText = nodeResult.content.map((item: any) => item.text ?? '').join('\n');
+    expect(nodeText).toContain('export function wireOversized');
+    expect(nodeText).toMatch(/Source truncated at line \d+[^]*oversized\.ts:\d+-\d+[^]*use native Read/i);
+    const rejectedWindow = await rpc.request('tools/call', { name: suggestedNode, arguments: { file: 'oversized.ts', offset: Number(from), limit: 3 } });
+    expect(rejectedWindow.isError).toBe(true);
+    expect(rejectedWindow.content.map((item: any) => item.text ?? '').join('\n')).toMatch(/offset\/limit|native Read/i);
   } else {
     expect(nodeSuggestion).toBeNull();
   }

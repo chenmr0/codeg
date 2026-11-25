@@ -17,10 +17,10 @@ export const CODEGRAPH_INSTRUCTIONS_BLOCK = `${CODEGRAPH_SECTION_START}
 - 已知文件、不知道符号：\`node(file=<文件>, symbolsOnly=true, outlineQuery=<可选名称片段>, outlineLimit<=30)\`。
 - 已知名称/复制来的函数签名，但不确定位置或重载：一个目标用 \`search(query=<名称或完整签名>, includeCode="if_unique")\`；2–8 个名称用一次 \`search(queries=[...])\`，禁止循环单查询。
 - 已知精确符号和位置：\`node(symbol=<符号>, file=<可选文件>, line=<可选行>, includeCode=true, includeRelations=false)\`。
-- 已知精确文件和行号，只需附近源码：\`node(file=<文件>, offset=<起始行>, limit=<必要行数，最多500>)\`；无需先查目录、大纲或符号。
+- 已知精确文件和行号范围，只需原始行内容：直接使用原生 \`Read\`（或读取大符号截断提示给出的剩余行区间）；不要用 \`node\` 读普通文件窗口。
 - 已知 1–8 个精确实现目标：优先一次 \`node(targets=[...])\` 原生批量。不要循环单目标 \`node\`。
 - 查直接调用方用 \`callers\`，逐条查某个定义的使用位置用 \`refs\`。查看某段实现向下调用的流程时，可用 \`explore\` 跟踪已知符号。
-已知符号、签名、文本锚点或精确文件范围时直接从对应入口开始，不需要先查目录或大纲。
+已知符号、签名或文本锚点时直接从对应入口开始，不需要先查目录或大纲。
 ### 2. \`search(includeCode="if_unique")\`
 \`\`\`text
 search(
@@ -44,7 +44,7 @@ search(queries=[
 \`\`\`
 批量查询中的真正 graph miss 会合并成一次多模式 raw-source 扫描，而不是每个名称扫描一次仓库。
 ### 3. \`node.targets\` 精确混合批处理
-一次调用可混合 1–8 个 target：
+一次调用可混合 1–8 个结构化 target：
 \`\`\`text
 node(
   targets=[
@@ -52,34 +52,30 @@ node(
     {symbol: <符号>, file: <可选文件>, line: <可选行>, signature: <可选签名>},
     # 容器成员聚焦，members 最多 32 个
     {symbol: <类/结构体>, file: <可选文件>, members: [<成员1>, <成员2>]},
+    # 同文件多符号与编辑锚点
+    {file: <文件>, symbols: [<符号1>, <符号2>], texts: [<字面量1>]},
     # 精确文件中的文本锚点
     {file: <文件>, text: <字面量>, contextLines: <行数>, maxMatches: <数量>},
-    # 精确文件范围
-    {file: <文件>, offset: <起始行>, limit: <行数>},
     # 批量文件大纲；outlineQuery 中 | 表示 OR，也可使用 outlineQueries 数组
-    {file: <文件>, symbolsOnly: true, outlineQuery: "attach|flush|send_message", outlineLimit: 30},
-    # 模型冗余传入 text + 范围时会自动恢复：返回显式范围，text 仅作断言
-    {file: <文件>, text: <应位于范围内的字面量>, offset: <起始行>, limit: <行数>}
+    {file: <文件>, symbolsOnly: true, outlineQuery: "attach|flush|send_message", outlineLimit: 30}
   ],
   includeRelations=false
 )
 \`\`\`
 规则：
-- 同一问题中已经明确的符号、成员、文本锚点和 file regions 必须尽量合并到一次 \`node(targets=[...])\`。
+- 同一问题中已经明确的符号、成员和文本锚点必须尽量合并到一次 \`node(targets=[...])\`；已知原始行号范围直接用原生 \`Read\`。
 - C++ \`members\` 会尽量同时返回头文件声明和同一 callable owner 的 \`.cpp\` out-of-line 定义，并附最近的 \`public/protected/private\` 标签、注释和少量相邻行，供直接编辑；不要为确认访问域再读整个头文件。
-- 同文件重叠或相邻范围会自动合并、去重；不要手工分页或重复请求重叠窗口。
+- 同文件重叠或相邻范围会自动合并、去重；不要重复请求重叠内容。
 - 批量 \`targets\` 只接受精确目标，不接受自然语言任务描述；不确定名称时先用 \`search\` 或文件大纲。
 - 默认 \`includeRelations=false\`；只有确实需要关系轨迹时才开启。
-- 多窗口是否预检只按字符预算决定：即使总行数较多，只要渲染结果不超过 20K 字符就直接返回；超过预算的非 manifest 请求才在输出源码前预检。
+- 预检按 20K 字符预算决定：非 manifest 请求超过预算时先输出预检摘要，不输出残缺源码。
 ### 4. \`node\` 模式与自动纠正
-\`node\` 只使用以下模式：
+\`node\` 只用于结构化源码与符号大纲提取，使用以下模式：
 \`\`\`text
-# 符号源码
+# 符号源码（大符号截断时会给出剩余行范围，按需用原生 Read 续读）
 node(symbol=..., file=可选, line=可选, includeCode=true, includeRelations=false)
 # 文件符号大纲
 node(file=..., symbolsOnly=true, outlineQuery=可选, outlineLimit<=30)
-# 单个精确文件窗口
-node(file=..., offset=..., limit<=500)
 # 1–8 个精确目标的原生批量 implementation bundle
 node(
   targets=[
@@ -90,18 +86,14 @@ node(
 )
 \`\`\`
 禁止：
-- 混用 \`symbol\` 与 \`offset\`/\`limit\`；
-- 在文件模式传 \`includeCode=true\`；
-- 裸调用 \`node(file=<文件>)\`；
-- 按 \`offset\` 连续翻页读取文件。
+- 向 \`node\` 传入普通文件窗口参数（\`offset\`/\`limit\`）；已知行范围直接使用原生 \`Read\`；
+- 在文件大纲模式传 \`includeCode=true\`；
+- 裸调用 \`node(file=<文件>)\`。
 工具会自动处理常见参数偏差：
-- \`node\` 和 \`callers\` 遇到符号大小写不一致时，尝试大小写不敏感的精确纠正；仍有多个候选时保持歧义，不猜测。\`search\` 的纠错开关见第 2 节。
-- \`node\` 单文件窗口和 \`node.targets\` region 超过 500 行时自动截断到 500；输出仍受字符预算约束，不需要先失败再重试。
-- target 同时包含 \`file + text + offset + limit\` 时不再报参数冲突：显式窗口优先返回，\`text\` 只验证锚点是否位于该窗口，并在标签中报告命中/未命中。
 - \`search.query\`、\`node.targets[].symbol\` 和关系工具的 \`symbol\` 可直接接收 callable signature。
 - \`search.includeCode\` 多余的首尾引号会自动纠正；\`node(file=..., outlineQuery/outlineLimit=...)\` 会自动推断 \`symbolsOnly=true\`。
 - \`node.targets\` 文件大纲支持 \`symbolsOnly\`、\`outlineQuery="a|b"\`、\`outlineQueries=["a", "b"]\` 和逐文件 \`outlineLimit\`，无需拆成多次大纲调用。
-自动截断只是防失败兜底；已知更小边界时仍应请求最小范围。多个范围或范围与符号混合时使用一次 \`node.targets\`。
+多个结构化符号或文本锚点混合时使用一次 \`node.targets\`。
 ### 5. 关系查询
 \`callers\` 按调用方汇总结果，每个调用方最多展示五个位置。
 \`refs\` 用 \`file\` 和 \`line\` 或 \`signature\` 选定重载，按 \`path\` 筛选引用所在的文件或目录。要继续翻页，将返回的 \`nextOffset\` 作为下一次的 \`offset\`，其余条件保持一致。
@@ -152,20 +144,19 @@ node(
 )
 \`\`\`
 错误：对四个成员循环四次单目标 \`node\`。
-#### 符号、文本锚点和编辑边界：一次混合批量读取
+#### 符号、成员与文本锚点：一次混合批量读取
 正确：
 \`\`\`text
 node(
   targets=[
     {symbol: "ObAllVirtualDtlChannel::get_row"},
     {symbol: "ObVirtualChannelInfo", members: ["tenant_id_", "channel_id_"]},
-    {file: "src/observer/virtual_table/ob_all_virtual_dtl_channel.cpp", text: "OB_FAIL(get_row", contextLines: 12},
-    {file: "src/observer/virtual_table/ob_all_virtual_dtl_channel.h", offset: <已知边界>, limit: 80}
+    {file: "src/observer/virtual_table/ob_all_virtual_dtl_channel.cpp", text: "OB_FAIL(get_row", contextLines: 12}
   ],
   includeRelations=false
 )
 \`\`\`
-错误：分别调用 \`node\`、多次文本搜索、多个重叠窗口，再用 \`Read\` 复核。
+错误：分别调用多次 \`node\`、多次文本搜索，再用 \`Read\` 复核已返回源码。
 #### 只知道陌生测试文件：先获取大纲
 \`\`\`text
 node(
@@ -195,5 +186,5 @@ node(
 )
 \`\`\`
 随后只修改 \`ob_inner_table_schema_def.py\`，运行生成器并检查生成 diff。
-错误：对 \`ob_inner_table_schema.*.cpp\` 连续调用多个 \`offset/limit\` 窗口，找到列尾后再手工同时维护 \`.py\` 和生成 \`.cpp\`。
+错误：对 \`ob_inner_table_schema.*.cpp\` 连续翻页读取文件，找到列尾后再手工同时维护 \`.py\` 和生成 \`.cpp\`。
 ${CODEGRAPH_SECTION_END}`;

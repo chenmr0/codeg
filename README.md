@@ -365,7 +365,7 @@ MCP 默认向 AI 助手列出 **5 个工具**。
 
 - `explore` 查看相关符号、调用路径和源码。
 - `search` 按名称或签名精确查找符号，支持批量查询。
-- `node` 读取符号源码、文件大纲、指定行段，或用 `targets` 批量读取精确目标。
+- `node` 按符号边界读取源码（配对声明与实现）、获取文件符号大纲，或用 `targets` 批量读取精确符号、类成员与文本锚点；已知原始行范围直接使用原生 Read。
 - `callers` 查找直接调用方，支持按文件、行号或签名区分重载。
 - `callers` 传入 `from: {symbol: "XXX"}` 时查找从 XXX 到目标函数的有向调用路径。CLI 对应 `codegraph callers YYY --from XXX -p <项目目录>`，不需要启动 MCP 服务，也不提供 `maxDepth` 参数。
   CLI 用 `--from-file`、`--from-line`、`--from-signature` 指定起点，用 `--file`、`--line`、`--signature` 指定终点。`--limit` 只限制直接调用方数量，不限制路径深度。

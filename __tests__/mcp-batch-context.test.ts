@@ -967,10 +967,10 @@ describe('MCP bounded batch context and literal search', () => {
     expect(out).toContain('int ForwardContainer::run() { return 7; }');
   });
 
-  it('merges overlapping and adjacent file windows and text anchors', async () => {
+  it('merges overlapping and adjacent file-scoped symbols and text anchors', async () => {
     const out = await output('context', {
       targets: [
-        { file: 'flow.ts', offset: 1, limit: 3 },
+        { file: 'flow.ts', symbols: ['helper', 'first', 'second'] },
         { file: 'flow.ts', text: 'TABLE_NAME', contextLines: 0 },
       ],
     });
@@ -980,76 +980,35 @@ describe('MCP bounded batch context and literal search', () => {
     expect(out).not.toMatch(/used by/i);
   });
 
-  it('auto-recovers text plus offset/limit as an asserted explicit window', async () => {
-    const out = await output('context', {
-      targets: [{ file: 'flow.ts', text: 'TABLE_NAME', offset: 1, limit: 4 }],
-    });
-    expect(out).toMatch(/treated text as a window assertion/i);
-    expect(out).toMatch(/text assertion matched: TABLE_NAME/i);
-    expect(out).toMatch(/merged current-source ranges 1-4/i);
-    expect(out).toContain('export const TABLE_NAME');
-    expect(out).not.toMatch(/cannot combine/i);
+  it('rejects plain file-window targets (offset/limit) in node and context batches', async () => {
+    for (const tool of ['node', 'context']) {
+      for (const targets of [
+        [{ file: 'flow.ts', offset: 1, limit: 3 }],
+        [{ file: 'flow.ts', text: 'TABLE_NAME', offset: 1, limit: 4 }],
+        [{ file: 'flow.ts', limit: 3 }],
+      ]) {
+        const result = await handler.execute(tool, { targets });
+        const out = result.content.map((c) => c.text).join('\n');
+        expect(result.isError).toBe(true);
+        expect(out).toMatch(/does not support plain file windows \(offset\/limit\)/i);
+        expect(out).toMatch(/native Read/i);
+      }
+    }
   });
 
-  it('auto-clamps an oversized context file window in place', async () => {
-    const out = await output('context', {
-      targets: [{ file: 'flow.ts', offset: 1, limit: 650 }],
-    });
-    expect(out).toMatch(/safely clamped to 500 lines/i);
-    expect(out).toContain('TABLE_NAME');
-  });
-
-  it('defaults a limit-only context window to offset 1', async () => {
-    const out = await output('context', {
-      targets: [{ file: 'flow.ts', limit: 3 }],
-    });
-    expect(out).toContain('merged current-source ranges 1-3');
-    expect(out).toMatch(/defaulted missing file-window offset to 1/i);
-    expect(out).toContain('return helper(1)');
-  });
-
-  it('emits a broad multi-file batch when its rendered source fits the character budget', async () => {
-    const out = await output('context', {
-      targets: ['flow.ts', 'metrics.h', 'named_container.h'].map((file) => ({
-        file,
-        offset: 1,
-        limit: 120,
-      })),
-    });
-    expect(out).not.toMatch(/Context preflight.*source not emitted/i);
-    expect(out).not.toMatch(/above the 20000-character batch budget/i);
-    expect(out).toContain('TransferMetrics');
-    expect(out).toContain('NamedContainer');
-  });
-
-  it('preflights an over-budget file batch before emitting source', async () => {
+  it('preflights an over-budget non-manifest text-anchor batch before emitting source', async () => {
     const out = await output('context', {
       targets: ['alpha', 'beta', 'gamma'].map((name) => ({
         file: `wide_${name}.ts`,
-        offset: 1,
-        limit: 150,
+        text: `${name}-60`,
+        contextLines: 60,
       })),
     });
     expect(out).toMatch(/Context preflight.*source not emitted/i);
-    expect(out).toMatch(/3 windows totaling 450 requested lines/i);
     expect(out).toMatch(/above the 20000-character batch budget/i);
     expect(out).toContain('wide_alpha');
     expect(out).not.toContain('alpha-100');
-    expect(out).toMatch(/Do not use Read/i);
-  });
-
-  it('preflights merged same-file windows instead of truncating the trailing range', async () => {
-    const out = await output('context', {
-      targets: [
-        { file: 'src/wide_combined.ts', offset: 1, limit: 120 },
-        { file: 'src/wide_combined.ts', offset: 121, limit: 120 },
-        { file: 'src/wide_combined.ts', offset: 241, limit: 120 },
-      ],
-    });
-    expect(out).toMatch(/Context preflight.*source not emitted/i);
-    expect(out).toMatch(/3 windows totaling 360 requested lines/i);
-    expect(out).not.toContain('combined-0');
-    expect(out).not.toMatch(/precise file batch truncated/i);
+    expect(out).toMatch(/native Read/i);
   });
 
   it('prefers a named container over same-name constructors unless precisely pinned', async () => {
@@ -1431,11 +1390,11 @@ describe('MCP bounded batch context and literal search', () => {
     expect(stringifiedOut).toMatch(/parsed JSON-stringified targets/i);
 
     const repaired = await handler.execute('context', {
-      targets: '[{"file":"src/flow.ts", offset":1, "limit":2}]',
+      targets: '[{"file":"src/flow.ts", text":"TABLE_NAME", "contextLines":0}]',
     });
     const repairedOut = repaired.content.map((c) => c.text).join('\n');
     expect(repaired.isError).not.toBe(true);
-    expect(repairedOut).toContain('1\texport function helper');
+    expect(repairedOut).toContain('4\texport const TABLE_NAME');
     expect(repairedOut).toMatch(/repaired a missing opening quote/i);
   });
 

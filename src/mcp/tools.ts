@@ -103,9 +103,6 @@ export function resolveMcpCatchUpBudgetMs(raw: string | undefined): number {
   return parsed;
 }
 
-/** Maximum source lines returned by one MCP codegraph_node file window. */
-const MCP_NODE_MAX_FILE_WINDOW_LINES = 500;
-
 /** Default/maximum number of entries in a file structural outline. */
 const MCP_NODE_DEFAULT_OUTLINE_SYMBOLS = 60;
 const MCP_NODE_MAX_OUTLINE_SYMBOLS = 80;
@@ -125,11 +122,8 @@ const MCP_CONTEXT_MAX_CHARS_PER_TARGET = 8_000;
 const MCP_CONTEXT_MAX_MEMBERS = 32;
 const MCP_CONTEXT_MAX_OUTLINE_SYMBOLS_PER_FILE = 24;
 const MCP_CONTEXT_MAX_OUTLINE_SYMBOLS_TOTAL = 80;
-const MCP_CONTEXT_MAX_FILE_WINDOW_LINES = 500;
 const MCP_CONTEXT_MAX_TEXT_CONTEXT_LINES = 60;
 const MCP_CONTEXT_MAX_TEXT_MATCHES = 3;
-const MCP_CONTEXT_BROAD_FILE_TARGETS = 3;
-const MCP_CONTEXT_BROAD_FILE_LINES = 360;
 const MCP_CONTEXT_MAX_FILE_SYMBOLS = 32;
 const MCP_CONTEXT_MAX_FILE_TEXTS = 8;
 const MCP_CONTEXT_MAX_EXPECTED_MISSING = 8;
@@ -373,11 +367,7 @@ interface ContextFileTarget {
   outlineQueries?: string[];
   symbols?: Array<{ symbol: string; signature?: string }>;
   texts?: string[];
-  offset?: number;
-  limit?: number;
   text?: string;
-  /** A singular text supplied with offset+limit validates that exact window. */
-  textAsWindowAssertion?: boolean;
   contextLines: number;
   maxMatches: number;
 }
@@ -545,7 +535,7 @@ export const tools: ToolDefinition[] = [
   {
     name: 'context',
     annotations: { readOnlyHint: true },
-    description: 'Bounded 1–8 target manifest. Supports container members, exact offset/limit windows, text assertions, and grouped `{file, symbols, texts}` anchors. Decl/def partners and ranges are deduplicated; `expectedMissing` verifies new names. A bare file returns a compact symbol outline with name-only filters. A JSON-stringified targets array is parsed automatically. Preflight stops over-budget plain windows before partial source.',
+    description: 'Bounded 1–8 structured target manifest. Supports symbols, container members, text anchors, and grouped `{file, symbols, texts}` anchors. Decl/def partners and ranges are deduplicated; `expectedMissing` verifies new names. A bare file returns a compact symbol outline with name-only filters. A JSON-stringified targets array is parsed automatically. Preflight stops over-budget non-manifest batches before partial source. Use native Read for plain line ranges.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -556,7 +546,7 @@ export const tools: ToolDefinition[] = [
           maxItems: MCP_CONTEXT_MAX_TARGETS,
           items: {
             type: 'object',
-            description: 'Choose symbol mode (`symbol`, optional hints/members) OR file mode (`file` alone for an outline, or with offset+limit/text for source).',
+            description: 'Choose symbol mode (`symbol`, optional hints/members) OR file mode (`file` alone for an outline, or with `symbols`/`texts`/`text` for structured source).',
             properties: {
               symbol: {
                 type: 'string',
@@ -564,7 +554,7 @@ export const tools: ToolDefinition[] = [
               },
               file: {
                 type: 'string',
-                description: 'Path/basename. With `symbol` it disambiguates. With `symbols`/`texts` it defines one manifest group. By itself it returns a compact outline.',
+                description: 'Path/basename. With `symbol` it disambiguates. With `symbols`/`texts`/`text` it defines one manifest or anchor group. By itself it returns a compact outline.',
               },
               symbols: {
                 type: 'array',
@@ -596,19 +586,9 @@ export const tools: ToolDefinition[] = [
                 maxItems: MCP_CONTEXT_MAX_MEMBERS,
                 items: { type: 'string', description: 'Exact member name inside the container.' },
               },
-              offset: {
-                type: 'number',
-                description: 'File mode: 1-based exact source-window start; requires limit. When limit is supplied alone, offset safely defaults to 1.',
-                minimum: 1,
-              },
-              limit: {
-                type: 'number',
-                description: 'File mode: source-window length (maximum 500; larger runtime values are safely clamped; output character budgets still apply).',
-                minimum: 1,
-              },
               text: {
                 type: 'string',
-                description: 'File mode: literal anchor to locate in this exact indexed file. When combined with offset+limit, the explicit window is returned and text is treated as an assertion instead of causing a parameter error.',
+                description: 'File mode: literal edit anchor to locate in this exact indexed file.',
               },
               contextLines: {
                 type: 'number',
@@ -759,21 +739,21 @@ export const tools: ToolDefinition[] = [
   {
     name: 'node',
     annotations: { readOnlyHint: true },
-    description: 'Read minimal indexed context. Prefer SYMBOL MODE for one named implementation; source is safely truncated and relations are omitted by default. Native BATCH MODE accepts 1–8 symbol/member/text/file-region targets and deduplicates ranges and decl/def partners. FILE MODE supports a name-filtered outline or exact offset+limit boundary. Bare-file/full-file reads are rejected.',
+    description: 'Structured indexed source extraction. Prefer SYMBOL MODE for one named implementation (paired decl/def; oversized source is safely truncated with the remaining line range for native Read; relations omitted by default). Native BATCH MODE accepts 1–8 symbol, container-member, file-manifest, text-anchor, or file-outline targets and deduplicates ranges and decl/def partners. FILE OUTLINE MODE (`{ file, symbolsOnly: true }`) returns a name-filtered symbol map. Plain line-range and bare/full-file reads are rejected; use native Read for raw line ranges.',
     inputSchema: {
       type: 'object',
       properties: {
         targets: {
           type: 'array',
-          description: 'Native batch mode: 1–8 precise targets. Supports `{symbol, file?, line?, signature?, members?}`, grouped `{file, symbols:[...], texts:[...]}`, `{file}` for an outline, `{file, text, contextLines?, maxMatches?}`, and `{file, offset, limit}`. Merges source ranges and expands matching declaration/definition partners.',
+          description: 'Native batch mode: 1–8 precise structured targets. Supports `{symbol, file?, line?, signature?, members?}`, grouped `{file, symbols:[...], texts:[...]}`, `{file}` for an outline, and `{file, text, contextLines?, maxMatches?}`. Merges source ranges and expands matching declaration/definition partners.',
           minItems: 1,
           maxItems: MCP_CONTEXT_MAX_TARGETS,
           items: {
             type: 'object',
-            description: 'One precise symbol/member/text/file-region target.',
+            description: 'One precise symbol, member, text-anchor, or file-outline target.',
             properties: {
               symbol: { type: 'string', description: 'Exact symbol or qualified name.' },
-              file: { type: 'string', description: 'Optional symbol disambiguator, or exact file for outline/text/region mode.' },
+              file: { type: 'string', description: 'Optional symbol disambiguator, or exact file for outline/manifest/text-anchor mode.' },
               symbols: {
                 type: 'array',
                 description: 'File-manifest mode: 1–32 exact symbol names or callable signatures in this file.',
@@ -797,9 +777,7 @@ export const tools: ToolDefinition[] = [
                 maxItems: MCP_CONTEXT_MAX_MEMBERS,
                 items: { type: 'string', description: 'Exact member name.' },
               },
-              offset: { type: 'number', description: 'Exact file-region start.', minimum: 1 },
-              limit: { type: 'number', description: 'Exact file-region line count; safely clamped to 500, with output character budgets still enforced.', minimum: 1 },
-              text: { type: 'string', description: 'Literal anchor in the exact file. With offset+limit it becomes a window assertion and does not conflict.' },
+              text: { type: 'string', description: 'Literal edit anchor in the exact indexed file.' },
               contextLines: {
                 type: 'number',
                 description: 'Lines before/after a text anchor.',
@@ -842,7 +820,7 @@ export const tools: ToolDefinition[] = [
         },
         includeCode: {
           type: 'boolean',
-          description: 'Symbol mode only: include source (default: false). Oversized source is safely truncated. Rejected in file mode.',
+          description: 'Symbol mode only: include source (default: false). Oversized source is safely truncated with the remaining line range for native Read. Rejected in file outline mode.',
           default: false,
         },
         includeRelations: {
@@ -865,21 +843,11 @@ export const tools: ToolDefinition[] = [
         },
         file: {
           type: 'string',
-          description: 'Path/basename. With `symbol`, disambiguates that definition. Without `symbol`, requires either `symbolsOnly=true` or both `offset` and `limit<=500`.',
-        },
-        offset: {
-          type: 'number',
-          description: 'Guarded file-window mode only: required 1-based start line. Cannot be combined with `symbol` or `symbolsOnly`.',
-          minimum: 1,
-        },
-        limit: {
-          type: 'number',
-          description: 'Guarded file-window mode only: requested line count. Values above 500 are accepted and safely clamped to 500 (the output character budget still applies), avoiding a failed correction call. Cannot be combined with `symbol` or `symbolsOnly`.',
-          minimum: 1,
+          description: 'Path/basename. With `symbol`, disambiguates that definition. Without `symbol`, requires `symbolsOnly=true` (or outline filters) for a compact symbol outline; use native Read for raw file lines.',
         },
         symbolsOnly: {
           type: 'boolean',
-          description: 'File mode: return a compact symbol map + dependents. This is the default entry when a file is known but its target symbol is not. If offset/limit were also copied into the call, they are ignored and the outline still succeeds.',
+          description: 'File outline mode: return a compact symbol map + dependent count. Use when a file is known but its target symbol is not.',
           default: false,
         },
         outlineQuery: {
@@ -2277,13 +2245,19 @@ export class ToolHandler {
       if (symbolValue !== undefined && typeof symbolValue !== 'string') return symbolValue;
       const symbolText = symbolValue?.trim() || '';
 
+      if (target.offset !== undefined || target.limit !== undefined) {
+        return this.errorResult(
+          `targets[${i}] does not support plain file windows (offset/limit); use native Read for known line ranges, ` +
+          'or pass a symbol, container members, { file, symbols }, { file, text }, or { file, symbolsOnly: true }.',
+        );
+      }
       if (symbolText) {
-        if (target.offset !== undefined || target.limit !== undefined || target.text !== undefined ||
+        if (target.text !== undefined ||
             target.texts !== undefined || target.symbols !== undefined ||
             target.contextLines !== undefined || target.maxMatches !== undefined ||
             target.symbolsOnly !== undefined || target.outlineQuery !== undefined ||
             target.outlineQueries !== undefined || target.outlineLimit !== undefined) {
-          return this.errorResult(`targets[${i}] mixes symbol mode with file-window/text mode`);
+          return this.errorResult(`targets[${i}] mixes symbol mode with file/text mode`);
         }
         if (target.line !== undefined &&
             (typeof target.line !== 'number' || !Number.isInteger(target.line) || target.line < 1)) {
@@ -2394,33 +2368,14 @@ export class ToolHandler {
           texts.push(literal);
         }
       }
-      let effectiveOffset = target.offset;
-      const effectiveLimit = target.limit;
       const hasManifest = Boolean(symbols?.length || texts?.length);
-      if (!text && !hasManifest && effectiveOffset === undefined && effectiveLimit !== undefined) {
-        effectiveOffset = 1;
-        corrections.push(`targets[${i}]: defaulted missing file-window offset to 1`);
-      }
-      const hasWindow = effectiveOffset !== undefined || effectiveLimit !== undefined;
-      // Models commonly add a literal anchor to an already precise region.
-      // That is redundant, not ambiguous: preserve the explicit edit window
-      // and use the singular text as an assertion about its contents. Grouped
-      // manifests remain incompatible with a raw range because their items
-      // independently determine the returned ranges.
-      const textAsWindowAssertion = Boolean(text && hasWindow && !hasManifest);
-      if (hasManifest && hasWindow) return this.errorResult(`targets[${i}] cannot combine symbols/texts with offset/limit`);
       const requestedOutline = target.symbolsOnly === true || outlineQueries.length > 0 || target.outlineLimit !== undefined;
-      if (requestedOutline && (text || hasManifest || hasWindow)) {
-        return this.errorResult(`targets[${i}] cannot combine outline controls with symbols/text/window mode`);
+      if (requestedOutline && (text || hasManifest)) {
+        return this.errorResult(`targets[${i}] cannot combine outline controls with symbols/text mode`);
       }
-      const outline = requestedOutline || (!text && !hasManifest && !hasWindow);
+      const outline = requestedOutline || (!text && !hasManifest);
       if (outline && !requestedOutline) corrections.push(`targets[${i}]: treated bare file as a compact symbol outline`);
       if (outline && requestedOutline && target.symbolsOnly !== true) corrections.push(`targets[${i}]: inferred symbolsOnly=true from outline filters/limit`);
-      if (hasWindow &&
-          (typeof effectiveOffset !== 'number' || !Number.isInteger(effectiveOffset) || effectiveOffset < 1 ||
-           typeof effectiveLimit !== 'number' || !Number.isInteger(effectiveLimit) || effectiveLimit < 1)) {
-        return this.errorResult(`targets[${i}] requires positive integer offset and limit`);
-      }
       if (target.contextLines !== undefined &&
           (typeof target.contextLines !== 'number' || !Number.isInteger(target.contextLines) || target.contextLines < 0)) {
         return this.errorResult(`targets[${i}].contextLines must be a non-negative integer`);
@@ -2428,9 +2383,6 @@ export class ToolHandler {
       if (target.maxMatches !== undefined &&
           (typeof target.maxMatches !== 'number' || !Number.isInteger(target.maxMatches) || target.maxMatches < 1)) {
         return this.errorResult(`targets[${i}].maxMatches must be a positive integer`);
-      }
-      if (textAsWindowAssertion) {
-        corrections.push(`targets[${i}]: kept the explicit file window and treated text as a window assertion`);
       }
       targets.push({
         mode: 'file',
@@ -2442,12 +2394,7 @@ export class ToolHandler {
           : clamp(target.outlineLimit as number, 1, MCP_NODE_MAX_OUTLINE_SYMBOLS),
         symbols,
         texts,
-        offset: effectiveOffset as number | undefined,
-        limit: effectiveLimit === undefined
-          ? undefined
-          : Math.min(effectiveLimit as number, MCP_CONTEXT_MAX_FILE_WINDOW_LINES),
         text,
-        textAsWindowAssertion,
         contextLines: clamp((target.contextLines as number | undefined) ?? 20, 0, MCP_CONTEXT_MAX_TEXT_CONTEXT_LINES),
         maxMatches: clamp((target.maxMatches as number | undefined) ?? 1, 1, MCP_CONTEXT_MAX_TEXT_MATCHES),
       });
@@ -2574,9 +2521,7 @@ export class ToolHandler {
           }
         }
         const requestedTexts = target.texts ?? (target.text ? [target.text] : []);
-        const needsCurrentFile = requestedTexts.length > 0 ||
-          (target.offset !== undefined && target.limit !== undefined);
-        if (!needsCurrentFile) {
+        if (requestedTexts.length === 0) {
           if (resolvedAnyManifestItem) resolvedTargets.add(targetIndex);
           continue;
         }
@@ -2597,59 +2542,22 @@ export class ToolHandler {
         }
         const lines = content.split('\n');
         const ranges: ContextFileRange[] = [];
-        if (target.textAsWindowAssertion) {
-          const start = target.offset!;
-          const rawTarget = rawTargets[targetIndex] as Record<string, unknown>;
-          const requestedLimit = rawTarget.limit as number;
-          if (start > lines.length) {
-            misses.push(`- window ${resolved.file.path}:${start}: offset is past EOF (${lines.length})`);
+        for (const wanted of requestedTexts) {
+          const matched: number[] = [];
+          for (let line = 0; line < lines.length && matched.length < target.maxMatches; line++) {
+            if (lines[line]!.includes(wanted)) matched.push(line + 1);
+          }
+          if (matched.length === 0) {
+            misses.push(`- text \`${wanted}\` in ${resolved.file.path}: CONFIRMED_ABSENT in the complete current file`);
             continue;
           }
-          const end = Math.min(lines.length, start + target.limit! - 1);
-          const asserted = requestedTexts[0]!;
-          const matched = lines.slice(start - 1, end).some((line) => line.includes(asserted));
-          ranges.push({
-            start,
-            end,
-            labels: [
-              `requested window${requestedLimit > MCP_CONTEXT_MAX_FILE_WINDOW_LINES ? `; safely clamped to ${MCP_CONTEXT_MAX_FILE_WINDOW_LINES} lines` : ''}`,
-              matched ? `text assertion matched: ${asserted}` : `text assertion NOT present in this window: ${asserted}`,
-            ],
-          });
-          if (!matched) {
-            misses.push(`- text assertion \`${asserted}\` is not present in requested window ${resolved.file.path}:${start}-${end}; the explicit window was returned unchanged`);
+          for (const line of matched) {
+            ranges.push({
+              start: Math.max(1, line - target.contextLines),
+              end: Math.min(lines.length, line + target.contextLines),
+              labels: [`text: ${wanted}`],
+            });
           }
-        } else if (requestedTexts.length > 0) {
-          for (const wanted of requestedTexts) {
-            const matched: number[] = [];
-            for (let line = 0; line < lines.length && matched.length < target.maxMatches; line++) {
-              if (lines[line]!.includes(wanted)) matched.push(line + 1);
-            }
-            if (matched.length === 0) {
-              misses.push(`- text \`${wanted}\` in ${resolved.file.path}: CONFIRMED_ABSENT in the complete current file`);
-              continue;
-            }
-            for (const line of matched) {
-              ranges.push({
-                start: Math.max(1, line - target.contextLines),
-                end: Math.min(lines.length, line + target.contextLines),
-                labels: [`text: ${wanted}`],
-              });
-            }
-          }
-        } else {
-          const start = target.offset!;
-          const rawTarget = rawTargets[targetIndex] as Record<string, unknown>;
-          const requestedLimit = rawTarget.limit as number;
-          if (start > lines.length) {
-            misses.push(`- window ${resolved.file.path}:${start}: offset is past EOF (${lines.length})`);
-            continue;
-          }
-          ranges.push({
-            start,
-            end: Math.min(lines.length, start + target.limit! - 1),
-            labels: [`requested window${requestedLimit > MCP_CONTEXT_MAX_FILE_WINDOW_LINES ? `; safely clamped to ${MCP_CONTEXT_MAX_FILE_WINDOW_LINES} lines` : ''}`],
-          });
         }
         if (ranges.length > 0) {
           const entry = fileRanges.get(resolved.file.path) ?? { file: resolved.file, ranges: [], targetIndexes: new Set<number>() };
@@ -2825,13 +2733,9 @@ export class ToolHandler {
     for (const entry of fileRanges.values()) {
       let section = this.renderContextFileRanges(cg, entry.file, entry.ranges);
       const estimatedChars = section.length;
-      const explicitWindowOnly = [...entry.targetIndexes].every((targetIndex) => {
-        const target = targets[targetIndex];
-        return target?.mode === 'file' && target.offset !== undefined && target.limit !== undefined;
-      });
-      if (!explicitWindowOnly && section.length > MCP_CONTEXT_MAX_CHARS_PER_TARGET * 1.5) {
+      if (section.length > MCP_CONTEXT_MAX_CHARS_PER_TARGET * 1.5) {
         section = this.truncateAtLine(section, Math.floor(MCP_CONTEXT_MAX_CHARS_PER_TARGET * 1.5)) +
-          '\n\n... (precise file batch truncated by the per-file budget; narrow only the missing range)';
+          '\n\n... (precise file batch truncated by the per-file budget; narrow only the missing range or use native Read)';
       }
       sectionCandidates.push({
         label: `file \`${entry.file.path}\``,
@@ -2845,12 +2749,6 @@ export class ToolHandler {
 
     const estimatedOutputChars = sectionCandidates.reduce((total, candidate) => total + candidate.estimatedChars, 0) +
       Math.max(0, sectionCandidates.length - 1) * 7;
-    const fileWindowTargets = targets.filter((target): target is ContextFileTarget =>
-      target.mode === 'file' && target.offset !== undefined && target.limit !== undefined
-    );
-    const requestedWindowLines = fileWindowTargets.reduce((total, target) => total + target.limit!, 0);
-    const broadFileWindowBatch = fileWindowTargets.length >= MCP_CONTEXT_BROAD_FILE_TARGETS &&
-      requestedWindowLines >= MCP_CONTEXT_BROAD_FILE_LINES;
     const evidenceText = await this.renderRawEvidence(cg, rawEvidenceSpecs);
     const manifestDriven = expectedMissing.length > 0 || targets.some((target) =>
       (target.mode === 'file' && Boolean(target.symbols?.length || target.texts?.length)) ||
@@ -2865,9 +2763,6 @@ export class ToolHandler {
           cg,
           sectionCandidates,
           estimatedOutputChars + evidenceText.length,
-          broadFileWindowBatch,
-          fileWindowTargets.length,
-          requestedWindowLines,
           corrections,
           misses,
         );
@@ -3172,7 +3067,7 @@ export class ToolHandler {
       if (conflicting.length > 0) {
         return this.errorResult(
           `node batch mode cannot combine targets with top-level ${conflicting.join(', ')}. ` +
-          'Move each precise symbol/member/text/file-region request inside targets.',
+          'Move each precise symbol, member, text-anchor, or outline request inside targets (use native Read for plain line ranges).',
         );
       }
       const bundled = await this.handleContext({
@@ -3196,9 +3091,18 @@ export class ToolHandler {
 
     const fileHint = typeof args.file === 'string' && args.file.trim() ? args.file.trim() : undefined;
     const lineHint = typeof args.line === 'number' && args.line > 0 ? args.line : undefined;
-    const offset = typeof args.offset === 'number' && args.offset > 0 ? Math.floor(args.offset) : undefined;
-    const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.floor(args.limit) : undefined;
     const symbolRaw = typeof args.symbol === 'string' ? args.symbol.trim() : '';
+    if (args.offset !== undefined || args.limit !== undefined) {
+      const symbolExample = symbolRaw
+        ? `{ symbol: ${JSON.stringify(symbolRaw)}, file: ${JSON.stringify(fileHint ?? 'path/to/file.cpp')}, line: 123, includeCode: true }`
+        : `{ symbol: "SymbolName", file: ${JSON.stringify(fileHint ?? 'path/to/file.cpp')}, includeCode: true }`;
+      const outlineExample = `{ file: ${JSON.stringify(fileHint ?? 'path/to/file.cpp')}, symbolsOnly: true, outlineQuery: "optional-name" }`;
+      return this.errorResult(
+        'node does not support plain file-window reads (offset/limit). Use native Read for known line ranges, or choose a structured node call:\n' +
+        `- Known symbol: ${symbolExample}\n` +
+        `- Unknown symbol in file: ${outlineExample}`,
+      );
+    }
     const inferredOutlineMode = Boolean(
       !symbolRaw && fileHint && args.symbolsOnly === undefined &&
       (args.outlineQuery !== undefined || args.outlineQueries !== undefined || args.outlineLimit !== undefined)
@@ -3227,15 +3131,12 @@ export class ToolHandler {
     const outlineLimit = typeof args.outlineLimit === 'number' && Number.isFinite(args.outlineLimit)
       ? clamp(Math.floor(args.outlineLimit), 1, MCP_NODE_MAX_OUTLINE_SYMBOLS)
       : MCP_NODE_DEFAULT_OUTLINE_SYMBOLS;
-    const hasWindowArgs = args.offset !== undefined || args.limit !== undefined;
     const hasOutlineArgs = symbolsOnly || args.outlineQuery !== undefined || args.outlineQueries !== undefined || args.outlineLimit !== undefined;
     // A surprisingly common agent call supplies an exact symbol and also carries
     // file-outline knobs copied from a previous call. This is not ambiguous: the
     // exact symbol is the smaller context target, so accept it and ignore only
-    // the outline-only knobs. A file window remains a hard conflict because the
-    // caller may genuinely be asking for either source range.
-    const autoCorrectedOutlineArgs = Boolean(symbolRaw && !hasWindowArgs && hasOutlineArgs);
-    const autoCorrectedOutlineWindow = Boolean(!symbolRaw && fileHint && symbolsOnly && hasWindowArgs);
+    // the outline-only knobs.
+    const autoCorrectedOutlineArgs = Boolean(symbolRaw && hasOutlineArgs);
     // `symbolsOnly=true` expresses an intent to inspect structure, so preserve
     // that intent by rendering the named container outline in symbol mode.
     const includeCode = args.includeCode === true || autoCorrectedOutlineArgs;
@@ -3246,58 +3147,33 @@ export class ToolHandler {
       ? '> For a compact trail of incoming and outgoing calls, set `includeRelations` to true.'
       : '';
 
-    // File windows and symbol reads are genuinely different requests, so keep
-    // this combination explicit and return copyable corrected calls.
-    if (symbolRaw && hasWindowArgs) {
-      const symbolExample = `{ symbol: ${JSON.stringify(symbolRaw)}, file: ${JSON.stringify(fileHint ?? 'path/to/file.cpp')}, line: 123, includeCode: true }`;
-      const outlineExample = `{ file: ${JSON.stringify(fileHint ?? 'path/to/file.cpp')}, symbolsOnly: true, outlineQuery: "optional-name" }`;
-      return this.errorResult(
-        'node symbol mode cannot use offset, limit, symbolsOnly, outlineQuery, or outlineLimit. ' +
-        `Choose ONE corrected call:\n- Known symbol: ${symbolExample}\n- Unknown symbol in file: ${outlineExample}`
-      );
-    }
-
-    // Guard MCP file mode against accidental whole-file context dumps. The CLI
-    // retains its explicit whole-file workflow for scripts/CI; agent calls must
-    // choose an outline or a small, intentional source window.
+    // MCP file mode only renders structural outlines; plain line ranges and
+    // bare/full-file reads belong to native Read.
     if (!symbolRaw && fileHint) {
       if (includeCode) {
         return this.errorResult(
           'includeCode is only valid in symbol mode. For a file outline use ' +
-          '{ file, symbolsOnly: true }; for source use { file, offset, limit } with limit <= 500.'
+          '{ file, symbolsOnly: true }; for raw file lines use native Read.'
         );
       }
       if (args.includeRelations !== undefined) {
         return this.errorResult('includeRelations is only valid in symbol mode.');
       }
-      if (!symbolsOnly && (args.outlineQuery !== undefined || args.outlineQueries !== undefined || args.outlineLimit !== undefined)) {
-        return this.errorResult('outlineQuery, outlineQueries, and outlineLimit require symbolsOnly=true.');
-      }
       if (!symbolsOnly) {
-        if (offset === undefined || limit === undefined) {
-          return this.errorResult(
-            'MCP file mode rejects bare or partially bounded file reads. Use ' +
-            '{ file, symbolsOnly: true } first, or provide both offset and limit (limit <= 500).'
-          );
-        }
+        return this.errorResult(
+          'MCP file mode rejects bare/full-file reads and only supports structural outlines. ' +
+          'Use { file, symbolsOnly: true } for a symbol map, or native Read for raw file lines.'
+        );
       }
       const cg = this.getCodeGraph(args.projectPath as string | undefined);
       return this.handleFileView(cg, fileHint, {
-        offset: autoCorrectedOutlineWindow ? undefined : offset,
-        limit: autoCorrectedOutlineWindow || limit === undefined ? undefined : Math.min(limit, MCP_NODE_MAX_FILE_WINDOW_LINES),
-        requestedLimit: limit,
-        symbolsOnly,
+        symbolsOnly: true,
         outlineQuery,
         outlineQueries: outlineQueries.length > 0 ? outlineQueries : undefined,
         outlineLimit,
-        notice: [
-          inferredOutlineMode
-            ? '> Automatically inferred `symbolsOnly=true` because a file plus `outlineQuery`/`outlineLimit` was supplied.'
-            : '',
-          autoCorrectedOutlineWindow
-            ? '> Automatically used `symbolsOnly` outline mode and ignored copied `offset`/`limit` fields.'
-            : '',
-        ].filter(Boolean).join('\n') || undefined,
+        notice: inferredOutlineMode
+          ? '> Automatically inferred `symbolsOnly=true` because a file plus `outlineQuery`/`outlineLimit` was supplied.'
+          : undefined,
       });
     }
 
@@ -3409,29 +3285,18 @@ export class ToolHandler {
   }
 
   /**
-   * Guarded MCP file mode: resolve `fileArg` (path or basename) to an indexed
-   * file, then return either its structural map (`symbolsOnly`) or a bounded
-   * source window (`offset` + `limit`, at most 500 lines). The public handler
-   * rejects bare-file requests before reaching this method.
-   *
-   * Parity goal: the numbered source block is byte-for-byte the shape Read
-   * returns (`<n>\t<line>`, no padding), so the agent treats it as a Read — only
-   * index-resolved and current on disk. Repetitive dependency paths are omitted
-   * from source windows; outlines retain only the compact dependent count. Security:
-   * yaml/properties files are summarized by key, never dumped (#383); reads go
-   * through validatePathWithinRoot (#527).
+   * MCP structural file outline: resolve `fileArg` (path or basename) to an
+   * indexed file, then return its compact symbol map + dependent count without
+   * dumping raw file source. Plain line-range reads belong to native Read.
    */
   private async handleFileView(
     cg: CodeGraph,
     fileArg: string,
     opts: {
-      offset?: number;
-      limit?: number;
       symbolsOnly?: boolean;
       outlineQuery?: string;
       outlineQueries?: string[];
       outlineLimit?: number;
-      requestedLimit?: number;
       notice?: string;
     } = {},
     indexedFile?: ResolvedIndexedFile,
@@ -3461,20 +3326,12 @@ export class ToolHandler {
     const nodes = cg.getNodesInFile(filePath)
       .filter((n) => n.kind !== 'file' && n.kind !== 'import' && n.kind !== 'export')
       .sort((a, b) => a.startLine - b.startLine);
-    const includeDependencySummary = !this.omitRelationshipDetails() &&
-      (opts.symbolsOnly || CONFIG_LEAF_LANGUAGES.has(resolved.language));
+    const includeDependencySummary = !this.omitRelationshipDetails();
     const dependents = includeDependencySummary ? cg.getFileDependents(filePath) : [];
-
-    // Dependency metadata is useful once in an outline/config summary but is
-    // intentionally absent from every repeated source-window response.
-    const depSummary = dependents.length
-      ? `used by ${dependents.length} file${dependents.length === 1 ? '' : 's'}: ${dependents.slice(0, 8).join(', ')}${dependents.length > 8 ? `, +${dependents.length - 8} more` : ''}`
-      : 'no other indexed file depends on it';
     const compactDepSummary = dependents.length
       ? `used by ${dependents.length} file${dependents.length === 1 ? '' : 's'}`
       : 'no other indexed file depends on it';
 
-    // Symbol-map renderer — for symbolsOnly, the config fallback, and read errors.
     const symbolMap = (mapNodes: Node[], heading: string, limit: number): string[] => {
       const lines: string[] = [heading];
       for (const n of mapNodes.slice(0, limit)) {
@@ -3485,152 +3342,82 @@ export class ToolHandler {
       return lines;
     };
 
-    // symbolsOnly → the cheap structural overview, no source.
-    if (opts.symbolsOnly) {
-      const queries = (opts.outlineQueries?.length
-        ? opts.outlineQueries
-        : opts.outlineQuery ? opts.outlineQuery.split('|') : [])
-        .map((query) => query.trim().toLowerCase())
-        .filter(Boolean);
-      const matchesByQuery = queries.map((needle) => nodes.filter((node) =>
-        node.name.toLowerCase().includes(needle)
-      ));
-      const filtered = queries.length > 0
-        ? [...new Map(matchesByQuery.flat().map((node) => [node.id, node])).values()]
-        : nodes;
-      const outlineLimit = clamp(
-        opts.outlineLimit ?? MCP_NODE_DEFAULT_OUTLINE_SYMBOLS,
-        1,
-        MCP_NODE_MAX_OUTLINE_SYMBOLS,
-      );
-      const broadQuery = matchesByQuery.some((matches) =>
-        matches.length >= MCP_NODE_BROAD_OUTLINE_MIN_MATCHES &&
-        matches.length / Math.max(nodes.length, 1) >= MCP_NODE_BROAD_OUTLINE_MATCH_RATIO
-      );
-      const rankFor = (needle: string, candidates: Node[]): Node[] => [...candidates].sort((a, b) => {
-        const score = (node: Node): number => {
-          const name = node.name.toLowerCase();
-          if (name === needle) return 0;
-          if (name.startsWith(needle)) return 1;
-          return 2;
-        };
-        return score(a) - score(b) || a.startLine - b.startLine || a.name.localeCompare(b.name);
-      });
-      const ranked = queries.length === 0
-        ? filtered
-        : (() => {
-          const queues = matchesByQuery.map((matches, index) => rankFor(queries[index]!, matches));
-          const seen = new Set<string>();
-          const interleaved: Node[] = [];
-          for (let offset = 0; queues.some((queue) => offset < queue.length); offset++) {
-            for (const queue of queues) {
-              const node = queue[offset];
-              if (!node || seen.has(node.id)) continue;
-              seen.add(node.id);
-              interleaved.push(node);
-            }
-          }
-          return interleaved;
-        })();
-      const effectiveOutlineLimit = broadQuery
-        ? Math.min(outlineLimit, MCP_NODE_BROAD_OUTLINE_RESULT_LIMIT)
-        : outlineLimit;
-      const filterLabel = queries.join('|');
-      const filterDescription = queries.length === 1
-        ? `outlineQuery="${filterLabel}"`
-        : `outline OR="${filterLabel}"`;
-      const filterNote = queries.length > 0 ? `; ${filtered.length} match ${filterDescription}` : '';
-      const out = [
-        ...(opts.notice ? [opts.notice, ''] : []),
-        `**${filePath}** — ${nodes.length} symbol${nodes.length === 1 ? '' : 's'}${filterNote}${includeDependencySummary ? `, ${compactDepSummary}` : ''}`,
-        '',
-      ];
-      if (broadQuery) {
-        const percentage = Math.round((filtered.length / Math.max(nodes.length, 1)) * 100);
-        out.push(
-          `> Query too broad: outline filter="${filterLabel}" matched ${filtered.length}/${nodes.length} symbols (${percentage}%). ` +
-          `Showing only the ${effectiveOutlineLimit} best leaf-name candidates. ` +
-          'Refine with a more specific leaf symbol/member token.',
-          '',
-        );
-      }
-      if (filtered.length) out.push(...symbolMap(ranked, '### Symbols', effectiveOutlineLimit));
-      else if (queries.length > 0) out.push(`_No indexed symbols match outline OR="${filterLabel}"._`);
-      else out.push('_No indexed symbols in this file._');
-      if (!broadQuery && filtered.length > outlineLimit) {
-        out.push('', `> Outline capped at ${outlineLimit} of ${filtered.length} matching symbols. Narrow with \`outlineQuery\`; do not read the file to recover the omitted list.`);
-      }
-      const batchTool = getListedMcpToolNames().has('node') ? 'node' : 'context';
-      out.push('', `> Choose exact names from this outline. Batch 1–8 precise symbol/member/text/file-region targets with one \`${batchTool}(targets=[...])\` call. Do not page through the file.`);
-      return this.textResult(this.truncateOutput(out.join('\n')));
-    }
-
-    // SECURITY (#383): never dump a raw config/data file — a yaml/properties
-    // line is `key: <secret>`. Summarize by key and point to a real Read.
-    if (CONFIG_LEAF_LANGUAGES.has(resolved.language)) {
-      const out = [`**${filePath}** — configuration/data file${includeDependencySummary ? `, ${depSummary}` : ''}`, ''];
-      if (nodes.length) out.push(...symbolMap(nodes, '### Keys (values withheld for safety)', MCP_NODE_DEFAULT_OUTLINE_SYMBOLS));
-      out.push('', '> Values may be secrets, so codegraph indexes keys only. Read the file directly if you need a value.');
-      return this.textResult(this.truncateOutput(out.join('\n')));
-    }
-
-    // Read the current bytes from disk through the security chokepoint
-    // (validatePathWithinRoot: blocks `../` traversal and symlink escapes, #527).
-    const abs = validatePathWithinRoot(cg.getProjectRoot(), filePath);
-    let content: string | null = null;
-    if (abs) {
-      try { content = readFileSync(abs, 'utf-8'); } catch { content = null; }
-    }
-    if (content === null) {
-      const out = [`**${filePath}** — could not read from disk (it may have moved since indexing).`, ''];
-      if (nodes.length) out.push(...symbolMap(nodes, '### Symbols', MCP_NODE_DEFAULT_OUTLINE_SYMBOLS));
-      out.push('', `> Read \`${filePath}\` directly for its current content.`);
-      return this.textResult(this.truncateOutput(out.join('\n')));
-    }
-
-    // Split exactly as Read does — keep the trailing empty line a final newline
-    // produces (Read numbers it too), so line numbers line up byte-for-byte.
-    const fileLines = content.split('\n');
-    const total = fileLines.length;
-
-    // Defense in depth: keep the renderer bounded even when another caller
-    // supplies a larger value. The public MCP handler reports the auto-clamp.
-    const CHAR_BUDGET = 38000;
-    const offset = Math.max(1, opts.offset ?? 1);
-    if (offset > total) {
-      return this.textResult(`**${filePath}** has ${total} line${total === 1 ? '' : 's'} — offset ${offset} is past the end.`);
-    }
-    const maxLines = Math.min(
-      MCP_NODE_MAX_FILE_WINDOW_LINES,
-      Math.max(1, opts.limit ?? MCP_NODE_MAX_FILE_WINDOW_LINES),
+    const queries = (opts.outlineQueries?.length
+      ? opts.outlineQueries
+      : opts.outlineQuery ? opts.outlineQuery.split('|') : [])
+      .map((query) => query.trim().toLowerCase())
+      .filter(Boolean);
+    const matchesByQuery = queries.map((needle) => nodes.filter((node) =>
+      node.name.toLowerCase().includes(needle)
+    ));
+    const filtered = queries.length > 0
+      ? [...new Map(matchesByQuery.flat().map((node) => [node.id, node])).values()]
+      : nodes;
+    const outlineLimit = clamp(
+      opts.outlineLimit ?? MCP_NODE_DEFAULT_OUTLINE_SYMBOLS,
+      1,
+      MCP_NODE_MAX_OUTLINE_SYMBOLS,
     );
-    const start = offset - 1; // 0-based
-    // Numbered lines, byte-for-byte Read's shape: `<n>\t<line>`, no left-pad.
-    const numbered: string[] = [];
-    let used = filePath.length + 80;
-    let i = start;
-    for (; i < total && numbered.length < maxLines; i++) {
-      const ln = `${i + 1}\t${fileLines[i]}`;
-      if (used + ln.length + 1 > CHAR_BUDGET && numbered.length > 0) break;
-      numbered.push(ln);
-      used += ln.length + 1;
-    }
-    const shownEnd = start + numbered.length;
-    const complete = offset === 1 && shownEnd >= total;
-    const header = `**${filePath}** — lines ${offset}–${shownEnd} of ${total}`;
-
-    const clampNotice = (opts.requestedLimit ?? maxLines) > MCP_NODE_MAX_FILE_WINDOW_LINES
-      ? `> Requested ${opts.requestedLimit} lines; safely clamped to ${MCP_NODE_MAX_FILE_WINDOW_LINES}.`
-      : '';
-    const out: string[] = [header, ...(clampNotice ? ['', clampNotice] : []), '', ...numbered];
-    if (!complete) {
+    const broadQuery = matchesByQuery.some((matches) =>
+      matches.length >= MCP_NODE_BROAD_OUTLINE_MIN_MATCHES &&
+      matches.length / Math.max(nodes.length, 1) >= MCP_NODE_BROAD_OUTLINE_MATCH_RATIO
+    );
+    const rankFor = (needle: string, candidates: Node[]): Node[] => [...candidates].sort((a, b) => {
+      const score = (node: Node): number => {
+        const name = node.name.toLowerCase();
+        if (name === needle) return 0;
+        if (name.startsWith(needle)) return 1;
+        return 2;
+      };
+      return score(a) - score(b) || a.startLine - b.startLine || a.name.localeCompare(b.name);
+    });
+    const ranked = queries.length === 0
+      ? filtered
+      : (() => {
+        const queues = matchesByQuery.map((matches, index) => rankFor(queries[index]!, matches));
+        const seen = new Set<string>();
+        const interleaved: Node[] = [];
+        for (let offset = 0; queues.some((queue) => offset < queue.length); offset++) {
+          for (const queue of queues) {
+            const node = queue[offset];
+            if (!node || seen.has(node.id)) continue;
+            seen.add(node.id);
+            interleaved.push(node);
+          }
+        }
+        return interleaved;
+      })();
+    const effectiveOutlineLimit = broadQuery
+      ? Math.min(outlineLimit, MCP_NODE_BROAD_OUTLINE_RESULT_LIMIT)
+      : outlineLimit;
+    const filterLabel = queries.join('|');
+    const filterDescription = queries.length === 1
+      ? `outlineQuery="${filterLabel}"`
+      : `outline OR="${filterLabel}"`;
+    const filterNote = queries.length > 0 ? `; ${filtered.length} match ${filterDescription}` : '';
+    const out = [
+      ...(opts.notice ? [opts.notice, ''] : []),
+      `**${filePath}** — ${nodes.length} symbol${nodes.length === 1 ? '' : 's'}${filterNote}${includeDependencySummary ? `, ${compactDepSummary}` : ''}`,
+      '',
+    ];
+    if (broadQuery) {
+      const percentage = Math.round((filtered.length / Math.max(nodes.length, 1)) * 100);
       out.push(
+        `> Query too broad: outline filter="${filterLabel}" matched ${filtered.length}/${nodes.length} symbols (${percentage}%). ` +
+        `Showing only the ${effectiveOutlineLimit} best leaf-name candidates. ` +
+        'Refine with a more specific leaf symbol/member token.',
         '',
-        `(lines ${offset}–${shownEnd} of ${total} — stop here unless a specific non-symbol/edit-boundary line is still missing. For named code, use \`node\` with a symbol or targets. Do not request the next file window.)`,
       );
     }
-    // Self-bounded to CHAR_BUDGET — do NOT route through truncateOutput (15k).
-    return this.textResult(out.join('\n'));
+    if (filtered.length) out.push(...symbolMap(ranked, '### Symbols', effectiveOutlineLimit));
+    else if (queries.length > 0) out.push(`_No indexed symbols match outline OR="${filterLabel}"._`);
+    else out.push('_No indexed symbols in this file._');
+    if (!broadQuery && filtered.length > outlineLimit) {
+      out.push('', `> Outline capped at ${outlineLimit} of ${filtered.length} matching symbols. Narrow with \`outlineQuery\`; do not read the file to recover the omitted list.`);
+    }
+    const batchTool = getListedMcpToolNames().has('node') ? 'node' : 'context';
+    out.push('', `> Choose exact names from this outline. Batch 1–8 precise symbol/member/text targets with one \`${batchTool}(targets=[...])\` call. For raw line ranges, use native Read.`);
+    return this.textResult(this.truncateOutput(out.join('\n')));
   }
 
   /** Render one symbol: details + (optional) body/outline + its caller/callee trail. */
@@ -4451,32 +4238,23 @@ export class ToolHandler {
   }
 
   /**
-   * Refuse a likely batch-Read before any source reaches the model context.
-   * The compact preflight reports actual rendered-size estimates and exposes
-   * exact symbols already indexed inside the requested windows, so the next
-   * call can switch to symbol/member focus instead of paging or Read.
+   * Refuse an over-budget non-manifest batch before partial source reaches the
+   * model context. The compact preflight reports actual rendered-size estimates
+   * and exposes exact symbols already indexed inside the requested ranges, so
+   * the next call can narrow to exact symbols/members or use native Read.
    */
   private renderContextPreflight(
     cg: CodeGraph,
     candidates: ContextSectionCandidate[],
     estimatedOutputChars: number,
-    broadFileWindowBatch: boolean,
-    fileWindowTargetCount: number,
-    requestedWindowLines: number,
     corrections: string[],
     misses: string[],
   ): string {
     const out: string[] = [
       '# Context preflight — source not emitted',
       '',
-      '> This request was stopped before rendering source, preventing a broad batch-Read or a partial response that omits trailing targets.',
+      '> This request was stopped before rendering source, preventing an over-budget batch or a partial response that omits trailing targets.',
     ];
-    if (broadFileWindowBatch) {
-      out.push(
-        '',
-        `- Broad file-window batch: ${fileWindowTargetCount} windows totaling ${requestedWindowLines} requested lines.`,
-      );
-    }
     if (estimatedOutputChars > MCP_CONTEXT_MAX_OUTPUT_CHARS) {
       out.push(`- Estimated rendered source: about ${estimatedOutputChars} characters, above the ${MCP_CONTEXT_MAX_OUTPUT_CHARS}-character batch budget.`);
     } else {
@@ -4512,7 +4290,7 @@ export class ToolHandler {
           return true;
         }).slice(0, 12);
         if (exact.length === 0) {
-          out.push(`- \`${candidate.file!.path}\`: no indexed symbols in these ranges; use one smaller exact region or a text anchor.`);
+          out.push(`- \`${candidate.file!.path}\`: no indexed symbols in these ranges; narrow the text anchor or use native Read.`);
           continue;
         }
         out.push(
@@ -4529,8 +4307,8 @@ export class ToolHandler {
       '',
       '## Next call',
       '- Send one `targets` array with exact `symbol` targets or `{ symbol: <container>, members: [...] }` selected from the names above.',
-      '- For non-symbol boundaries, replace wide windows with `{ file, text, contextLines }` anchors.',
-      '- If the raw regions are genuinely required, split them into smaller context batches using the section estimates above. Do not use Read or page through the files.',
+      '- For non-symbol boundaries, use `{ file, text, contextLines }` anchors with a smaller contextLines, or split into smaller batches.',
+      '- For raw line ranges, use native Read directly.',
     );
     return this.truncateOutput(out.join('\n'));
   }
@@ -5562,9 +5340,12 @@ export class ToolHandler {
       sourceTruncated = bounded.truncated;
       lines.push('', '```' + node.language, bounded.text, '```');
       if (bounded.truncated) {
+        const endLine = node.endLine ?? node.startLine;
+        const continuation = bounded.shownEndLine < endLine
+          ? `the indexed symbol continues through line ${endLine} (\`${node.filePath}:${bounded.shownEndLine + 1}-${endLine}\`); use native Read for that range if needed.`
+          : `the indexed symbol continues through line ${endLine} (\`${node.filePath}:${bounded.shownEndLine}\`); use native Read if the rest of that line is needed.`;
         lines.push('',
-          `> Source truncated at line ${bounded.shownEndLine} to fit the ${sourceCharBudget.toLocaleString('en-US')}-character symbol budget; ` +
-          `the indexed symbol continues through line ${node.endLine ?? node.startLine}.`);
+          `> Source truncated at line ${bounded.shownEndLine} to fit the ${sourceCharBudget.toLocaleString('en-US')}-character symbol budget; ${continuation}`);
       }
     }
 
