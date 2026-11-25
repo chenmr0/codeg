@@ -361,20 +361,20 @@ codegraph affected src/foo.c       # 受改动影响的测试文件
 }
 ```
 
-MCP 默认向 AI 助手列出 **5 个工具**。
+MCP 默认向 AI 助手列出 **6 个工具**。
 
 - `explore` 查看相关符号、调用路径和源码。
 - `search` 按名称或签名精确查找符号，支持批量查询。
 - `node` 按符号边界读取源码（配对声明与实现）、获取文件符号大纲，或用 `targets` 批量读取精确符号、类成员与文本锚点；已知原始行范围直接使用原生 Read。
 - `callers` 查找直接调用方，支持按文件、行号或签名区分重载。
-- `callers` 传入 `from: {symbol: "XXX"}` 时查找从 XXX 到目标函数的有向调用路径。CLI 对应 `codegraph callers YYY --from XXX -p <项目目录>`，不需要启动 MCP 服务，也不提供 `maxDepth` 参数。
-  CLI 用 `--from-file`、`--from-line`、`--from-signature` 指定起点，用 `--file`、`--line`、`--signature` 指定终点。`--limit` 只限制直接调用方数量，不限制路径深度。
-  路径内部固定最多 16 次调用，声明与定义的连接不计入调用次数；节点、边数和时间预算继续生效。CLI 默认文本与 MCP 使用相同的简洁调用链和调用位置展示；MCP 不重复返回结构化副本。CLI 路径模式加 `--json` 返回 `status`、端点、`callCount`、有序 `nodes` 和 `calls`（调用文件、1 起始行号、推断标记）。结果区分找到路径、索引内未找到、搜索未完成、端点未确定；达到深度或资源预算不代表没有关系。原有直接调用方输出保持不变。
+- `call_path` 传入 `from: {symbol: "XXX"}` 和 `to: {symbol: "YYY"}` 查找从 XXX 到 YYY 的有向调用路径。CLI 对应 `codegraph call-path --from XXX --to YYY -p <项目目录>`，不需要启动 MCP 服务，也不提供 `maxDepth` 参数。
+  CLI 用 `--from-file`、`--from-line`、`--from-signature` 指定起点，用 `--to-file`、`--to-line`、`--to-signature` 指定终点。
+  路径内部固定最多 16 次调用，声明与定义的连接不计入调用次数；节点、边数和时间预算继续生效。CLI 默认文本与 MCP 使用相同的简洁调用链和调用位置展示；MCP 不重复返回结构化副本。CLI 加 `--json` 返回 `status`、端点、`callCount`、有序 `nodes` 和 `calls`（调用文件、1 起始行号、推断标记）。结果区分找到路径、索引内未找到、搜索未完成、端点未确定；达到深度或资源预算不代表没有关系。
 - `refs` 逐条列出所选定义的引用位置，支持按文件或目录过滤和分页。
 
 按需启用的工具有 `context`（精确目标批量读取）、`callees`（直接被调方）、`impact`（多层影响范围）、`files`（索引文件列表）和 `status`（索引健康与统计）。MCP 启动会话时，只发送当前工具名单对应的使用指引。
 
-在 MCP 服务的 `env` 中设置 `CODEGRAPH_MCP_TOOLS` 后重启服务。它用逗号分隔的短名**替换**默认列表，并将调用限制在名单内。例如，保留默认五个并增加 `impact` 可设为 `explore,search,node,callers,refs,impact`。未设置名单时，已有客户端仍可按原名直接调用隐藏工具。单独设置 `CODEGRAPH_ENABLE_EXPLORE=0` 可关闭 MCP 中的 `explore`。使用[共享常驻服务](docs/shared-service.md)时，在后台服务进程设置名单并重启。
+在 MCP 服务的 `env` 中设置 `CODEGRAPH_MCP_TOOLS` 后重启服务。它用逗号分隔的短名**替换**默认列表，并将调用限制在名单内。例如，保留默认六个并增加 `impact` 可设为 `explore,search,node,callers,refs,call_path,impact`。未设置名单时，已有客户端仍可按原名直接调用隐藏工具。单独设置 `CODEGRAPH_ENABLE_EXPLORE=0` 可关闭 MCP 中的 `explore`。使用[共享常驻服务](docs/shared-service.md)时，在后台服务进程设置名单并重启。
 
 C++ 同名重载可用定义行或签名分别查询。普通调用点沿用名称和作用域匹配，同一个调用可能挂到另一个重载，影响 `callers` 和 `refs` 的结果。升级到本版后，旧版调用边会在索引版本迁移时重新生成。
 

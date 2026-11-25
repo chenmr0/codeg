@@ -411,7 +411,7 @@ interface FormattedNodeDetails {
   sourceTruncated: boolean;
 }
 
-type RelationshipTool = 'callers' | 'callees' | 'impact' | 'refs';
+type RelationshipTool = 'callers' | 'callees' | 'impact' | 'refs' | 'call_path';
 
 type RelationshipTargetResolution =
   | { target: ResolvedRelationshipTarget }
@@ -654,17 +654,11 @@ export const tools: ToolDefinition[] = [
   {
     name: 'callers',
     annotations: { readOnlyHint: true },
-    description: 'With from, find an indexed directed call path from that exact endpoint to symbol, with call sites and explicit incomplete/not-found outcomes. Without from, list callers of one exact symbol/overload, with up to five sites per caller. Each source site shows its 1-based position, qualified caller name and enclosing line range. Use file and line or signature to select an overload. Ordinary C++ calls may link to a different overload. Ambiguous lookups return candidates with no graph traversal. For an exact override, callers include call sites attached to the base virtual declaration.',
+    description: 'List callers of one exact symbol/overload, with up to five sites per caller. Each source site shows its 1-based position, qualified caller name and enclosing line range. Use file and line or signature to select an overload. Ordinary C++ calls may link to a different overload. Ambiguous lookups return candidates with no graph traversal. For an exact override, callers include call sites attached to the base virtual declaration.',
     inputSchema: {
       type: 'object',
       properties: {
         ...relationshipTargetProperties,
-        from: {
-          type: 'object',
-          description: 'Optional exact start of a directed call path to symbol. Omit to list direct callers. No depth parameter; bounded search reports incomplete explicitly.',
-          properties: { ...relationshipTargetProperties },
-          required: ['symbol'],
-        },
         limit: {
           type: 'number',
           description: 'Maximum number of callers to return (default: 20)',
@@ -675,6 +669,30 @@ export const tools: ToolDefinition[] = [
         projectPath: projectPathProperty,
       },
       required: ['symbol'],
+    },
+  },
+  {
+    name: 'call_path',
+    annotations: { readOnlyHint: true },
+    description: 'Find an indexed directed call path from one exact function/method (`from`) to another (`to`), with call sites and explicit incomplete/not-found outcomes. Use file and line or signature inside `from` and `to` to select an overload. Ambiguous lookups return candidates with no path traversal. Bounded search (up to 16 calls internally; no depth parameter) reports incomplete explicitly and does not treat budget limits as proof of disconnection.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        from: {
+          type: 'object',
+          description: 'Exact starting function/method of the directed call path.',
+          properties: { ...relationshipTargetProperties },
+          required: ['symbol'],
+        },
+        to: {
+          type: 'object',
+          description: 'Exact target function/method of the directed call path.',
+          properties: { ...relationshipTargetProperties },
+          required: ['symbol'],
+        },
+        projectPath: projectPathProperty,
+      },
+      required: ['from', 'to'],
     },
   },
   {
@@ -1784,6 +1802,8 @@ export class ToolHandler {
           result = await this.handleContext(args); break;
         case 'callers':
           result = await this.handleCallers(args); break;
+        case 'call_path':
+          result = await this.handleCallPath(args); break;
         case 'refs':
           result = await this.handleRefs(args); break;
         case 'callees':
@@ -2818,30 +2838,37 @@ export class ToolHandler {
    * and covers the macros/strings/registrations that AST symbol search cannot.
    */
   /**
-   * Handle codegraph_callers
+   * Handle call_path
    */
   private async handleCallPath(args: Record<string, unknown>): Promise<ToolResult> {
-    if (!args.from || typeof args.from !== 'object' || Array.isArray(args.from)) {
-      return this.errorResult('from must be an object containing an exact symbol and optional file/line/signature.');
-    }
-    const from = args.from as Record<string, unknown>;
-    if (Object.keys(from).some(key => !['symbol', 'file', 'line', 'signature'].includes(key))) {
-      return this.errorResult('from accepts only symbol, file, line, signature.');
-    }
+    const parseEndpoint = (value: unknown, field: 'from' | 'to'): Record<string, unknown> | ToolResult => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        return this.errorResult(`${field} must be an object containing an exact symbol and optional file/line/signature.`);
+      }
+      const endpoint = value as Record<string, unknown>;
+      if (Object.keys(endpoint).some(key => !['symbol', 'file', 'line', 'signature'].includes(key))) {
+        return this.errorResult(`${field} accepts only symbol, file, line, signature.`);
+      }
+      return endpoint;
+    };
+    const from = parseEndpoint(args.from, 'from');
+    if ('content' in from) return from as ToolResult;
+    const to = parseEndpoint(args.to, 'to');
+    if ('content' in to) return to as ToolResult;
+
     const cg = this.getCodeGraph(args.projectPath as string | undefined);
-    // refs uses strict owner assertions and never scans raw text on endpoint misses.
-    const start = await this.resolveRelationshipTarget(cg, from, 'refs');
+    // call_path uses strict owner assertions and never scans raw text on endpoint misses.
+    const start = await this.resolveRelationshipTarget(cg, from, 'call_path');
     const unresolved = (endpoint: 'from' | 'to', result: ToolResult) => {
-      const detail = result.content.map(c => c.text).join('\n')
-        .replace('No refs traversal', 'No path traversal').replace('Retry `refs`', 'Retry `callers`');
+      const detail = result.content.map(c => c.text).join('\n');
       const hint = endpoint === 'from'
         ? 'MCP: set file/line/signature inside from. CLI: use --from-file/--from-line/--from-signature.'
-        : 'MCP: set file/line/signature on the target. CLI: use --file/--line/--signature.';
+        : 'MCP: set file/line/signature inside to. CLI: use --to-file/--to-line/--to-signature.';
       return this.callPathResponse('调用路径端点未确定 (' + endpoint + ')\n\n' + detail + '\n' + hint,
         { status: 'PATH_ENDPOINT_UNRESOLVED', endpoint, message: detail, hint });
     };
     if ('result' in start) return unresolved('from', start.result);
-    const end = await this.resolveRelationshipTarget(cg, args, 'refs');
+    const end = await this.resolveRelationshipTarget(cg, to, 'call_path');
     if ('result' in end) return unresolved('to', end.result);
     if ([...start.target.nodes, ...end.target.nodes].some(n => !['function', 'method'].includes(n.kind))) {
       return this.callPathResponse('调用路径端点未确定：起点和终点必须是函数或方法。',
@@ -2865,8 +2892,13 @@ export class ToolHandler {
     };
   }
 
+  /**
+   * Handle callers
+   */
   private async handleCallers(args: Record<string, unknown>): Promise<ToolResult> {
-    if (args.from !== undefined) return this.handleCallPath(args);
+    if (args.from !== undefined) {
+      return this.errorResult('callers does not accept `from`; use `call_path` with `from` and `to` endpoints instead.');
+    }
     const cg = this.getCodeGraph(args.projectPath as string | undefined);
     const limit = clamp((args.limit as number) || 20, 1, 100);
     const resolved = await this.resolveRelationshipTarget(cg, args, 'callers');
@@ -4441,11 +4473,12 @@ export class ToolHandler {
       return { result: this.errorResult('signature must not be blank') };
     }
 
-    const lookup = tool === 'refs'
+    const strictExact = tool === 'refs' || tool === 'call_path';
+    const lookup = strictExact
       ? { nodes: this.exactReferenceTargets(cg, symbol), note: '' }
       : this.findAllSymbols(cg, symbol);
     if (lookup.nodes.length === 0) {
-      const needle = tool === 'refs' ? null : this.rawEvidenceNeedle(symbol);
+      const needle = strictExact ? null : this.rawEvidenceNeedle(symbol);
       const evidence = needle
         ? await this.renderRawEvidence(cg, [{ label: symbolText, needle, path: file }])
         : '';
@@ -4456,7 +4489,7 @@ export class ToolHandler {
     const allCandidates = lookup.nodes;
     const narrowed = this.narrowSymbolMatches(allCandidates, file, line);
     if (!narrowed.fileMatched || !narrowed.lineMatched) {
-      const needle = tool === 'refs' ? null : this.rawEvidenceNeedle(symbol);
+      const needle = strictExact ? null : this.rawEvidenceNeedle(symbol);
       const evidence = needle && file
         ? await this.renderRawEvidence(cg, [{ label: symbolText, needle, path: file }])
         : '';
@@ -4475,7 +4508,7 @@ export class ToolHandler {
       // A separately supplied C++ signature may also assert an owner. Apply
       // that assertion before comparing parameter types across overloads.
       let signatureScope = selected;
-      if (tool === 'refs' && args.signature !== undefined) {
+      if (strictExact && args.signature !== undefined) {
         const parsed = parseCallableLookup(signature);
         if (parsed.signature && parsed.symbol.includes('::') && parsed.symbol !== symbol) {
           const ownerMatches = new Set(this.exactReferenceTargets(cg, parsed.symbol).map(node => node.id));

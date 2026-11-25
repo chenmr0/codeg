@@ -272,34 +272,48 @@ describe('MCP bounded batch context and literal search', () => {
   const output = async (tool: string, args: Record<string, unknown>) =>
     (await handler.execute(tool, args)).content.map((c) => c.text).join('\n');
 
-  it('callers path mode connects exact endpoints and keeps the default direct callers', async () => {
-    const out = await output('callers', { symbol: 'helper', from: { symbol: 'second', file: 'src/flow.ts' } });
+  it('call_path connects symmetric exact endpoints while callers stays direct-callers only', async () => {
+    const out = await output('call_path', { from: { symbol: 'second', file: 'src/flow.ts' }, to: { symbol: 'helper' } });
     expect(out).toContain('从静态索引找到调用路径 · 2 次调用');
-    expect(await handler.execute('callers', { symbol: 'helper', from: { symbol: 'second' } })).not.toHaveProperty('structuredContent');
+    expect(await handler.execute('call_path', { from: { symbol: 'second' }, to: { symbol: 'helper' } })).not.toHaveProperty('structuredContent');
     expect(out).toContain('second'); expect(out).toContain('first'); expect(out).toContain('helper');
     expect(out).toContain('src/flow.ts:');
-    const reverse = await output('callers', { symbol: 'second', from: { symbol: 'helper' } });
+    const reverse = await output('call_path', { from: { symbol: 'helper' }, to: { symbol: 'second' } });
     expect(reverse).toContain('当前静态索引中未找到调用路径');
     const coverage = vi.spyOn(handler as any, 'legacyCoverageUnverified').mockReturnValue(true);
-    const unverified = await output('callers', { symbol: 'second', from: { symbol: 'helper' } });
+    const unverified = await output('call_path', { from: { symbol: 'helper' }, to: { symbol: 'second' } });
     expect(unverified).toContain('调用路径搜索未完成');
     expect(unverified).not.toContain('当前静态索引中未找到调用路径');
     coverage.mockRestore();
 
-    const missing = await output('callers', { symbol: 'helper', from: { symbol: 'UnknownExactEndpoint' } });
+    const missing = await output('call_path', { from: { symbol: 'UnknownExactEndpoint' }, to: { symbol: 'helper' } });
     expect(missing).toContain('调用路径端点未确定');
     expect(missing).not.toContain('当前静态索引中未找到调用路径');
-    const ambiguous = await output('callers', { symbol: 'helper', from: { symbol: 'rankedTarget' } });
+    const ambiguous = await output('call_path', { from: { symbol: 'rankedTarget' }, to: { symbol: 'helper' } });
     expect(ambiguous).toContain('调用路径端点未确定');
+    expect(ambiguous).toContain('Retry `call_path`');
     expect(ambiguous).not.toContain('当前静态索引中未找到调用路径');
-    const badHint = await output('callers', { symbol: 'helper', from: { symbol: 'second', line: 9999 } });
+    const badHint = await output('call_path', { from: { symbol: 'second', line: 9999 }, to: { symbol: 'helper' } });
     expect(badHint).toContain('调用路径端点未确定');
+
+    const missingTo = await handler.execute('call_path', { from: { symbol: 'second' } });
+    expect(missingTo.isError).toBe(true);
+    expect(missingTo.content[0]?.text).toContain('to must be an object');
+
+    const rejectedCallersFrom = await handler.execute('callers', { symbol: 'helper', from: { symbol: 'second' } });
+    expect(rejectedCallersFrom.isError).toBe(true);
+    expect(rejectedCallersFrom.content[0]?.text).toContain('call_path');
 
     const direct = await output('callers', { symbol: 'first' });
     expect(direct).toContain('second'); expect(direct).not.toContain('从静态索引找到调用路径');
-    const schema = getStaticTools().find(t => t.name === 'callers')!.inputSchema as any;
-    expect(schema.properties).toHaveProperty('from');
-    expect(schema.properties).not.toHaveProperty('maxDepth');
+    const callersSchema = getStaticTools().find(t => t.name === 'callers')!.inputSchema as any;
+    expect(callersSchema.properties).not.toHaveProperty('from');
+    const pathSchema = getStaticTools().find(t => t.name === 'call_path')!.inputSchema as any;
+    expect(pathSchema.required).toEqual(['from', 'to']);
+    expect(pathSchema.properties).toHaveProperty('from');
+    expect(pathSchema.properties).toHaveProperty('to');
+    expect(pathSchema.properties).not.toHaveProperty('maxDepth');
+    expect(pathSchema.properties).not.toHaveProperty('limit');
   });
 
   it('publishes the optional batch context tool when requested', () => {

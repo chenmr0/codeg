@@ -19,7 +19,7 @@ describe('CODEGRAPH_MCP_TOOLS allowlist', () => {
     else process.env[EXPLORE_ENV] = exploreOriginal;
   });
 
-  const defaults = ['callers', 'explore', 'node', 'refs', 'search'];
+  const defaults = ['call_path', 'callers', 'explore', 'node', 'refs', 'search'];
   it.each([undefined, 'text_search', 'search,text_search'])(
     'keeps the removed text_search unlisted with allowlist %s', setting => {
       if (setting === undefined) delete process.env[ENV];
@@ -32,7 +32,7 @@ describe('CODEGRAPH_MCP_TOOLS allowlist', () => {
     return new ToolHandler(graph).getTools().map(t => t.name).sort();
   };
 
-  it.each([undefined, 499, 500])('lists the same five defaults with %s indexed files', fileCount => {
+  it.each([undefined, 499, 500])('lists the same six defaults with %s indexed files', fileCount => {
     delete process.env[ENV];
     delete process.env[EXPLORE_ENV];
     expect(listed(fileCount)).toEqual(defaults);

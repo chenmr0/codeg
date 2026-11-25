@@ -80,12 +80,27 @@ describe('MCP codegraph_node context-budget guidance', () => {
       expect(tool.inputSchema.properties.signature?.type).toBe('string');
       expect(tool.description).toMatch(/no graph traversal|no impact traversal/i);
     }
+    const callers = tools.find((candidate) => candidate.name === 'callers')!;
+    expect(callers.inputSchema.properties.from).toBeUndefined();
+    const callPath = tools.find((candidate) => candidate.name === 'call_path')!;
+    expect(callPath.inputSchema.required).toEqual(['from', 'to']);
+    for (const field of ['from', 'to']) {
+      const endpoint = callPath.inputSchema.properties[field];
+      expect(endpoint?.type).toBe('object');
+      expect(endpoint?.required).toEqual(['symbol']);
+      expect(endpoint?.properties?.file?.type).toBe('string');
+      expect(endpoint?.properties?.line?.minimum).toBe(1);
+      expect(endpoint?.properties?.signature?.type).toBe('string');
+    }
+    expect(callPath.inputSchema.properties.limit).toBeUndefined();
+    expect(callPath.inputSchema.properties.maxDepth).toBeUndefined();
   });
 
   it('keeps server instructions aligned with runtime guards', () => {
     const instructions = getServerInstructions();
     expect(Buffer.byteLength(instructions, 'utf8')).toBeLessThan(5_000);
     expect(instructions).toMatch(mentionsTool('refs'));
+    expect(instructions).toMatch(mentionsTool('call_path'));
     expect(instructions).toContain('nextOffset');
     for (const tool of hiddenByDefault) {
       expect(instructions).not.toMatch(mentionsTool(tool));
@@ -135,11 +150,13 @@ describe('MCP codegraph_node context-budget guidance', () => {
     expect(getServerInstructions()).toContain('`node(');
   });
 
-  it('keeps raw text fallback guidance out of a refs-only handshake', () => {
-    vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'refs');
-    const instructions = getServerInstructions();
-    expect(instructions).toMatch(mentionsTool('refs'));
-    expect(instructions).not.toMatch(/RAW_MATCHES|CONFIRMED_ABSENT/);
+  it('keeps raw text fallback guidance out of refs-only and call_path-only handshakes', () => {
+    for (const name of ['refs', 'call_path']) {
+      vi.stubEnv('CODEGRAPH_MCP_TOOLS', name);
+      const instructions = getServerInstructions();
+      expect(instructions).toMatch(mentionsTool(name));
+      expect(instructions).not.toMatch(/RAW_MATCHES|CONFIRMED_ABSENT/);
+    }
   });
 
   it('keeps the reviewed Chinese exploration protocol with the advertised short tool names', () => {
@@ -153,6 +170,7 @@ describe('MCP codegraph_node context-budget guidance', () => {
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('limit<=500');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('直接使用原生 `Read`');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toMatch(mentionsTool('refs'));
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toMatch(mentionsTool('call_path'));
     for (const tool of hiddenByDefault) {
       expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toMatch(mentionsTool(tool));
     }
@@ -184,6 +202,7 @@ describe('MCP codegraph_node context-budget guidance', () => {
     const permissions = getCodeGraphPermissions();
     expect(permissions).toContain('mcp__codegraph__context');
     expect(permissions).toContain('mcp__codegraph__refs');
+    expect(permissions).toContain('mcp__codegraph__call_path');
     expect(permissions).not.toContain('mcp__codegraph__text_search');
     expect(permissions).toContain('mcp__codegraph__explore');
     expect(permissions.some((permission) => permission.startsWith('mcp__codegraph__codegraph_'))).toBe(false);

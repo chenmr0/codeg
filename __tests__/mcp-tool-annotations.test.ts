@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type CodeGraph from '../src/index';
 import { getStaticTools, ToolHandler, tools } from '../src/mcp/tools';
 
-const queryNames = ['search', 'node', 'callers', 'callees', 'refs', 'impact', 'files',
+const queryNames = ['search', 'node', 'callers', 'call_path', 'callees', 'refs', 'impact', 'files',
   'status', 'explore', 'context'];
 
 describe('MCP read-only tool annotations', () => {

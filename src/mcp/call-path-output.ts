@@ -21,12 +21,15 @@ export function formatCallPath(result: CallPathResult, from: Node, to: Node) {
     calls: calls.map(hop => ({ file: hop.from.filePath, line: hop.edge.line ?? null, inferred: hop.edge.provenance === 'heuristic' })),
   };
   if (result.status === 'found') {
-    const text = [`从静态索引找到调用路径 · ${calls.length} 次调用`, '', label(calls[0]?.from ?? from)];
-    for (const hop of calls) text.push(`  → ${label(hop.to)}${hop.edge.provenance === 'heuristic' ? '（推断）' : ''}`);
+    const text = [`从静态索引找到调用路径 · ${calls.length} 次调用`];
     if (calls.length) {
-      text.push('', '调用位置：');
-      calls.forEach((hop, index) => text.push(`${index + 1}. ${hop.from.filePath}:${hop.edge.line ?? '未知'}${hop.edge.provenance === 'heuristic' ? '（推断，仅为索引定位）' : ''}`));
-    } else text.push('', '起点与终点是同一个逻辑函数，无需经过调用。');
+      text.push('位置表示该函数调用下一步的位置。', '');
+      calls.forEach((hop, index) => {
+        const node = index === 0 ? hop.from : calls[index - 1]!.to;
+        text.push(`${index === 0 ? '' : '  → '}${label(node)} [${hop.from.filePath}:${hop.edge.line ?? '未知'}]${hop.edge.provenance === 'heuristic' ? '（推断，仅为索引定位）' : ''}`);
+      });
+      text.push(`  → ${label(calls[calls.length - 1]!.to)}`);
+    } else text.push('', label(from), '', '起点与终点是同一个逻辑函数，无需经过调用。');
     return { text: text.join('\n'), json };
   }
   const depthLimited = result.reason === 'depth_limit';

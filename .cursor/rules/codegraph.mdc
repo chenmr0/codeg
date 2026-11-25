@@ -12,6 +12,7 @@ Use the CodeGraph tools listed by the current MCP session for indexed source. Th
 | How does X reach Y across files? | `explore` with the known symbols and file names in one query |
 | Where is X defined? | `search` with a name or signature |
 | Who calls this overload? | `callers` with a signature or file and line |
+| Is there a directed call path from X to Y? | `call_path` with `from` and `to` (add `file`/`line` or `signature` when overloaded) |
 | Where is this definition used? | `refs` to list each indexed site, with an optional path filter |
 | What is the source of this function, class member, or file outline? | `node` with a symbol, container `members`, or `{ file, symbolsOnly: true }` (use native Read for plain line ranges) |
 | Which source files contain these literals? | native Grep with the relevant literals and path |

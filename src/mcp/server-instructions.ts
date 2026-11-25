@@ -30,10 +30,15 @@ const TOOL_ROUTES: Record<string, string> = {
   character budget. For a generated artifact, retrieve the source-of-truth
   definition and the generated edit boundary together, then run the generator
   after editing.`,
-  callers: `- To find a directed path X → Y, use callers(symbol=Y, from={symbol:X}) with file/line or signature when ambiguous. Search is internally bounded to 16 calls; no depth parameter is exposed. An incomplete or depth-limited search is not proof of disconnection.\n- To find who calls a symbol, use \`callers\`. Results are grouped by caller.
+  callers: `- To find who calls a symbol, use \`callers\`. Results are grouped by caller.
   Relationship lookups use exact case-sensitive names without similar-name recovery.
   Select with file + line or signature. Distinct overloads are kept separate.
   A virtual-dispatch family includes call sites attached to the base declaration.`,
+  call_path: `- To find a directed path X → Y between two known functions/methods, use
+  \`call_path(from={symbol:X}, to={symbol:Y})\` with file/line or signature inside
+  \`from\`/\`to\` when ambiguous. Search is internally bounded to 16 calls; no depth
+  parameter is exposed. An incomplete or depth-limited search is not proof of
+  disconnection.`,
   refs: `- To list individual source positions that use one definition, use \`refs\`.
   Select the definition with file + line or signature. Filter usage sites with
   path. Positions are 1-based. Pass nextOffset as offset with the same filters

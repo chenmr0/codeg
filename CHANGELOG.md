@@ -12,7 +12,7 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - 新增 `codegraph explore` 命令，默认开放 MCP 的 `explore` 工具。可以用空格组合符号、源码文件和代码关键词，查看相关源码及调用路径。
-- MCP 默认列出五个工具，新增的 `refs` 按文件或目录筛选、分页列出所选定义的引用位置，`callers` 按调用方汇总。会话提示词只介绍当前列出的工具。
+- MCP 默认列出六个工具：新增 `call_path`（及 CLI `codegraph call-path --from ... --to ...`）在对称起止端点间查找有界有向调用路径（内部固定最多 16 次调用，明确区分未找到、未完成与端点未确定）；新增 `refs` 按文件或目录筛选、分页列出所选定义的引用位置；`callers` 专注按调用方汇总直接调用。会话提示词只介绍当前列出的工具。
 
 ### Breaking Changes
 

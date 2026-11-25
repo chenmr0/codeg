@@ -19,6 +19,7 @@ Agents configured by the installer launch this automatically. When a `.codegraph
 | `search` | Find one or more symbols by name or signature |
 | `node` | Read a symbol (with paired decl/def), file symbol outline, or batch of exact symbols, members, and text anchors (use native Read for plain line ranges) |
 | `callers` | Find direct callers of a specific definition or overload |
+| `call_path` | Find a bounded directed call path from `from` to `to` (up to 16 calls internally) |
 | `refs` | List individual reference locations for a definition, with path filtering and pagination |
 
 `callers` groups results by caller. Its `limit` counts callers. Within each group, it shows up to five sites, one per line, with the site location, the caller’s qualified name and its source line range.
@@ -35,7 +36,7 @@ For the next page, pass the returned `nextOffset` as `offset` and keep the other
 
 The server also supports `context` (batch exact targets), `callees` (direct outgoing calls), `impact` (multi-hop dependencies), `files` (indexed file paths), and `status` (index health). MCP initialization includes guidance only for the tools listed in the session.
 
-To change the list, set `CODEGRAPH_MCP_TOOLS` in the MCP server environment and restart the server. The comma-separated short names replace the default selection. For example, use `explore,search,node,callers,refs,impact` to add `impact` to the five defaults.
+To change the list, set `CODEGRAPH_MCP_TOOLS` in the MCP server environment and restart the server. The comma-separated short names replace the default selection. For example, use `explore,search,node,callers,refs,call_path,impact` to add `impact` to the six defaults.
 
 ## How agents should use it
 

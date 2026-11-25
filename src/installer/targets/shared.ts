@@ -42,6 +42,7 @@ export function getCodeGraphPermissions(): string[] {
     'mcp__codegraph__node',
     'mcp__codegraph__context',
     'mcp__codegraph__callers',
+    'mcp__codegraph__call_path',
     'mcp__codegraph__refs',
     'mcp__codegraph__callees',
     'mcp__codegraph__impact',

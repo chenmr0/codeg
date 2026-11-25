@@ -86,15 +86,16 @@ it('explores symbols and source files over the CLI and MCP without cross-session
   expect(cli).toContain('wireAcceptanceLeaf()');
   // Different processes are different real sessions. Calls are sequential, not a performance benchmark.
   for (let session = 0; session < 2; session++) {
-    const rpc = client(root, session === 1 ? 'explore,search,node,callers,refs,text_search' : undefined);
+    const rpc = client(root, session === 1 ? 'explore,search,node,callers,refs,call_path,text_search' : undefined);
     const instructions = await rpc.initialize();
     expect(instructions).toContain('`callers`');
+    expect(instructions).toContain('`call_path(');
     expect(instructions).toContain('`refs`');
     expect(instructions).not.toContain('text_search');
     expect(instructions).not.toContain('`impact`');
     const listed = await rpc.request('tools/list', {});
     expect(listed.tools.map((tool: { name: string }) => tool.name).sort())
-      .toEqual(['callers', 'explore', 'node', 'refs', 'search']);
+      .toEqual(['call_path', 'callers', 'explore', 'node', 'refs', 'search']);
     const removed = await rpc.request('tools/call', {
       name: 'text_search', arguments: { queries: ['wireAcceptanceEntry'], path: 'wire.ts' },
     }, true);
@@ -133,6 +134,20 @@ it('serves callers and refs by default and executes the five optional tools when
   const refs = await defaults.request('tools/call', { name: 'refs', arguments: leaf });
   expect(refs.isError, JSON.stringify(refs)).not.toBe(true);
   expect(refs.content[0].text).toContain('flow.cpp:2:22');
+  const callPath = await defaults.request('tools/call', {
+    name: 'call_path',
+    arguments: { from: { symbol: 'entry', file: 'flow.cpp', line: 2 }, to: leaf },
+  });
+  expect(callPath.isError, JSON.stringify(callPath)).not.toBe(true);
+  expect(callPath.content[0].text).toContain('从静态索引找到调用路径 · 1 次调用');
+  expect(callPath.content[0].text).toContain('entry [flow.cpp:2]');
+  expect(callPath.content[0].text).toContain('→ leaf');
+  const legacyFrom = await defaults.request('tools/call', {
+    name: 'callers',
+    arguments: { ...leaf, from: { symbol: 'entry' } },
+  });
+  expect(legacyFrom.isError).toBe(true);
+  expect(legacyFrom.content[0].text).toContain('call_path');
 
   const requests = [
     { name: 'callees', arguments: { symbol: 'entry' }, expected: 'leaf' },

@@ -19,7 +19,7 @@ export const CODEGRAPH_INSTRUCTIONS_BLOCK = `${CODEGRAPH_SECTION_START}
 - 已知精确符号和位置：\`node(symbol=<符号>, file=<可选文件>, line=<可选行>, includeCode=true, includeRelations=false)\`。
 - 已知精确文件和行号范围，只需原始行内容：直接使用原生 \`Read\`（或读取大符号截断提示给出的剩余行区间）；不要用 \`node\` 读普通文件窗口。
 - 已知 1–8 个精确实现目标：优先一次 \`node(targets=[...])\` 原生批量。不要循环单目标 \`node\`。
-- 查直接调用方用 \`callers\`，逐条查某个定义的使用位置用 \`refs\`。查看某段实现向下调用的流程时，可用 \`explore\` 跟踪已知符号。
+- 查直接调用方用 \`callers\`，逐条查某个定义的使用位置用 \`refs\`，已知起点和终点查有向调用路径用 \`call_path\`。未知中间路径或需要探索上下文时，可用 \`explore\` 跟踪已知符号。
 已知符号、签名或文本锚点时直接从对应入口开始，不需要先查目录或大纲。
 ### 2. \`search(includeCode="if_unique")\`
 \`\`\`text
@@ -96,6 +96,7 @@ node(
 多个结构化符号或文本锚点混合时使用一次 \`node.targets\`。
 ### 5. 关系查询
 \`callers\` 按调用方汇总结果，每个调用方最多展示五个位置。
+\`call_path\` 通过 \`from\` 和 \`to\` 指定起止函数/方法（同名或重载时在各自对象内传入 \`file\` + \`line\` 或 \`signature\`），在静态索引中做有界双向搜索（内部固定最多 16 次调用，不暴露深度参数）；达到深度或搜索预算返回未完成，不代表运行时没有调用关系。
 \`refs\` 用 \`file\` 和 \`line\` 或 \`signature\` 选定重载，按 \`path\` 筛选引用所在的文件或目录。要继续翻页，将返回的 \`nextOffset\` 作为下一次的 \`offset\`，其余条件保持一致。
 对可能重载/同名的符号，为 \`callers\` 传入 \`file\` + \`line\` 或 \`signature\`。\`callers\` 会分别处理不同逻辑重载；仍有歧义时只返回精确候选，不执行遍历。
 对已经精确消歧的 C++ 虚函数/override，\`callers\` 会沿索引中的 virtual-dispatch family 聚合基类声明和派生实现两端的调用方；若结果提示已扩展 dispatch family，不要再用 Grep 搜基类调用。

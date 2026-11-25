@@ -46,7 +46,7 @@ describe('bounded directed call paths', () => {
     Object.assign(nodes[3]!, { qualifiedName: 'ns::Store::save', filePath: 'store.cpp' });
     const result = findCallPath(graph, [nodes[0]!], [nodes[3]!], () => true);
     const output = formatCallPath(result, nodes[0]!, nodes[3]!);
-    expect(output.text).toBe('从静态索引找到调用路径 · 2 次调用\n\nEntry::run\n  → Worker::work\n  → Store::save（推断）\n\n调用位置：\n1. entry.cpp:1\n2. worker.cpp:3（推断，仅为索引定位）');
+    expect(output.text).toBe('从静态索引找到调用路径 · 2 次调用\n位置表示该函数调用下一步的位置。\n\nEntry::run [entry.cpp:1]\n  → Worker::work [worker.cpp:3]（推断，仅为索引定位）\n  → Store::save');
     expect(output.json.callCount).toBe(2);
     expect(output.json.nodes).toHaveLength(3);
     expect(output.json.calls[1]!.inferred).toBe(true);
