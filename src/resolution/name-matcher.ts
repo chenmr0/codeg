@@ -10,6 +10,12 @@ import { canonicalFilePath } from '../utils';
 import { splitNameWords } from './text-cache';
 import { hasSimpleCppLocalReceiver } from './cpp-local-receiver';
 import { cppDeclaratorRegex as buildDeclaratorRegex, lastDeclarationBefore } from './cpp-receiver-index';
+import {
+  cppAliasedClass,
+  cppAliasedTypeName,
+  resolveCppAliasedType,
+} from './cpp-type-aliases';
+import { cppMacroNamespaceFrames, cppNamespaceAliases } from './cpp-namespaces';
 
 /**
  * Try to resolve a path-like reference (e.g., "snippets/drawer-menu.liquid")
@@ -340,6 +346,84 @@ export function matchByExactName(
 }
 
 /**
+ * Resolve a C/C++ function-as-value reference (`&fn`, `&Cls::method`,
+ * callback argument, or file-scope initializer table entry).
+ */
+export function matchFunctionRef(
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+): ResolvedRef | null {
+  if (ref.referenceName.startsWith('this.')) return null;
+
+  // Qualified member-pointer (`&Widget::on_click` → "Widget::on_click"):
+  // resolve the member on that scope; unique-or-drop across files.
+  if (ref.referenceName.includes('::')) {
+    const memberName = ref.referenceName.slice(ref.referenceName.lastIndexOf('::') + 2);
+    const scoped = context
+      .getNodesByName(memberName)
+      .filter(
+        (n) =>
+          (n.kind === 'function' || n.kind === 'method') &&
+          sameLanguageFamily(n.language, ref.language) &&
+          n.id !== ref.fromNodeId &&
+          (n.qualifiedName === ref.referenceName ||
+            n.qualifiedName.endsWith(`::${ref.referenceName}`)),
+      );
+    if (scoped.length === 0) return null;
+    const defs = scoped.filter((n) => n.isDeclaration !== true);
+    const pool0 = defs.length > 0 ? defs : scoped;
+    const sameFileScoped = pool0.filter((n) => n.filePath === ref.filePath);
+    const pool = sameFileScoped.length > 0 ? sameFileScoped : pool0;
+    if (sameFileScoped.length === 0 && pool0.length > 1) return null;
+    const target = pool.reduce((a, b) => (a.startLine <= b.startLine ? a : b));
+    return {
+      original: ref,
+      targetNodeId: target.id,
+      confidence: 0.9,
+      resolvedBy: 'function-ref',
+    };
+  }
+
+  // In C++ a bare identifier can only be a free function (member pointers need `&Cls::m`).
+  const bareFnOnly = ref.language === 'cpp';
+  const named = context
+    .getNodesByName(ref.referenceName)
+    .filter(
+      (n) =>
+        (n.kind === 'function' || (!bareFnOnly && n.kind === 'method')) &&
+        sameLanguageFamily(n.language, ref.language) &&
+        n.id !== ref.fromNodeId,
+    );
+  if (named.length === 0) return null;
+
+  // Prefer concrete definitions over header prototypes when both exist.
+  const defs = named.filter((n) => n.isDeclaration !== true);
+  const candidates = defs.length > 0 ? defs : named;
+
+  const sameFile = candidates.filter((n) => n.filePath === ref.filePath);
+  if (sameFile.length > 0) {
+    const target = sameFile.reduce((a, b) => (a.startLine <= b.startLine ? a : b));
+    return {
+      original: ref,
+      targetNodeId: target.id,
+      confidence: sameFile.length === 1 ? 0.95 : 0.9,
+      resolvedBy: 'function-ref',
+    };
+  }
+
+  // Cross-file: resolve only when unambiguous.
+  if (candidates.length === 1) {
+    return {
+      original: ref,
+      targetNodeId: candidates[0]!.id,
+      confidence: 0.8,
+      resolvedBy: 'function-ref',
+    };
+  }
+  return null;
+}
+
+/**
  * Try to resolve by qualified name
  */
 export function matchByQualifiedName(
@@ -351,7 +435,11 @@ export function matchByQualifiedName(
     return null;
   }
 
-  const qualifiedCandidates = context.getNodesByQualifiedName(ref.referenceName);
+  const lookupName =
+    (ref.language === 'cpp' || ref.language === 'c') && ref.referenceName.startsWith('::')
+      ? ref.referenceName.slice(2)
+      : ref.referenceName;
+  const qualifiedCandidates = context.getNodesByQualifiedName(lookupName);
   const candidates = ref.referenceKind === 'instantiates' || isCppInheritance(ref)
     ? applyReferenceGates(qualifiedCandidates, ref)
     : qualifiedCandidates;
@@ -366,15 +454,19 @@ export function matchByQualifiedName(
   }
 
   // Try partial qualified name match
-  const parts = ref.referenceName.split(/[:.]/);
+  const parts = lookupName.split(/[:.]/);
   const lastName = parts[parts.length - 1];
   if (lastName) {
     const namedCandidates = context.getNodesByName(lastName);
     const partialCandidates = ref.referenceKind === 'instantiates' || isCppInheritance(ref)
       ? applyReferenceGates(namedCandidates, ref)
       : namedCandidates;
+    const isCppScoped = (ref.language === 'cpp' || ref.language === 'c') && lookupName.includes('::');
     for (const candidate of partialCandidates) {
-      if (candidate.qualifiedName.endsWith(ref.referenceName)) {
+      const matched = isCppScoped
+        ? candidate.qualifiedName === lookupName || candidate.qualifiedName.endsWith(`::${lookupName}`)
+        : candidate.qualifiedName.endsWith(lookupName);
+      if (matched) {
         return {
           original: ref,
           targetNodeId: candidate.id,
@@ -385,7 +477,51 @@ export function matchByQualifiedName(
     }
   }
 
+  // C/C++ namespace alias (`py::str` under `namespace py = pybind11;`) and
+  // macro-opened namespace (`fmt::detail::fn` under `FMT_BEGIN_NAMESPACE`).
+  if ((ref.language === 'cpp' || ref.language === 'c') && lookupName.includes('::')) {
+    const macroHit = matchCppMacroNamespaced(ref, lookupName, context);
+    if (macroHit) return macroHit;
+  }
+
   return null;
+}
+
+function matchCppMacroNamespaced(
+  ref: UnresolvedRef,
+  lookupName: string,
+  context: ResolutionContext,
+): ResolvedRef | null {
+  let target = lookupName;
+  const head = target.slice(0, target.indexOf('::'));
+  const alias = cppNamespaceAliases(context).get(head);
+  if (alias) target = alias + target.slice(head.length);
+  const name = target.slice(target.lastIndexOf('::') + 2);
+  if (!/^[A-Za-z_~]\w*$/.test(name)) return null;
+
+  const allowedKinds = new Set([
+    'function', 'method', 'class', 'struct', 'enum', 'type_alias', 'variable', 'constant',
+  ]);
+  const matches: Node[] = [];
+  for (const n of context.getNodesByName(name)) {
+    if (n.language !== 'cpp' && n.language !== 'c') continue;
+    if (!allowedKinds.has(n.kind)) continue;
+    if (ref.referenceKind === 'instantiates' && !isValidInstantiationTarget(n, ref)) continue;
+    const prefix = cppMacroNamespaceFrames(n.filePath, context)
+      .filter((f) => f.start <= n.startLine && f.end >= n.startLine)
+      .sort((a, b) => a.start - b.start)
+      .flatMap((f) => f.path);
+    const effective = prefix.length > 0 ? `${prefix.join('::')}::${n.qualifiedName}` : alias ? n.qualifiedName : '';
+    if (effective === target) matches.push(n);
+  }
+  if (matches.length === 0) return null;
+  const best = matches.length === 1 ? matches[0]! : findBestMatch(ref, matches, context) ?? matches[0]!;
+  return {
+    original: ref,
+    targetNodeId: best.id,
+    confidence: 0.85,
+    resolvedBy: 'qualified-name',
+  };
 }
 
 function resolveMethodOnType(
@@ -535,6 +671,13 @@ function inferCppReceiverType(
         if (initType) return initType;
         // No usable initializer on this line — keep scanning earlier ones.
       } else if (normalized) {
+        if (ref.language === 'cpp') {
+          const aliased = resolveCppAliasedType(rawType, ref, context);
+          if (aliased === null) return null;
+          if (aliased) {
+            return cppAliasedClass(aliased, context, ref) ?? cppAliasedTypeName(aliased);
+          }
+        }
         return normalized;
       }
     }
@@ -553,7 +696,16 @@ function inferCppReceiverType(
       // Headers retain the original FORWARD scan and skip auto declarations.
       for (const declaration of headerIndex.declarations) {
         const normalized = normalizeCppTypeName(declaration.rawType);
-        if (normalized && normalized !== 'auto') return normalized;
+        if (normalized && normalized !== 'auto') {
+          if (ref.language === 'cpp') {
+            const aliased = resolveCppAliasedType(declaration.rawType, ref, context);
+            if (aliased === null) return null;
+            if (aliased) {
+              return cppAliasedClass(aliased, context, ref) ?? cppAliasedTypeName(aliased);
+            }
+          }
+          return normalized;
+        }
       }
       continue;
     }
@@ -566,8 +718,18 @@ function inferCppReceiverType(
       if (!receiverPattern.test(line)) continue;
       const declaratorMatch = line.match(declaratorRegex);
       if (!declaratorMatch) continue;
-      const normalized = normalizeCppTypeName(declaratorMatch[1] ?? '');
-      if (normalized && normalized !== 'auto') return normalized;
+      const rawHeaderType = declaratorMatch[1] ?? '';
+      const normalized = normalizeCppTypeName(rawHeaderType);
+      if (normalized && normalized !== 'auto') {
+        if (ref.language === 'cpp') {
+          const aliased = resolveCppAliasedType(rawHeaderType, ref, context);
+          if (aliased === null) return null;
+          if (aliased) {
+            return cppAliasedClass(aliased, context, ref) ?? cppAliasedTypeName(aliased);
+          }
+        }
+        return normalized;
+      }
     }
   }
 
@@ -930,12 +1092,19 @@ export function matchMethodCall(
 
   const [, objectOrClass, methodName] = match;
 
-  if (ref.language === 'cpp' && colonMatch &&
-    !context.getNodesByName(objectOrClass!).some(n => n.kind === 'type_alias')) {
-    // An explicit C++ owner is not a variable-name similarity hint. If the
-    // member is missing, keep it unresolved rather than selecting Other::name.
-    // Inheritance remains supported; existing alias heuristics stay unchanged.
-    return resolveMethodOnType(objectOrClass!, methodName!, ref, context, 0.85, 'qualified-name');
+  if (ref.language === 'cpp' && colonMatch) {
+    const aliased = resolveCppAliasedType(objectOrClass!, ref, context);
+    if (aliased === null) return null;
+    if (aliased) {
+      const resolvedOwner = cppAliasedClass(aliased, context, ref) ?? cppAliasedTypeName(aliased);
+      return resolveMethodOnType(resolvedOwner, methodName!, ref, context, 0.85, 'qualified-name');
+    }
+    if (!context.getNodesByName(objectOrClass!).some(n => n.kind === 'type_alias')) {
+      // An explicit C++ owner is not a variable-name similarity hint. If the
+      // member is missing, keep it unresolved rather than selecting Other::name.
+      // Inheritance remains supported; existing alias heuristics stay unchanged.
+      return resolveMethodOnType(objectOrClass!, methodName!, ref, context, 0.85, 'qualified-name');
+    }
   }
 
   if (ref.language === 'cpp' && dotMatch) {

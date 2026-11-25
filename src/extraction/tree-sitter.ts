@@ -20,6 +20,9 @@ import { createParser, getParser, detectLanguage, isLanguageSupported, isFileLev
 import { generateNodeId, getNodeText, getChildByField, getPrecedingDocstring } from './tree-sitter-helpers';
 import type { LanguageExtractor, ExtractorContext } from './tree-sitter-types';
 import { EXTRACTORS } from './languages';
+import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './languages/cpp-brace-scopes';
+import { FN_REF_SPECS, captureFnRefCandidates, type FnRefSpec, type FnRefCandidate } from './function-ref';
+import { isGeneratedFile } from './generated-detection';
 import { LiquidExtractor } from './liquid-extractor';
 import { RazorExtractor } from './razor-extractor';
 import { SvelteExtractor } from './svelte-extractor';
@@ -950,6 +953,17 @@ export class TreeSitterExtractor {
   private timings: ExtractionTimings = {};
   private extractor: LanguageExtractor | null = null;
   private nodeStack: string[] = []; // Stack of parent node IDs
+  // A C++ file whose tree has errors is walked in the scopes its braces open
+  // (see visitInCppBraceScope): the scan of them, null for every other file,
+  // and the class/namespace nodes extracted so far by the braces of their bodies.
+  private cppBraceScopes: CppBraceScopes | null = null;
+  private cppBraceNamespacePrefix: string[] | null = null;
+  private cppClassScopes = new NestedIntervals<string>();
+  private cppClassScopeIds = new Set<string>();
+  private cppNamespaceScopes = new NestedIntervals<string>();
+  private cppNamespaceScopeIds = new Set<string>();
+  private fnRefSpec: FnRefSpec | undefined;
+  private fnRefCandidates: Array<FnRefCandidate & { fromNodeId: string }> = [];
   private methodIndex: Map<string, string> | null = null; // lookup key → node ID for Pascal defProc lookup
   // Per-function shadow set: local variable names (params + declarations) that
   // hide same-named globals inside the current function body. Populated before
@@ -1111,6 +1125,14 @@ export class TreeSitterExtractor {
       this.xMacroConstructs = [];
       this.wrappedCppFunctions = [];
       this.cppRecoveredDeclarations.clear();
+      this.cppBraceScopes = null;
+      this.cppBraceNamespacePrefix = null;
+      this.cppClassScopes = new NestedIntervals<string>();
+      this.cppClassScopeIds.clear();
+      this.cppNamespaceScopes = new NestedIntervals<string>();
+      this.cppNamespaceScopeIds.clear();
+      this.fnRefSpec = FN_REF_SPECS[this.language];
+      this.fnRefCandidates = [];
 
       // A self-including X-macro enum is recoverable without a filesystem or a
       // full preprocessor because both the macro data list and the enum live in
@@ -1307,7 +1329,19 @@ export class TreeSitterExtractor {
       const packageNodeId = this.extractFilePackage(this.tree.rootNode);
       if (packageNodeId) this.nodeStack.push(packageNodeId);
 
+      if (this.language === 'cpp' && this.tree.rootNode.hasError) {
+        this.cppBraceScopes =
+          scanCppBraceScopes(this.source) ??
+          (this.originalSource.length === this.source.length
+            ? scanCppBraceScopes(this.originalSource)
+            : null);
+      }
+
       this.visitNode(this.tree.rootNode);
+
+      this.cppBraceScopes = null;
+      this.cppBraceNamespacePrefix = null;
+      this.flushFnRefCandidates();
 
       // A single malformed macro can make tree-sitter fold all later
       // out-of-line C++ methods into ERROR nodes. Recover only source-spelled,
@@ -2453,10 +2487,144 @@ export class TreeSitterExtractor {
    * Visit a node and extract information
    */
   private visitNode(node: SyntaxNode): void {
+    if (this.cppBraceScopes) this.visitInCppBraceScope(node, this.cppBraceScopes);
+    else this.dispatchNode(node);
+  }
+
+  /**
+   * Walk a node of a C++ file whose tree has errors in the namespaces and
+   * classes its source braces put it in (see cpp-brace-scopes.ts).
+   */
+  private visitInCppBraceScope(node: SyntaxNode, scopes: CppBraceScopes): void {
+    const at = node.startIndex;
+    const prevNamespaces = this.cppBraceNamespacePrefix;
+    this.cppBraceNamespacePrefix = scopes.namespacesAt(at);
+    const stack = this.nodeStack;
+    let base = stack.length;
+    while (
+      base > 1 &&
+      (this.cppClassScopeIds.has(stack[base - 1]!) ||
+        this.cppNamespaceScopeIds.has(stack[base - 1]!))
+    ) {
+      base--;
+    }
+    let walked: string[] | null = null;
+    if (base === 1) {
+      const namespaces = this.cppNamespaceScopes.at(at);
+      const classes = this.cppClassScopes.at(at);
+      const desired = [...namespaces, ...classes];
+      if (
+        desired.length !== stack.length - base ||
+        desired.some((id, i) => stack[base + i] !== id)
+      ) {
+        walked = stack.splice(base);
+        stack.push(...desired);
+      }
+    }
+    this.dispatchNode(node);
+    if (walked) stack.splice(base, stack.length - base, ...walked);
+    this.cppBraceNamespacePrefix = prevNamespaces;
+  }
+
+  private cppBodyEnd(body: SyntaxNode | null | undefined): Partial<Node> | null {
+    const close = body ? this.cppBraceScopes?.closeOf(body.startIndex) : undefined;
+    if (close === undefined) return null;
+    const end = this.cppBraceScopes!.positionOf(close + 1);
+    return { endLine: end.line, endColumn: end.column };
+  }
+
+  private openCppClassScope(node: Node, body: SyntaxNode | null | undefined): void {
+    if (!body) return;
+    const close = this.cppBraceScopes?.closeOf(body.startIndex);
+    if (close !== undefined && this.cppClassScopes.add(body.startIndex, close, node.id)) {
+      this.cppClassScopeIds.add(node.id);
+    }
+  }
+
+  private openCppNamespaceScope(node: Node, body: SyntaxNode | null | undefined): void {
+    if (!body) return;
+    const close = this.cppBraceScopes?.closeOf(body.startIndex);
+    if (close !== undefined && this.cppNamespaceScopes.add(body.startIndex, close, node.id)) {
+      this.cppNamespaceScopeIds.add(node.id);
+    }
+  }
+
+  private maybeCaptureFnRefs(node: SyntaxNode, nodeType: string): void {
+    const spec = this.fnRefSpec;
+    if (!spec) return;
+    const rule = spec.dispatch.get(nodeType);
+    if (!rule || this.nodeStack.length === 0) return;
+    const fromNodeId = this.nodeStack[this.nodeStack.length - 1];
+    if (!fromNodeId) return;
+    for (const cand of captureFnRefCandidates(node, rule, spec, this.source)) {
+      this.fnRefCandidates.push({ ...cand, fromNodeId });
+    }
+  }
+
+  private scanFnRefSubtree(node: SyntaxNode, depth: number): void {
+    if (!this.fnRefSpec || depth > 12) return;
+    const nodeType = node.type;
+    if (depth > 0 && (
+      this.extractor?.functionTypes.includes(nodeType) ||
+      nodeType === 'lambda_expression'
+    )) {
+      return;
+    }
+    this.maybeCaptureFnRefs(node, nodeType);
+    for (let i = 0; i < node.namedChildCount; i++) {
+      const child = node.namedChild(i);
+      if (child) this.scanFnRefSubtree(child, depth + 1);
+    }
+  }
+
+  private flushFnRefCandidates(): void {
+    if (this.fnRefCandidates.length === 0) return;
+    const candidates = this.fnRefCandidates;
+    this.fnRefCandidates = [];
+    if (isGeneratedFile(this.filePath)) return;
+
+    const definedHere = new Set<string>();
+    for (const n of this.nodes) {
+      if (n.kind === 'function' || n.kind === 'method') definedHere.add(n.name);
+    }
+
+    const ungated = this.fnRefSpec?.ungatedModes;
+    const addressOfOnly = this.fnRefSpec?.addressOfOnly === true;
+    const seen = new Set<string>();
+    for (const c of candidates) {
+      const atFileScope = c.fromNodeId.startsWith('file:');
+      if (
+        addressOfOnly &&
+        !c.explicitRef &&
+        !(atFileScope && (c.mode === 'value' || c.mode === 'list'))
+      ) {
+        continue;
+      }
+      if (!c.name.includes('::')) {
+        const skipGate = ungated?.has(c.mode) === true && atFileScope;
+        if (!skipGate && !definedHere.has(c.name) && !(this.language === 'cpp' && c.explicitRef)) {
+          continue;
+        }
+      }
+      const key = `${c.fromNodeId}|${c.name}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      this.unresolvedReferences.push({
+        fromNodeId: c.fromNodeId,
+        referenceName: c.name,
+        referenceKind: 'function_ref',
+        line: c.line,
+        column: c.column,
+      });
+    }
+  }
+
+  private dispatchNode(node: SyntaxNode): void {
     if (!this.extractor) return;
 
     const nodeType = node.type;
     let skipChildren = false;
+    this.maybeCaptureFnRefs(node, nodeType);
 
     if (this.language === 'cpp' && ['using_declaration', 'namespace_alias_definition'].includes(nodeType)) {
       this.cppEnumEvidence.addImport(nodeType, getNodeText(node, this.source),
@@ -2606,6 +2774,27 @@ export class TreeSitterExtractor {
     // into one giant field_declaration). extractNestedStructEnums rescues those
     // still-intact struct_specifier/enum_specifier bodies.
     else if (
+      this.language === 'cpp' &&
+      nodeType === 'field_declaration' &&
+      this.cppBraceScopes !== null &&
+      !this.isInsideClassLikeNode() &&
+      !this.isInsideFunctionNode() &&
+      (() => {
+        const typeChild = getChildByField(node, 'type');
+        return Boolean(
+          typeChild &&
+          getChildByField(typeChild, 'body') &&
+          (this.extractor.classTypes.includes(typeChild.type) ||
+            this.extractor.structTypes.includes(typeChild.type) ||
+            this.extractor.enumTypes.includes(typeChild.type))
+        );
+      })()
+    ) {
+      // Brace-scope recovery moved this node out of an over-extended class body:
+      // visit its embedded class/struct/enum definition at the recovered scope.
+      skipChildren = false;
+    }
+    else if (
       (this.language === 'c' || this.language === 'cpp') &&
       nodeType === 'field_declaration' &&
       !this.isInsideClassLikeNode() &&
@@ -2615,6 +2804,7 @@ export class TreeSitterExtractor {
     ) {
       if (node.descendantsOfType('function_declarator').length > 0) {
         this.extractVariable(node);
+        if (this.fnRefSpec) this.scanFnRefSubtree(node, 0);
         // When tree-sitter-c macro body leakage is deep enough, the misparsed
         // field_declaration wraps a struct_specifier that swallows subsequent
         // function prototypes as its own field_declaration_list children
@@ -2697,6 +2887,7 @@ export class TreeSitterExtractor {
           }
         }
         this.extractVariable(node);
+        if (this.fnRefSpec) this.scanFnRefSubtree(node, 0);
         // C/C++: a declaration may wrap an ERROR child — stacked attribute
         // macros (e.g. `EXTERN VOS_VOID TlmFree(...) CALLEE_RET_ALIGN();`) can
         // cause tree-sitter-c to nest the function_declarator inside an ERROR
@@ -3100,6 +3291,9 @@ export class TreeSitterExtractor {
     }
     else if (this.globalMacroDefinitions?.length) this.macroPrimarySyntax.set(newNode, node);
     this.nodes.push(newNode);
+    if (this.language === 'cpp' && kind === 'namespace' && this.cppBraceScopes) {
+      this.openCppNamespaceScope(newNode, getChildByField(node, 'body'));
+    }
     if (this.language === 'cpp' && ['enum_member', 'class', 'struct', 'enum', 'type_alias', 'namespace'].includes(kind)) {
       this.cppEnumEvidence.addSymbol(kind, newNode.qualifiedName, kind === 'enum_member' ? this.cppConditionalPath(node) : []);
     }
@@ -3328,8 +3522,16 @@ export class TreeSitterExtractor {
     for (let i = this.nodeStack.length - 1; i >= 0; i--) {
       const node = this.nodes.find((n) => n.id === this.nodeStack[i]);
       if (node && node.kind !== 'file') {
+        if (node.kind === 'namespace' && this.cppBraceNamespacePrefix !== null) {
+          return this.cppBraceNamespacePrefix.length > 0
+            ? `${this.cppBraceNamespacePrefix.join('::')}::${name}`
+            : name;
+        }
         return `${node.qualifiedName}::${name}`;
       }
+    }
+    if (this.cppBraceNamespacePrefix && this.cppBraceNamespacePrefix.length > 0) {
+      return `${this.cppBraceNamespacePrefix.join('::')}::${name}`;
     }
     return name;
   }
@@ -3354,15 +3556,23 @@ export class TreeSitterExtractor {
       namespace ??= scope;
       break;
     }
-    if (namespace) {
-      const parts = namespace.qualifiedName.split('::');
+    let nsQualified: string | undefined;
+    if (sourceLine === undefined && this.cppBraceNamespacePrefix !== null) {
+      nsQualified = this.cppBraceNamespacePrefix.length > 0
+        ? this.cppBraceNamespacePrefix.join('::')
+        : undefined;
+    } else if (namespace) {
+      nsQualified = namespace.qualifiedName;
+    }
+    if (nsQualified) {
+      const parts = nsQualified.split('::');
       for (let start = 0; start < parts.length; start++) {
         const suffix = parts.slice(start).join('::');
         if (receiver.startsWith(suffix + '::')) {
           return [...parts.slice(0, start), receiver].join('::');
         }
       }
-      return `${namespace.qualifiedName}::${receiver}`;
+      return `${nsQualified}::${receiver}`;
     }
     return receiver;
   }
@@ -3996,11 +4206,13 @@ export class TreeSitterExtractor {
       visibility,
       isExported,
       isDeclaration: isForwardDeclaration || undefined,
+      ...(!isForwardDeclaration ? this.cppBodyEnd(body) : null),
       ...(explicitQualifiedName ? { qualifiedName: explicitQualifiedName } : {}),
     });
     if (!classNode) return;
 
     if (isForwardDeclaration) return;
+    this.openCppClassScope(classNode, body);
     // Several non-C++ grammars model body-less records/classes directly on the
     // declaration node. Preserve the historical fallback for those languages.
     if (!body) body = node;
@@ -4197,6 +4409,7 @@ export class TreeSitterExtractor {
       visibility,
       isExported,
       isDeclaration: isForwardDeclaration || undefined,
+      ...(!isForwardDeclaration ? this.cppBodyEnd(body) : null),
       ...(explicitQualifiedName ? { qualifiedName: explicitQualifiedName } : {}),
     });
     if (isForwardDeclaration) return;
@@ -4205,6 +4418,7 @@ export class TreeSitterExtractor {
     // enclosing scope (C++ anonymous-struct fields inject into the outer
     // scope), so we deliberately do NOT push onto nodeStack here.
     if (structNode && !anonymousName) {
+      this.openCppClassScope(structNode, body);
       // Extract inheritance (e.g. Swift: struct HTTPMethod: RawRepresentable)
       this.extractInheritance(node, structNode.id);
 
@@ -7154,6 +7368,7 @@ export class TreeSitterExtractor {
 
     const visitForCallsAndStructure = (node: SyntaxNode): void => {
       const nodeType = node.type;
+      this.maybeCaptureFnRefs(node, nodeType);
 
       // Explicit instantiations are file/namespace declarations, even when
       // error recovery has placed their AST under an earlier macro function.
@@ -7186,6 +7401,7 @@ export class TreeSitterExtractor {
             this.visitNode(inlineType);
           }
           this.extractVariable(node);
+        if (this.fnRefSpec) this.scanFnRefSubtree(node, 0);
         } finally { if (saved) this.nodeStack.push(saved); }
         return;
       }
@@ -7352,6 +7568,7 @@ export class TreeSitterExtractor {
         if (hasG_PrefixVar) {
           const saved = this.nodeStack.pop();
           this.extractVariable(node);
+        if (this.fnRefSpec) this.scanFnRefSubtree(node, 0);
           if (saved) this.nodeStack.push(saved);
         }
 

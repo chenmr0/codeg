@@ -61,6 +61,9 @@ export type EdgeKind =
   | 'decorates'       // Decorator applied to symbol
   | 'defines';        // C++ definition (with body) defines its declaration (prototype)
 
+/** Unresolved reference kind: any graph EdgeKind plus internal `function_ref`. */
+export type ReferenceKind = EdgeKind | 'function_ref';
+
 /**
  * Supported programming languages. See NODE_KINDS for why this is a
  * runtime-iterable const array.
@@ -397,8 +400,8 @@ export interface UnresolvedReference {
   /** Name being referenced */
   referenceName: string;
 
-  /** Type of reference (call, type, import, etc.) */
-  referenceKind: EdgeKind;
+  /** Type of reference (call, type, import, function_ref, etc.) */
+  referenceKind: ReferenceKind;
 
   /** Location of the reference */
   line: number;

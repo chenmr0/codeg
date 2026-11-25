@@ -28,6 +28,7 @@ import { isGeneratedFile } from '../extraction/generated-detection';
 import { isLanguageEnabled } from '../extraction/language-scope';
 import { memoryBudgetBytes } from './memory-budget';
 import { stripCommentsForRegex } from './strip-comments';
+import { cFnPointerDispatchEdges } from './c-fnptr-synthesizer';
 import {
   cppCallableOwnersMatch,
   cppParameterKey,
@@ -2266,7 +2267,7 @@ export async function synthesizeCallbackEdges(
       'interface-impl', 'go-grpc-stub-impl', 'jsx-render', 'vue-handler',
       'rn-event-channel', 'expo-cross-platform', 'rn-cross-platform',
       'fabric-native-impl', 'mybatis-java-xml', 'gin-middleware-chain',
-      'pascal-form', 'sveltekit-load',
+      'pascal-form', 'sveltekit-load', 'fn-pointer-dispatch',
     ]);
   }
 
@@ -2299,7 +2300,7 @@ export async function synthesizeCallbackEdges(
   interface SynthPass {
     name: string;
     enabled: boolean;
-    run: () => Iterable<Edge>;
+    run: () => Iterable<Edge> | Promise<Iterable<Edge>>;
   }
   const passes: SynthPass[] = [
     { name: 'fieldEdges', enabled: true, run: () => fieldChannelEdges(queries, ctx) },
@@ -2323,6 +2324,7 @@ export async function synthesizeCallbackEdges(
     { name: 'cppDeclDef', enabled: has('cpp'), run: () => cppDeclDefEdges(queries) },
     { name: 'cDeclDef', enabled: has('c'), run: () => cDeclDefEdges(queries) },
     { name: 'varDeclDef', enabled: has('c', 'cpp'), run: () => cCppVarDeclDefEdges(queries) },
+    { name: 'cFnPtr', enabled: has('c', 'cpp'), run: () => cFnPointerDispatchEdges(queries, ctx) },
     {
       name: 'ifaceEdges',
       enabled: has(
@@ -2355,7 +2357,7 @@ export async function synthesizeCallbackEdges(
       if (!pass.enabled) continue;
       const startedAt = Date.now();
       try {
-        totalAdded += await persistSynthEdges(queries, pass.run(), true);
+        totalAdded += await persistSynthEdges(queries, await pass.run(), true);
       } catch (error) {
         // Keep the base index usable, but never report a complete index when a
         // synthesis pass failed or only produced a partial staged result.

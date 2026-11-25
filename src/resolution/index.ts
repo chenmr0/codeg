@@ -18,6 +18,7 @@ import {
 } from './types';
 import {
   matchReference,
+  matchFunctionRef,
   matchDottedCallChain,
   matchScopedCallChain,
   sameLanguageFamily,
@@ -41,6 +42,9 @@ import { LRUCache } from './lru-cache';
 import { ResolutionTextCache } from './text-cache';
 import { CppReceiverDeclarationCache } from './cpp-receiver-index';
 import { refineCppOverload } from './cpp-overload';
+import { isCppSupertypeRef, matchCppSupertype, clearCppSupertypeMemos } from './cpp-supertypes';
+import { clearCppTypeAliasMemos } from './cpp-type-aliases';
+import { clearCppNamespaceMemos } from './cpp-namespaces';
 import { measureResolution, ResolutionDiagnostics } from './diagnostics';
 import { IndexedNameLookup, syncNameLookupMode, type NameLookupMode } from './name-lookup';
 import { canonicalFilePath, clearCanonicalCache } from '../utils';
@@ -450,6 +454,11 @@ export class ReferenceResolver {
     // Drop the canonical-path (realpath) cache so a repointed symlink is
     // reflected on the next resolve pass rather than serving a stale canonical.
     clearCanonicalCache();
+    if (this.context) {
+      clearCppTypeAliasMemos(this.context);
+      clearCppSupertypeMemos(this.context);
+      clearCppNamespaceMemos(this.context);
+    }
   }
 
   /**
@@ -468,6 +477,8 @@ export class ReferenceResolver {
         }
         return this.nodeCache.get(c)!;
       },
+
+      getNodeById: (id: string) => this.queries.getNodeById(id),
 
       getNodesByName: (name: string) => {
         const cached = this.nameCache.get(name);
@@ -600,6 +611,19 @@ export class ReferenceResolver {
         } catch (error) {
           logDebug('Failed to read file for resolution', { filePath, error: String(error) });
           this.fileCache.set(c, null);
+          return null;
+        }
+      },
+
+      scanFile: (filePath: string) => {
+        const c = canonicalFilePath(this.projectRoot, filePath);
+        if (this.fileCache.has(c)) {
+          return this.fileCache.get(c)!;
+        }
+        const fullPath = path.join(this.projectRoot, c);
+        try {
+          return fs.readFileSync(fullPath, 'utf-8');
+        } catch {
           return null;
         }
       },
@@ -964,15 +988,10 @@ export class ReferenceResolver {
       }
     }
     const colonIdx = name.indexOf('::');
-    if (colonIdx > 0) {
+    if (colonIdx >= 0) {
       const receiver = name.substring(0, colonIdx);
       const member = name.substring(colonIdx + 2);
-      if (this.hasKnownName(receiver) || this.hasKnownName(member)) return true;
-      // Multi-segment path `a::b::c` (a Rust/C++ module call like
-      // `database::profiles::find`) — the only segment that names a symbol is
-      // the last (`c`); `member` above is `b::c`, which never matches a node
-      // name, so without this the pre-filter drops the ref before the Rust path
-      // resolver ever sees it. Mirror the dotted-name leaf check above.
+      if ((receiver && this.hasKnownName(receiver)) || (member && this.hasKnownName(member))) return true;
       const lastColon = name.lastIndexOf('::');
       if (lastColon > colonIdx) {
         const tail = name.substring(lastColon + 2);
@@ -1017,6 +1036,18 @@ export class ReferenceResolver {
     // Skip built-in/external references
     if (this.isBuiltInOrExternal(ref)) {
       return null;
+    }
+
+    // C/C++ base-class lookup follows C++ lexical/using/alias/macro-namespace
+    // scoping directly and never falls through to generic name heuristics.
+    if (isCppSupertypeRef(ref)) {
+      return matchCppSupertype(ref, this.context);
+    }
+
+    // Function-as-value references (`&fn`, `&Cls::method`, callback tables)
+    // resolve strictly to callable targets via matchFunctionRef.
+    if (ref.referenceKind === 'function_ref') {
+      return this.gateLanguage(matchFunctionRef(ref, this.context), ref);
     }
 
     // Fast pre-filter: skip if no symbol with this name exists anywhere
@@ -1113,8 +1144,19 @@ export class ReferenceResolver {
    * Create edges from resolved references
    */
   createEdges(resolved: ResolvedRef[]): Edge[] {
-    return resolved.map((ref) => {
-      let kind = ref.original.referenceKind;
+    // Emit `function_ref` edges before plain `references` edges so that when
+    // both resolve to the same callable at the same site, `INSERT OR IGNORE`
+    // preserves the richer `fnRef: true` metadata without losing non-callable
+    // references where `matchFunctionRef` declined.
+    const ordered = [
+      ...resolved.filter((r) => r.original.referenceKind === 'function_ref'),
+      ...resolved.filter((r) => r.original.referenceKind !== 'function_ref'),
+    ];
+    return ordered.map((ref) => {
+      let kind: Edge['kind'] =
+        ref.original.referenceKind === 'function_ref'
+          ? 'references'
+          : ref.original.referenceKind;
 
       // Promote "extends" to "implements" when a class/struct targets an interface
       if (kind === 'extends') {
@@ -1154,6 +1196,9 @@ export class ReferenceResolver {
           refName: ref.original.referenceName,
           ...(ref.original.referenceKind !== kind
             ? { refKind: ref.original.referenceKind }
+            : {}),
+          ...(ref.original.referenceKind === 'function_ref'
+            ? { fnRef: true }
             : {}),
         },
       };

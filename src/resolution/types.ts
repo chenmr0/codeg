@@ -4,7 +4,7 @@
  * Types for the reference resolution system.
  */
 
-import { EdgeKind, Language, Node } from '../types';
+import { Language, Node, ReferenceKind } from '../types';
 
 /**
  * An unresolved reference from extraction
@@ -20,7 +20,7 @@ export interface UnresolvedRef {
   /** The name being referenced */
   referenceName: string;
   /** Type of reference */
-  referenceKind: EdgeKind;
+  referenceKind: ReferenceKind;
   /** Line where reference occurs */
   line: number;
   /** Column where reference occurs */
@@ -44,7 +44,7 @@ export interface ResolvedRef {
   /** Confidence score (0-1) */
   confidence: number;
   /** How it was resolved */
-  resolvedBy: 'exact-match' | 'import' | 'qualified-name' | 'framework' | 'fuzzy' | 'instance-method' | 'file-path';
+  resolvedBy: 'exact-match' | 'import' | 'qualified-name' | 'framework' | 'fuzzy' | 'instance-method' | 'file-path' | 'function-ref';
 }
 
 /**
@@ -79,6 +79,8 @@ export interface ResolutionDiagnostic {
 export interface ResolutionContext {
   /** Get all nodes in a file */
   getNodesInFile(filePath: string): Node[];
+  /** Look up a single node by its ID. */
+  getNodeById?(id: string): Node | null | undefined;
   /** Get all nodes by name */
   getNodesByName(name: string): Node[];
   /**
@@ -95,6 +97,8 @@ export interface ResolutionContext {
   fileExists(filePath: string): boolean;
   /** Read file content */
   readFile(filePath: string): string | null;
+  /** Read file content for whole-project scans without evicting the hot file LRU. */
+  scanFile?(filePath: string): string | null;
   /** Optional read-only lines of the same content readFile would return. */
   getFileLines?(filePath: string): readonly string[] | null;
   /** Pure declaration evidence for large C++ sources; null uses the ordinary line scan. */
