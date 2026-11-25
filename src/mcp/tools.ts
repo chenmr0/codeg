@@ -143,14 +143,6 @@ const MCP_RELATIONSHIP_MAX_GROUPING_CANDIDATES = 64;
 const MCP_RELATIONSHIP_MAX_FALLBACK_COMPARISONS = 50_000;
 const MCP_RELATIONSHIP_SITE_LIMIT_PER_NODE = 5;
 
-/** Literal text search is intentionally narrow and source-only. */
-const MCP_TEXT_SEARCH_MAX_QUERIES = 8;
-const MCP_TEXT_SEARCH_MAX_MATCHES_PER_QUERY = 20;
-const MCP_TEXT_SEARCH_MAX_CONTEXT_LINES = 2;
-const MCP_TEXT_SEARCH_MAX_SCANNED_BYTES = 64 * 1024 * 1024;
-const MCP_TEXT_SEARCH_MAX_SYMBOL_RECOVERIES = 2;
-const MCP_TEXT_SEARCH_MAX_SYMBOL_RECOVERY_CHARS = 4_000;
-
 /**
  * Maximum length for free-form string inputs (query, task, symbol).
  * Bounds memory and CPU when a buggy or hostile MCP client sends a
@@ -189,19 +181,6 @@ function parseCallableLookup(value: string): { symbol: string; signature?: strin
     return { symbol: value };
   }
   return { symbol: match[1]!, signature: value };
-}
-
-/** High-confidence symbol-shaped literal accidentally sent to text_search. */
-function isIdentifierLikeTextQuery(value: string): boolean {
-  const trimmed = value.trim();
-  if (!trimmed || /[\\/]/.test(trimmed) || /\.(?:c|cc|cpp|cxx|h|hh|hpp|hxx|ts|tsx|js|jsx|py|go|rs|java|cs)$/i.test(trimmed)) {
-    return false;
-  }
-  const parsed = parseCallableLookup(trimmed);
-  const symbol = parsed.symbol;
-  if (!/^[~A-Za-z_$][\w$~]*(?:(?:::|\.)[~A-Za-z_$][\w$~]*)*$/.test(symbol)) return false;
-  const leaf = symbol.replace(/[.]/g, '::').split('::').filter(Boolean).at(-1) ?? symbol;
-  return Boolean(parsed.signature) || /::|\./.test(symbol) || isDistinctiveIdentifier(leaf);
 }
 
 /** Exact symbol/signature grammar without the distinctiveness gate used by recovery scans. */
@@ -690,56 +669,6 @@ export const tools: ToolDefinition[] = [
         projectPath: projectPathProperty,
       },
       required: ['targets'],
-    },
-  },
-  {
-    name: 'text_search',
-    annotations: { readOnlyHint: true },
-    description: 'Batch literal-text search over indexed source files for strings the AST graph does not model (macros, registration strings, table names, generated-code markers). Requires a narrow directory/file `path`; searches 1–8 literals in one call and returns small line snippets. Zero-match identifier-like queries automatically include exact global symbol results, avoiding a correction call. Generated files are skipped by default, except when `path` resolves to one exact generated file and includeGenerated was not explicitly disabled.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        queries: {
-          type: 'array',
-          description: 'One to eight literal strings to find. These are plain strings, not regular expressions.',
-          minItems: 1,
-          maxItems: MCP_TEXT_SEARCH_MAX_QUERIES,
-          items: {
-            type: 'string',
-            description: 'Non-empty literal text.',
-          },
-        },
-        path: {
-          type: 'string',
-          description: 'Required indexed directory or file-path substring that bounds the scan, e.g. `src/share/inner_table`.',
-        },
-        maxMatchesPerQuery: {
-          type: 'number',
-          description: 'Maximum matches returned per literal (default: 5, maximum: 20).',
-          default: 5,
-          minimum: 1,
-          maximum: MCP_TEXT_SEARCH_MAX_MATCHES_PER_QUERY,
-        },
-        contextLines: {
-          type: 'number',
-          description: 'Surrounding lines per match (default: 1, maximum: 2).',
-          default: 1,
-          minimum: 0,
-          maximum: MCP_TEXT_SEARCH_MAX_CONTEXT_LINES,
-        },
-        caseSensitive: {
-          type: 'boolean',
-          description: 'Use case-sensitive literal matching (default: true).',
-          default: true,
-        },
-        includeGenerated: {
-          type: 'boolean',
-          description: 'Also search generated source files. Directory searches default to false; one exact generated-file path is auto-included unless this is explicitly false.',
-          default: false,
-        },
-        projectPath: projectPathProperty,
-      },
-      required: ['queries', 'path'],
     },
   },
   {
@@ -1788,7 +1717,7 @@ export class ToolHandler {
       return await this.exploreSession.run(options, () => this.generationRequest.run(request, () => this.executionSignal.run(
         options.signal,
         () => this.dataView.run({
-          symbolsOnly: toolName === 'search' || toolName === 'files' || toolName === 'text_search' ||
+          symbolsOnly: toolName === 'search' || toolName === 'files' ||
             (toolName === 'node' && args.includeRelations !== true && args.targets === undefined),
         }, () => this.executeWithSignal(toolName, args)),
       )));
@@ -1885,8 +1814,6 @@ export class ToolHandler {
           result = await this.handleSearch(args); break;
         case 'context':
           result = await this.handleContext(args); break;
-        case 'text_search':
-          result = await this.handleTextSearch(args); break;
         case 'callers':
           result = await this.handleCallers(args); break;
         case 'refs':
@@ -2995,221 +2922,6 @@ export class ToolHandler {
    * intentionally not regex search: literal matching is predictable, cheap,
    * and covers the macros/strings/registrations that AST symbol search cannot.
    */
-  private async handleTextSearch(args: Record<string, unknown>): Promise<ToolResult> {
-    if (!Array.isArray(args.queries)) {
-      return this.errorResult('queries must be an array of 1 to 8 literal strings');
-    }
-    if (args.queries.length < 1 || args.queries.length > MCP_TEXT_SEARCH_MAX_QUERIES) {
-      return this.errorResult(`queries must contain 1 to ${MCP_TEXT_SEARCH_MAX_QUERIES} literals`);
-    }
-    const queries: string[] = [];
-    for (let i = 0; i < args.queries.length; i++) {
-      const query = this.validateString(args.queries[i], `queries[${i}]`, 512);
-      if (typeof query !== 'string') return query;
-      if (query.trim().length === 0) {
-        return this.errorResult(`queries[${i}] must not be blank`);
-      }
-      queries.push(query);
-    }
-    const pathValue = this.validateString(args.path, 'path', MAX_PATH_LENGTH);
-    if (typeof pathValue !== 'string') return pathValue;
-    const pathHint = pathValue.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/$/, '').toLowerCase();
-    if (pathHint.length === 0 || pathHint === '.') {
-      return this.errorResult('path must be a narrow indexed directory or file, not the project root');
-    }
-    if (args.maxMatchesPerQuery !== undefined &&
-        (typeof args.maxMatchesPerQuery !== 'number' || !Number.isFinite(args.maxMatchesPerQuery))) {
-      return this.errorResult('maxMatchesPerQuery must be a finite number');
-    }
-    if (args.contextLines !== undefined &&
-        (typeof args.contextLines !== 'number' || !Number.isFinite(args.contextLines))) {
-      return this.errorResult('contextLines must be a finite number');
-    }
-    const maxMatches = clamp(
-      typeof args.maxMatchesPerQuery === 'number' ? Math.floor(args.maxMatchesPerQuery) : 5,
-      1,
-      MCP_TEXT_SEARCH_MAX_MATCHES_PER_QUERY,
-    );
-    const contextLines = clamp(
-      typeof args.contextLines === 'number' ? Math.floor(args.contextLines) : 1,
-      0,
-      MCP_TEXT_SEARCH_MAX_CONTEXT_LINES,
-    );
-    const caseSensitive = args.caseSensitive !== false;
-    const cg = this.getCodeGraph(args.projectPath as string | undefined);
-    const allPathCandidates = cg.getFiles().filter((file) => {
-      const normalized = file.path.replace(/\\/g, '/').toLowerCase();
-      return normalized.includes(pathHint) &&
-        !CONFIG_LEAF_LANGUAGES.has(file.language);
-    });
-    const exactPathCandidates = allPathCandidates.filter((file) => {
-      const normalized = file.path.replace(/\\/g, '/').toLowerCase();
-      return normalized === pathHint || normalized.endsWith('/' + pathHint);
-    });
-    const pathCandidates = exactPathCandidates.length === 1 ? exactPathCandidates : allPathCandidates;
-    const autoIncludedExactGenerated = args.includeGenerated === undefined &&
-      exactPathCandidates.length === 1 && isGeneratedFile(exactPathCandidates[0]!.path);
-    const includeGenerated = args.includeGenerated === true || autoIncludedExactGenerated;
-    const candidates = includeGenerated
-      ? pathCandidates
-      : pathCandidates.filter((file) => !isGeneratedFile(file.path));
-    if (candidates.length === 0) {
-      return this.textResult(`No indexed source files match path "${pathValue}"${includeGenerated ? '' : ' after generated files were excluded'}.`);
-    }
-
-    type TextHit = { file: string; line: number; start: number; end: number };
-    const hits = new Map<string, TextHit[]>();
-    for (const query of queries) hits.set(query, []);
-    const generatedSkipped = pathCandidates.length - candidates.length;
-    let scannedBytes = 0;
-    let scannedFiles = 0;
-    let unreadableFiles = 0;
-    let budgetReached = false;
-
-    for (const file of candidates) {
-      if ([...hits.values()].every((found) => found.length >= maxMatches)) break;
-      if (scannedBytes + file.size > MCP_TEXT_SEARCH_MAX_SCANNED_BYTES) {
-        budgetReached = true;
-        break;
-      }
-      const abs = validatePathWithinRoot(cg.getProjectRoot(), file.path);
-      if (!abs) { unreadableFiles++; continue; }
-      let content: string;
-      try { content = readFileSync(abs, 'utf-8'); } catch { unreadableFiles++; continue; }
-      scannedBytes += Buffer.byteLength(content, 'utf-8');
-      scannedFiles++;
-      const lines = content.split('\n');
-      for (let i = 0; i < lines.length; i++) {
-        const haystack = caseSensitive ? lines[i]! : lines[i]!.toLowerCase();
-        for (const query of queries) {
-          const found = hits.get(query)!;
-          if (found.length >= maxMatches) continue;
-          const needle = caseSensitive ? query : query.toLowerCase();
-          if (!haystack.includes(needle)) continue;
-          const start = Math.max(0, i - contextLines);
-          const end = Math.min(lines.length - 1, i + contextLines);
-          found.push({ file: file.path, line: i + 1, start, end });
-        }
-      }
-    }
-
-    const out: string[] = [
-      `# Literal text search — ${queries.length} quer${queries.length === 1 ? 'y' : 'ies'}, ${scannedFiles}/${candidates.length} matching files scanned`,
-      `Path: \`${pathValue}\`${autoIncludedExactGenerated
-        ? ' · exact generated file auto-included'
-        : includeGenerated
-          ? ''
-          : ` · ${generatedSkipped} generated file(s) skipped`}`,
-    ];
-    const queryCounts = queries.map((query) => ({ query, count: hits.get(query)!.length }));
-    out.push('', '## Query summary');
-    for (const { query, count } of queryCounts) {
-      out.push(`- \`${query}\`: ${count} match${count === 1 ? '' : 'es'}${count === maxMatches ? ` (cap ${maxMatches} reached)` : ''}`);
-    }
-
-    type TextWindow = { file: string; start: number; end: number; queries: Set<string>; matchLines: Set<number> };
-    const windowsByFile = new Map<string, TextWindow[]>();
-    for (const query of queries) {
-      const found = hits.get(query)!;
-      for (const hit of found) {
-        const fileWindows = windowsByFile.get(hit.file) ?? [];
-        fileWindows.push({
-          file: hit.file,
-          start: hit.start,
-          end: hit.end,
-          queries: new Set([query]),
-          matchLines: new Set([hit.line]),
-        });
-        windowsByFile.set(hit.file, fileWindows);
-      }
-    }
-
-    const mergedWindows: TextWindow[] = [];
-    for (const [file, rawWindows] of windowsByFile) {
-      rawWindows.sort((a, b) => a.start - b.start || a.end - b.end);
-      for (const window of rawWindows) {
-        const previous = mergedWindows.at(-1);
-        if (previous?.file === file && window.start <= previous.end + 1) {
-          previous.end = Math.max(previous.end, window.end);
-          for (const query of window.queries) previous.queries.add(query);
-          for (const line of window.matchLines) previous.matchLines.add(line);
-        } else {
-          mergedWindows.push(window);
-        }
-      }
-    }
-
-    if (mergedWindows.length === 0) {
-      out.push('', '_No literal matches in the scanned indexed source files._');
-    } else {
-      out.push('', `## Source snippets — ${mergedWindows.length} unique window${mergedWindows.length === 1 ? '' : 's'}`);
-      const fileLineCache = new Map<string, string[]>();
-      for (const window of mergedWindows) {
-        let lines = fileLineCache.get(window.file);
-        if (!lines) {
-          const abs = validatePathWithinRoot(cg.getProjectRoot(), window.file);
-          if (!abs) continue;
-          try { lines = readFileSync(abs, 'utf-8').split('\n'); } catch { continue; }
-          fileLineCache.set(window.file, lines);
-        }
-        const shownStart = window.start + 1;
-        const shownEnd = window.end + 1;
-        const location = shownStart === shownEnd ? `${window.file}:${shownStart}` : `${window.file}:${shownStart}-${shownEnd}`;
-        const matched = [...window.queries].map((query) => `\`${query}\``).join(', ');
-        const snippet = lines.slice(window.start, window.end + 1)
-          .map((line, index) => `${window.start + index + 1}\t${line}`)
-          .join('\n');
-        out.push('', `**${location}** · matched ${matched}`, '```text', snippet, '```');
-      }
-    }
-
-    const symbolRecoveryQueries = queryCounts
-      .filter(({ query, count }) => count === 0 && isIdentifierLikeTextQuery(query))
-      .filter(({ query }) => {
-        const symbol = parseCallableLookup(query).symbol;
-        return cg.getNodesBySymbolExact(symbol).length > 0;
-      });
-    const recoveries: Array<{ query: string; text: string }> = [];
-    for (const { query } of symbolRecoveryQueries.slice(0, MCP_TEXT_SEARCH_MAX_SYMBOL_RECOVERIES)) {
-      const result = await this.handleSearch({
-        query,
-        includeCode: 'if_unique',
-        limit: 8,
-        projectPath: args.projectPath,
-      });
-      const text = result.content.map((block) => block.text).join('\n').trim();
-      if (text) {
-        recoveries.push({
-          query,
-          text: this.truncateAtLine(text, MCP_TEXT_SEARCH_MAX_SYMBOL_RECOVERY_CHARS),
-        });
-      }
-    }
-    if (recoveries.length > 0) {
-      out.push(
-        '',
-        '## Exact symbol recovery for zero-match identifiers',
-        '',
-        '> These identifiers were absent from the requested literal-search path but exist as indexed symbols elsewhere. ' +
-        (getListedMcpToolNames().has('search')
-          ? 'The exact search result is included now; do not call `search` or Grep for them again.'
-          : 'Their exact symbol results follow.'),
-      );
-      for (const recovery of recoveries) {
-        out.push('', `### ${recovery.query}`, '', recovery.text);
-      }
-      if (symbolRecoveryQueries.length > recoveries.length) {
-        out.push('', `> ${symbolRecoveryQueries.length - recoveries.length} additional identifier-like zero-match quer${symbolRecoveryQueries.length - recoveries.length === 1 ? 'y was' : 'ies were'} not expanded to preserve the output budget.`);
-      }
-    }
-    if (budgetReached) {
-      out.push('', `> Scan stopped at the ${Math.floor(MCP_TEXT_SEARCH_MAX_SCANNED_BYTES / 1024 / 1024)} MiB safety budget; narrow path before retrying.`);
-    }
-    if (unreadableFiles > 0) out.push('', `> ${unreadableFiles} matched file(s) could not be read safely.`);
-    out.push('', '> Treat these literal matches as authoritative for the scanned path; do not repeat them with Grep. Read a returned symbol or one small edit boundary only when necessary.');
-    return this.textResult(this.truncateOutput(out.join('\n')));
-  }
-
   /**
    * Handle codegraph_callers
    */

@@ -361,12 +361,11 @@ codegraph affected src/foo.c       # 受改动影响的测试文件
 }
 ```
 
-MCP 默认向 AI 助手列出 **6 个工具**。
+MCP 默认向 AI 助手列出 **5 个工具**。
 
 - `explore` 查看相关符号、调用路径和源码。
 - `search` 按名称或签名精确查找符号，支持批量查询。
 - `node` 读取符号源码、文件大纲、指定行段，或用 `targets` 批量读取精确目标。
-- `text_search` 在指定目录或文件中查找字面量、宏和注册串。
 - `callers` 查找直接调用方，支持按文件、行号或签名区分重载。
 - `callers` 传入 `from: {symbol: "XXX"}` 时查找从 XXX 到目标函数的有向调用路径。CLI 对应 `codegraph callers YYY --from XXX -p <项目目录>`，不需要启动 MCP 服务，也不提供 `maxDepth` 参数。
   CLI 用 `--from-file`、`--from-line`、`--from-signature` 指定起点，用 `--file`、`--line`、`--signature` 指定终点。`--limit` 只限制直接调用方数量，不限制路径深度。
@@ -375,7 +374,7 @@ MCP 默认向 AI 助手列出 **6 个工具**。
 
 按需启用的工具有 `context`（精确目标批量读取）、`callees`（直接被调方）、`impact`（多层影响范围）、`files`（索引文件列表）和 `status`（索引健康与统计）。MCP 启动会话时，只发送当前工具名单对应的使用指引。
 
-在 MCP 服务的 `env` 中设置 `CODEGRAPH_MCP_TOOLS` 后重启服务。它用逗号分隔的短名**替换**默认列表，并将调用限制在名单内。例如，保留默认六个并增加 `impact` 可设为 `explore,search,node,text_search,callers,refs,impact`。未设置名单时，已有客户端仍可按原名直接调用隐藏工具。单独设置 `CODEGRAPH_ENABLE_EXPLORE=0` 可关闭 MCP 中的 `explore`。使用[共享常驻服务](docs/shared-service.md)时，在后台服务进程设置名单并重启。
+在 MCP 服务的 `env` 中设置 `CODEGRAPH_MCP_TOOLS` 后重启服务。它用逗号分隔的短名**替换**默认列表，并将调用限制在名单内。例如，保留默认五个并增加 `impact` 可设为 `explore,search,node,callers,refs,impact`。未设置名单时，已有客户端仍可按原名直接调用隐藏工具。单独设置 `CODEGRAPH_ENABLE_EXPLORE=0` 可关闭 MCP 中的 `explore`。使用[共享常驻服务](docs/shared-service.md)时，在后台服务进程设置名单并重启。
 
 C++ 同名重载可用定义行或签名分别查询。普通调用点沿用名称和作用域匹配，同一个调用可能挂到另一个重载，影响 `callers` 和 `refs` 的结果。升级到本版后，旧版调用边会在索引版本迁移时重新生成。
 
@@ -391,13 +390,13 @@ C++ 同名重载可用定义行或签名分别查询。普通调用点沿用名�
 {"symbol":"ObDtlBasicChannel::flush","file":"src/sql/dtl/ob_dtl_basic_channel.cpp","line":726,"path":"src/sql/dtl","limit":1}
 ```
 
-有下一页时，把返回的 `nextOffset` 作为下次查询的 `offset`，其余参数保持一致。行、列从 1 起，列指向索引记录的表达式起点，旧索引缺列时只显示行。查找宏、字符串或注释中的字面文本可用 `text_search`。
+有下一页时，把返回的 `nextOffset` 作为下次查询的 `offset`，其余参数保持一致。行、列从 1 起，列指向索引记录的表达式起点，旧索引缺列时只显示行。查找宏、字符串或注释中的字面文本可用原生 Grep。
 
 可将源码中的符号、文件名、路径和简短关键词用空格组合查询。例如 `codegraph explore ObSqlTransControl::end_trans ob_sql_trans_control.cpp` 会同时使用函数名和文件名定位源码。
 
 `search` 默认严格区分大小写并精确匹配，保留精确源码兜底。需要大小写纠正、模糊建议及错误 owner 恢复时，在 MCP 配置的 `env` 中设置 `CODEGRAPH_SEARCH_FUZZY=1` 并重启服务；不增加工具调用参数。CLI 的 `codegraph query` 也默认精确匹配，只有传 `--fuzzy` 才启用模糊搜索。
 
-C/C++ 搜索命中声明时会返回索引位置，并标注未找到配对定义的重载。只有索引未命中的符号才需要原文兜底。要查某个声明在源码中的出现位置，可用 `text_search` 指定名称和源码目录。
+C/C++ 搜索命中声明时会返回索引位置，并标注未找到配对定义的重载。只有索引未命中的符号才需要原文兜底。要查某个声明在源码中的出现位置，可用原生 Grep 指定名称和源码目录。
 
 Linux 随包 ripgrep 的直接计时、扫描预算设置和完整示例见 [精准查询与原文扫描诊断](docs/search-exact-and-ripgrep-benchmark.md)。
 

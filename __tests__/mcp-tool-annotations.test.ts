@@ -3,7 +3,7 @@ import type CodeGraph from '../src/index';
 import { getStaticTools, ToolHandler, tools } from '../src/mcp/tools';
 
 const queryNames = ['search', 'node', 'callers', 'callees', 'refs', 'impact', 'files',
-  'status', 'text_search', 'explore', 'context'];
+  'status', 'explore', 'context'];
 
 describe('MCP read-only tool annotations', () => {
   afterEach(() => vi.unstubAllEnvs());

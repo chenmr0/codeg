@@ -18,7 +18,6 @@ Agents configured by the installer launch this automatically. When a `.codegraph
 | `explore` | Read related source and follow a call path among named symbols |
 | `search` | Find one or more symbols by name or signature |
 | `node` | Read a symbol, file outline, line range, or batch of exact targets |
-| `text_search` | Find literal text within a source directory or file |
 | `callers` | Find direct callers of a specific definition or overload |
 | `refs` | List individual reference locations for a definition, with path filtering and pagination |
 
@@ -30,13 +29,13 @@ Agents configured by the installer launch this automatically. When a `.codegraph
 {"symbol":"ObDtlBasicChannel::flush","file":"src/sql/dtl/ob_dtl_basic_channel.cpp","line":726,"path":"src/sql/dtl","limit":1}
 ```
 
-For the next page, pass the returned `nextOffset` as `offset` and keep the other parameters. Lines and columns are 1-based. The column marks the indexed expression start and is omitted when unavailable. Use `text_search` for literal occurrences in comments, strings, or macros.
+For the next page, pass the returned `nextOffset` as `offset` and keep the other parameters. Lines and columns are 1-based. The column marks the indexed expression start and is omitted when unavailable. Use native Grep for literal occurrences in comments, strings, or macros.
 
 ## Optional tools
 
 The server also supports `context` (batch exact targets), `callees` (direct outgoing calls), `impact` (multi-hop dependencies), `files` (indexed file paths), and `status` (index health). MCP initialization includes guidance only for the tools listed in the session.
 
-To change the list, set `CODEGRAPH_MCP_TOOLS` in the MCP server environment and restart the server. The comma-separated short names replace the default selection. For example, use `explore,search,node,text_search,callers,refs,impact` to add `impact` to the six defaults.
+To change the list, set `CODEGRAPH_MCP_TOOLS` in the MCP server environment and restart the server. The comma-separated short names replace the default selection. For example, use `explore,search,node,callers,refs,impact` to add `impact` to the five defaults.
 
 ## How agents should use it
 

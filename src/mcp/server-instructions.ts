@@ -27,10 +27,6 @@ const TOOL_ROUTES: Record<string, string> = {
   decided by the 20K character budget. An over-budget plain-window batch emits no
   partial source. For a generated artifact, retrieve the source-of-truth definition
   and the generated edit boundary together, then run the generator after editing.`,
-  text_search: `- For literals, macros and registrations, make ONE \`text_search\` call with a
-  narrow path and several queries. The repository root is too broad. A zero-match
-  identifier can recover an exact symbol. Generated directories are skipped unless
-  \`includeGenerated=true\` or the path identifies one exact generated file.`,
   callers: `- To find a directed path X → Y, use callers(symbol=Y, from={symbol:X}) with file/line or signature when ambiguous. Search is internally bounded to 16 calls; no depth parameter is exposed. An incomplete or depth-limited search is not proof of disconnection.\n- To find who calls a symbol, use \`callers\`. Results are grouped by caller.
   Relationship lookups use exact case-sensitive names without similar-name recovery.
   Select with file + line or signature. Distinct overloads are kept separate.
@@ -56,7 +52,7 @@ export function getServerInstructions(): string {
     .filter(([name]) => listed.has(name))
     .map(([, guidance]) => guidance);
   if (routes.length === 0) return 'CodeGraph has no tools listed for this session.';
-  const hasRawEvidence = ['search', 'node', 'context', 'callers', 'callees', 'impact', 'text_search']
+  const hasRawEvidence = ['search', 'node', 'context', 'callers', 'callees', 'impact']
     .some(name => listed.has(name));
   const evidence = hasRawEvidence
     ? 'Unexpected misses may include compact raw-source matches. `CONFIRMED_ABSENT` means a complete scan found no matches in scope. ' +
@@ -76,7 +72,8 @@ ${routes.join('\n')}
 
 ## Evidence
 
-${evidence}Use native Read/grep/glob for unindexed or uncovered content, config/docs, edits
+${evidence}Use native Grep for literal text, macros and registration strings.
+Use native Read/grep/glob for unindexed or uncovered content, config/docs, edits
 not yet synced, explicit stale results, or evidence still missing after a listed
 tool's applicable fallbacks. State the fallback reason and read only the needed
 range. Per-file stale notices name affected files. A project-wide startup refresh

@@ -1,4 +1,4 @@
-const DEFAULT_MCP_TOOLS = ['explore', 'search', 'node', 'text_search', 'callers', 'refs'];
+const DEFAULT_MCP_TOOLS = ['explore', 'search', 'node', 'callers', 'refs'];
 
 function configuredToolNames(): Set<string> | undefined {
   const entries = process.env.CODEGRAPH_MCP_TOOLS?.split(',').map(name => name.trim()).filter(Boolean);

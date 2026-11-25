@@ -9,7 +9,7 @@ let root: string, graph: CodeGraph, handler: ToolHandler;
 beforeEach(async () => {
   vi.stubEnv('CODEGRAPH_NO_DAEMON', '1');
   vi.stubEnv('CODEGRAPH_ENABLE_EXPLORE', '1');
-  vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'explore,node,context,search,text_search');
+  vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'explore,node,context,search');
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-explore-preserve-'));
   fs.mkdirSync(path.join(root, 'src'));
   fs.writeFileSync(path.join(root, 'src', 'flow.cpp'), [
@@ -43,12 +43,4 @@ it('preserves internal raw-source fallback for a missing indexed symbol', async 
   const result = await output('search', { query: 'RAW_ONLY_MIGRATION_MARKER' });
   expect(result).toContain('RAW_MATCHES'); expect(result).toContain('src/flow.cpp');
   expect(result).toContain('RAW_ONLY_MIGRATION_MARKER'); expect(result).not.toContain('CONFIRMED_ABSENT');
-});
-it('preserves bounded multi-literal search without changing Explore state', async () => {
-  const result = await output('text_search', {
-    queries: ['return helper(1)', 'return first()'], path: 'src', contextLines: 0,
-  });
-  expect(result).toContain('return helper(1)'); expect(result).toContain('return first()');
-  expect(result).toContain('src/flow.cpp');
-  expect(await output('explore', { query: 'helper', maxFiles: 2 })).toContain('return value + 731;');
 });

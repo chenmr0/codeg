@@ -12,9 +12,11 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - 新增 `codegraph explore` 命令，默认开放 MCP 的 `explore` 工具。可以用空格组合符号、源码文件和代码关键词，查看相关源码及调用路径。
-- MCP 默认列出六个工具，新增的 `refs` 按文件或目录筛选、分页列出所选定义的引用位置，`callers` 按调用方汇总。会话提示词只介绍当前列出的工具。
+- MCP 默认列出五个工具，新增的 `refs` 按文件或目录筛选、分页列出所选定义的引用位置，`callers` 按调用方汇总。会话提示词只介绍当前列出的工具。
 
 ### Breaking Changes
+
+- 移除独立的 MCP `text_search`，文本定位使用原生 Grep。默认列出 explore、search、node、callers、refs，符号查询的原文兜底和 node.targets 文本锚点继续可用。
 
 - 默认索引 C/C++、Objective-C/Objective-C++、Python 和 Lua，可通过 `CODEGRAPH_ALL_LANGUAGES=1` 恢复全部语言支持；切换范围后的首次索引或同步会重建图谱，之后继续增量更新。
 

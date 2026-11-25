@@ -14,7 +14,7 @@ Use the CodeGraph tools listed by the current MCP session for indexed source. Th
 | Who calls this overload? | `callers` with a signature or file and line |
 | Where is this definition used? | `refs` to list each indexed site, with an optional path filter |
 | What is the source of this function or file region? | `node` with a symbol or an exact file window |
-| Which source files contain these literals? | `text_search` with the queries and the narrowest relevant path |
+| Which source files contain these literals? | native Grep with the relevant literals and path |
 
 ### Rules of thumb
 

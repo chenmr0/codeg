@@ -36,13 +36,17 @@ function client(root: string, toolNames?: string) {
   });
   child.on('error', error => { for (const entry of pending.values()) entry.reject(error); });
   child.on('exit', code => { for (const entry of pending.values()) entry.reject(new Error(`MCP exited ${code}: ${stderr}`)); });
-  async function request(method: string, params: unknown) {
+  async function request(method: string, params: unknown, expectError = false) {
     const id = nextId++;
     const result = await new Promise<any>((resolve, reject) => {
       const timer = setTimeout(() => { pending.delete(id); reject(new Error(`MCP ${method} timeout: ${stderr}`)); }, 30000);
       pending.set(id, { resolve(value) { clearTimeout(timer); pending.delete(id); resolve(value); }, reject(error) { clearTimeout(timer); pending.delete(id); reject(error); } });
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
+    if (expectError) {
+      expect(result.error, JSON.stringify(result)).toBeDefined();
+      return result.error;
+    }
     expect(result.error, JSON.stringify(result)).toBeUndefined(); return result.result;
   }
   return { request, async initialize() {
@@ -82,14 +86,20 @@ it('explores symbols and source files over the CLI and MCP without cross-session
   expect(cli).toContain('wireAcceptanceLeaf()');
   // Different processes are different real sessions. Calls are sequential, not a performance benchmark.
   for (let session = 0; session < 2; session++) {
-    const rpc = client(root);
+    const rpc = client(root, session === 1 ? 'explore,search,node,callers,refs,text_search' : undefined);
     const instructions = await rpc.initialize();
     expect(instructions).toContain('`callers`');
     expect(instructions).toContain('`refs`');
+    expect(instructions).not.toContain('text_search');
     expect(instructions).not.toContain('`impact`');
     const listed = await rpc.request('tools/list', {});
     expect(listed.tools.map((tool: { name: string }) => tool.name).sort())
-      .toEqual(['callers', 'explore', 'node', 'refs', 'search', 'text_search']);
+      .toEqual(['callers', 'explore', 'node', 'refs', 'search']);
+    const removed = await rpc.request('tools/call', {
+      name: 'text_search', arguments: { queries: ['wireAcceptanceEntry'], path: 'wire.ts' },
+    }, true);
+    expect(removed.code).toBe(-32602);
+    expect(removed.message).toMatch(/unknown tool/i);
     const explore = listed.tools.find((tool: any) => tool.name === 'explore');
     expect(explore.inputSchema.required).toContain('query');
     expect(explore.inputSchema.properties.query.type).toBe('string');

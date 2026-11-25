@@ -37,7 +37,7 @@ codegraph service stop --path /absolute/project
 
 `--shared-required` 要求同时提供 `--mcp` 和明确的项目路径。它仅连接已经运行的常驻服务，服务不存在或不兼容时会失败，**不会自动启动服务或回退为独立引擎**。路径要指向与服务一致的项目。
 
-工具列表由启动常驻服务时的环境决定。需要启用可选工具时，在运行 `codegraph service start` 的环境中设置 `CODEGRAPH_MCP_TOOLS`，例如用 `explore,search,node,text_search,callers,refs,impact` 在默认六个工具之外增加 `impact`。修改名单后重启服务，再让客户端重新连接。
+工具列表由启动常驻服务时的环境决定。需要启用可选工具时，在运行 `codegraph service start` 的环境中设置 `CODEGRAPH_MCP_TOOLS`，例如用 `explore,search,node,callers,refs,impact` 在默认五个工具之外增加 `impact`。修改名单后重启服务，再让客户端重新连接。
 
 未使用 `--shared-required` 的现有配置保持原来的启动、共享、自动回收及独立引擎回退规则。需要严格保证 Agent 与脚本共用时，两边都使用这个选项。
 

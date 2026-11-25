@@ -47,10 +47,9 @@ describe('MCP codegraph_node context-budget guidance', () => {
     expect(nodeTool().description).toMatch(/relations are omitted by default/i);
   });
 
-  it('publishes bounded batch-context and literal-search schemas', () => {
+  it('publishes bounded batch-context and symbol-search schemas', () => {
     const search = getStaticTools().find((tool) => tool.name === 'search')!;
     const context = tools.find((tool) => tool.name === 'context')!;
-    const textSearch = getStaticTools().find((tool) => tool.name === 'text_search')!;
     expect(search.inputSchema.properties.includeCode?.enum).toEqual(['never', 'if_unique']);
     expect(search.inputSchema.properties.signature?.type).toBe('string');
     expect(search.inputSchema.properties.queries?.maxItems).toBe(8);
@@ -69,10 +68,6 @@ describe('MCP codegraph_node context-budget guidance', () => {
     expect(context.description).toMatch(/preflight/i);
     expect(context.description).toMatch(/bare.*file.*compact symbol outline/i);
     expect(context.description).toMatch(/JSON-stringified targets array is parsed automatically/i);
-    expect(textSearch.inputSchema.properties.queries?.maxItems).toBe(8);
-    expect(textSearch.inputSchema.required).toEqual(['queries', 'path']);
-    expect(textSearch.description).toMatch(/zero-match identifier/i);
-    expect(textSearch.description).toMatch(/exact generated file/i);
   });
 
   it('publishes exact overload hints for every relationship tool', () => {
@@ -111,8 +106,8 @@ describe('MCP codegraph_node context-budget guidance', () => {
     expect(instructions).toMatch(/selected container[^]*text[^]*file windows/i);
     expect(instructions).toMatch(/bare[^]*file[^]*compact symbol outline/i);
     expect(instructions).toMatch(/JSON-stringified[^]*parsed automatically/i);
-    expect(instructions).toMatch(/ONE `text_search` call/i);
-    expect(instructions).toMatch(/zero-match\s+identifier/i);
+    expect(instructions).not.toContain(`text_search`);
+    expect(instructions).toContain('Use native Grep');
     expect(instructions).toContain('DECLARATION_ONLY');
     expect(instructions).toMatch(/compact\s+raw-source matches/i);
     expect(instructions).toMatch(/backend[^]*cache details[^]*omitted/i);
@@ -165,7 +160,7 @@ describe('MCP codegraph_node context-budget guidance', () => {
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('默认 `includeRelations=false`');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toMatch(/outlineQueries/i);
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('基类声明和派生实现两端的调用方');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('text_search');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('text_search');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('node');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('node(targets=[...])');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('DECLARATION_ONLY');
@@ -186,7 +181,7 @@ describe('MCP codegraph_node context-budget guidance', () => {
     const permissions = getCodeGraphPermissions();
     expect(permissions).toContain('mcp__codegraph__context');
     expect(permissions).toContain('mcp__codegraph__refs');
-    expect(permissions).toContain('mcp__codegraph__text_search');
+    expect(permissions).not.toContain('mcp__codegraph__text_search');
     expect(permissions).toContain('mcp__codegraph__explore');
     expect(permissions.some((permission) => permission.startsWith('mcp__codegraph__codegraph_'))).toBe(false);
   });

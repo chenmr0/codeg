@@ -302,11 +302,10 @@ describe('MCP bounded batch context and literal search', () => {
     expect(schema.properties).not.toHaveProperty('maxDepth');
   });
 
-  it('publishes both optimized MCP tools when requested', () => {
-    vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'context,text_search');
+  it('publishes the optional batch context tool when requested', () => {
+    vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'context');
     const names = getStaticTools().map((tool) => tool.name);
     expect(names).toContain('context');
-    expect(names).toContain('text_search');
     expect(names.some((name) => name.startsWith('codegraph_'))).toBe(false);
   });
 
@@ -832,13 +831,6 @@ describe('MCP bounded batch context and literal search', () => {
       expect(out).not.toContain('### helper');
       expect(out).not.toContain('### first');
     }
-    expect(search).not.toHaveBeenCalled();
-  });
-
-  it('does not run a global name search to recover a missed literal identifier', async () => {
-    const search = vi.spyOn(CodeGraph.prototype, 'searchNodes');
-    const out = await output('text_search', { path: 'src/flow.ts', queries: ['FIRST', 'helpe'] });
-    expect(out).not.toContain('Case-insensitive');
     expect(search).not.toHaveBeenCalled();
   });
 
@@ -1499,85 +1491,5 @@ describe('MCP bounded batch context and literal search', () => {
     });
     expect(out).toContain('invoke_virtual');
     expect(out).toMatch(/Virtual dispatch family expanded/i);
-  });
-
-  it('batch-searches literals in a bounded path and skips generated source by default', async () => {
-    const out = await output('text_search', {
-      queries: ['__all_virtual_demo', 'REGISTER_CHANNEL'],
-      path: 'src',
-      contextLines: 0,
-    });
-    expect(out).toContain('src/flow.ts:4');
-    expect(out).toContain('src/flow.ts:4-5');
-    expect(out).toMatch(/1 unique window/i);
-    expect(out.match(/^4\texport const TABLE_NAME/gm)).toHaveLength(1);
-    expect(out.match(/^5\t\/\/ REGISTER_CHANNEL/gm)).toHaveLength(1);
-    expect(out).not.toContain('widget.generated.ts');
-    expect(out).toMatch(/1 generated file\(s\) skipped/i);
-    expect(out).toMatch(/do not repeat.*Grep/i);
-  });
-
-  it('includes generated source only when explicitly requested', async () => {
-    const out = await output('text_search', {
-      queries: ['__all_virtual_demo'],
-      path: 'src',
-      includeGenerated: true,
-      maxMatchesPerQuery: 5,
-    });
-    expect(out).toContain('widget.generated.ts');
-  });
-
-  it('auto-includes one exact generated file unless explicitly disabled', async () => {
-    const automatic = await output('text_search', {
-      queries: ['GENERATED_MARKER'],
-      path: 'src/widget.generated.ts',
-    });
-    const disabled = await output('text_search', {
-      queries: ['GENERATED_MARKER'],
-      path: 'src/widget.generated.ts',
-      includeGenerated: false,
-    });
-    expect(automatic).toContain('widget.generated.ts');
-    expect(automatic).toMatch(/exact generated file auto-included/i);
-    expect(disabled).toMatch(/after generated files were excluded/i);
-  });
-
-  it('recovers an exact global symbol for an identifier missing in the literal path', async () => {
-    const args = {
-      queries: ['wide_alpha'],
-      path: 'src/flow.ts',
-      contextLines: 0,
-    };
-    const out = await output('text_search', args);
-    expect(out).toMatch(/wide_alpha.*0 matches/i);
-    expect(out).toMatch(/Exact symbol recovery/i);
-    expect(out).toContain('src/wide_alpha.ts');
-    expect(out).toContain('export function wide_alpha()');
-    expect(out).toMatch(/do not call `search` or Grep/i);
-
-    vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'text_search');
-    const restricted = await output('text_search', args);
-    expect(restricted).toContain('export function wide_alpha()');
-    expect(restricted).not.toMatch(/`search\b/);
-  });
-
-  it('rejects unbounded or malformed literal searches', async () => {
-    const noPath = await handler.execute('text_search', { queries: ['TABLE_NAME'] });
-    const rootPath = await handler.execute('text_search', {
-      queries: ['TABLE_NAME'],
-      path: '.',
-    });
-    const blankQuery = await handler.execute('text_search', {
-      queries: ['   '],
-      path: 'src',
-    });
-    const regexShapedButLiteral = await output('text_search', {
-      queries: ['TABLE_.*'],
-      path: 'src',
-    });
-    expect(noPath.isError).toBe(true);
-    expect(rootPath.isError).toBe(true);
-    expect(blankQuery.isError).toBe(true);
-    expect(regexShapedButLiteral).toMatch(/0 matches/i);
   });
 });
