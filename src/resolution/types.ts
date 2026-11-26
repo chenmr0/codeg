@@ -95,6 +95,15 @@ export interface ResolutionContext {
   getNodesByKind(kind: Node['kind']): Node[];
   /** Stream all nodes of a kind without materializing an array */
   iterateNodesByKind?(kind: Node['kind']): IterableIterator<Node>;
+  /** Lightweight C/C++ `#include` import rows (avoids hydrating full Node rows). */
+  getCppIncludeNodes?(): Array<{
+    id: string;
+    name: string;
+    filePath: string;
+    language: Language;
+    startLine: number;
+    startColumn: number;
+  }>;
   /** Resolve an import / #include reference to its target file node */
   resolveImport?(ref: UnresolvedRef): ResolvedRef | null;
   /** Check if a file exists */

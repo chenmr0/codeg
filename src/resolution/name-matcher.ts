@@ -17,7 +17,13 @@ import {
   resolveCppAliasedType,
   stripCppTemplateArguments,
 } from './cpp-type-aliases';
-import { cppMacroNamespaceFrames, cppNamespaceAliasesForFile, hasCppMacroNamespaces } from './cpp-namespaces';
+import {
+  cppMacroNamespaceFrames,
+  cppMacroNamespaceHeadSet,
+  cppNamespaceAliasesForFile,
+  hasCppFunctionMacroNamespaces,
+  hasCppMacroNamespaces,
+} from './cpp-namespaces';
 import {
   cppQualifierArguments,
   cppQualifierSpecializationPool,
@@ -409,14 +415,19 @@ export function matchByExactName(
   // site, never bind the expansion to an unrelated same-named function (#1838).
   // Conversely, if a function-like macro is NOT active here (e.g. `#undef`'d or
   // un-included) and a real non-macro symbol exists, prefer the real symbol.
-  if (isVisibleCppMacro(ref, context)) {
-    rawCandidates = rawCandidates.filter(isCppMacroNode);
-  } else if (
+  // Skip the check when `rawCandidates` is empty or already contains zero
+  // non-macro nodes (both branches would leave `rawCandidates` unchanged).
+  if (
     ref.referenceKind === 'calls' &&
     (ref.language === 'c' || ref.language === 'cpp') &&
+    rawCandidates.length > 0 &&
     rawCandidates.some((n) => !isCppMacroNode(n))
   ) {
-    rawCandidates = rawCandidates.filter((n) => !isCppMacroNode(n));
+    if (isVisibleCppMacro(ref, context)) {
+      rawCandidates = rawCandidates.filter(isCppMacroNode);
+    } else {
+      rawCandidates = rawCandidates.filter((n) => !isCppMacroNode(n));
+    }
   }
   const candidates = cppSpecializationPool(rawCandidates, ref, context);
 
@@ -580,45 +591,60 @@ export function matchByQualifiedName(
       resolvedBy: 'qualified-name',
     };
   }
+  if (candidates.length > 1) {
+    const ownLang = candidates.filter((c) => sameLanguageFamily(c.language, ref.language));
+    const pool = ownLang.length > 0 ? ownLang : candidates;
+    const chosen = pool.length === 1 ? pool[0]! : findBestMatch(ref, pool, context) ?? pool[0]!;
+    return {
+      original: ref,
+      targetNodeId: chosen.id,
+      confidence: 0.9,
+      resolvedBy: 'qualified-name',
+    };
+  }
 
-  // Try partial qualified name match
+  // Try partial qualified name match.
+  // Filter by qualifiedName suffix BEFORE running visibility/specialization
+  // gates so a common method name (e.g. 7,000+ `device_start` methods in MAME)
+  // never runs `applyCppVisibilityGate` over thousands of unrelated classes.
   const parts = lookupName.split(/[:.]/);
   const lastName = parts[parts.length - 1];
   if (lastName) {
     const namedCandidates = context.getNodesByName(lastName);
-    const partialCandidates = applyCppVisibilityGate(
-      ref.referenceKind === 'instantiates' || isCppInheritance(ref)
-        ? applyReferenceGates(namedCandidates, ref)
-        : namedCandidates,
-      ref,
-      context,
-    );
     const isCppScoped = (ref.language === 'cpp' || ref.language === 'c') && lookupName.includes('::');
-    const matchedList = cppSpecializationPool(
-      cppQualifierSpecializationPool(
-        partialCandidates.filter((candidate) =>
-          isCppScoped
-            ? candidate.qualifiedName === lookupName || candidate.qualifiedName.endsWith(`::${lookupName}`)
-            : candidate.qualifiedName === lookupName ||
-              candidate.qualifiedName.endsWith(`::${lookupName}`) ||
-              candidate.qualifiedName.endsWith(`.${lookupName}`),
-        ),
+    const suffix = `::${lookupName}`;
+    const dotSuffix = `.${lookupName}`;
+    const suffixMatched = namedCandidates.filter((candidate) =>
+      isCppScoped
+        ? candidate.qualifiedName === lookupName || candidate.qualifiedName.endsWith(suffix)
+        : candidate.qualifiedName === lookupName ||
+          candidate.qualifiedName.endsWith(suffix) ||
+          candidate.qualifiedName.endsWith(dotSuffix),
+    );
+    if (suffixMatched.length > 0) {
+      const partialCandidates = applyCppVisibilityGate(
+        ref.referenceKind === 'instantiates' || isCppInheritance(ref)
+          ? applyReferenceGates(suffixMatched, ref)
+          : suffixMatched,
         ref,
         context,
-      ),
-      ref,
-      context,
-    );
-    if (matchedList.length > 0) {
-      const ownLang = matchedList.filter((c) => sameLanguageFamily(c.language, ref.language));
-      const pool = ownLang.length > 0 ? ownLang : matchedList;
-      const chosen = pool.length === 1 ? pool[0]! : findBestMatch(ref, pool, context) ?? pool[0]!;
-      return {
-        original: ref,
-        targetNodeId: chosen.id,
-        confidence: 0.85,
-        resolvedBy: 'qualified-name',
-      };
+      );
+      const matchedList = cppSpecializationPool(
+        cppQualifierSpecializationPool(partialCandidates, ref, context),
+        ref,
+        context,
+      );
+      if (matchedList.length > 0) {
+        const ownLang = matchedList.filter((c) => sameLanguageFamily(c.language, ref.language));
+        const pool = ownLang.length > 0 ? ownLang : matchedList;
+        const chosen = pool.length === 1 ? pool[0]! : findBestMatch(ref, pool, context) ?? pool[0]!;
+        return {
+          original: ref,
+          targetNodeId: chosen.id,
+          confidence: 0.85,
+          resolvedBy: 'qualified-name',
+        };
+      }
     }
   }
 
@@ -632,6 +658,10 @@ export function matchByQualifiedName(
   return null;
 }
 
+const MACRO_NS_ALLOWED_KINDS: ReadonlySet<string> = new Set([
+  'function', 'method', 'class', 'struct', 'enum', 'type_alias', 'variable', 'constant',
+]);
+
 function matchCppMacroNamespaced(
   ref: UnresolvedRef,
   lookupName: string,
@@ -643,25 +673,48 @@ function matchCppMacroNamespaced(
   const hasMacros = hasCppMacroNamespaces(context);
   if (!alias && !hasMacros) return null;
   if (alias) target = alias + target.slice(head.length);
+
+  // If no namespace alias matched and the project has no parameterized
+  // `NS_BEGIN(arg)` macro, a macro-opened namespace can only match when
+  // `target`'s leading segment is one of the project's known opener heads.
+  const targetHead = target.slice(0, target.indexOf('::'));
+  const canUseMacroPrefix =
+    hasMacros &&
+    (hasCppFunctionMacroNamespaces(context) || cppMacroNamespaceHeadSet(context).has(targetHead));
+  if (!alias && !canUseMacroPrefix) return null;
+
   const name = target.slice(target.lastIndexOf('::') + 2);
   if (!/^[A-Za-z_~]\w*$/.test(name)) return null;
 
-  const allowedKinds = new Set([
-    'function', 'method', 'class', 'struct', 'enum', 'type_alias', 'variable', 'constant',
-  ]);
   const matches: Node[] = [];
   for (const n of context.getNodesByName(name)) {
     if (n.language !== 'cpp' && n.language !== 'c') continue;
-    if (!allowedKinds.has(n.kind)) continue;
+    if (!MACRO_NS_ALLOWED_KINDS.has(n.kind)) continue;
     if (ref.referenceKind === 'instantiates' && !isValidInstantiationTarget(n, ref)) continue;
-    const prefix = hasMacros
-      ? cppMacroNamespaceFrames(n.filePath, context)
-          .filter((f) => f.start <= n.startLine && f.end >= n.startLine)
-          .sort((a, b) => a.start - b.start)
-          .flatMap((f) => f.path)
-      : [];
-    const effective = prefix.length > 0 ? `${prefix.join('::')}::${n.qualifiedName}` : alias ? n.qualifiedName : '';
-    if (effective === target) matches.push(n);
+    if (alias && n.qualifiedName === target) {
+      matches.push(n);
+      continue;
+    }
+    if (!canUseMacroPrefix) continue;
+    // `effective` is `${prefix.join('::')}::${n.qualifiedName}`, so `effective === target`
+    // is impossible unless `target` ends with `::${n.qualifiedName}` (strictly longer).
+    // Checking this in O(1) before reading `n.filePath` avoids scanning thousands of
+    // unrelated files on common virtual method names (e.g. MAME `device_start`).
+    if (
+      n.qualifiedName.length + 2 >= target.length ||
+      !target.endsWith(n.qualifiedName) ||
+      target.charCodeAt(target.length - n.qualifiedName.length - 1) !== 58 ||
+      target.charCodeAt(target.length - n.qualifiedName.length - 2) !== 58
+    ) {
+      continue;
+    }
+    const prefix = cppMacroNamespaceFrames(n.filePath, context)
+      .filter((f) => f.start <= n.startLine && f.end >= n.startLine)
+      .sort((a, b) => a.start - b.start)
+      .flatMap((f) => f.path);
+    if (prefix.length > 0 && `${prefix.join('::')}::${n.qualifiedName}` === target) {
+      matches.push(n);
+    }
   }
   if (matches.length === 0) return null;
   const best = matches.length === 1 ? matches[0]! : findBestMatch(ref, matches, context) ?? matches[0]!;

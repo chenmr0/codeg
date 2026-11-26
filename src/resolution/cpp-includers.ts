@@ -23,6 +23,7 @@ interface Memo {
   byName: Map<string, Include[]> | null;
   byFile: Map<string, Include[]> | null;
   byStem: Map<string, Include[]> | null;
+  indexedFiles: Set<string> | null;
   filesByName: Map<string, string[]> | null;
   filesByLowerName: Map<string, string[]> | null;
   /** `${language}\0${normalizedSpec}` -> resolved indexed file path (or null) for dir-independent `#include`s. */
@@ -52,6 +53,7 @@ function memoFor(context: ResolutionContext): Memo {
       byName: null,
       byFile: null,
       byStem: null,
+      indexedFiles: null,
       filesByName: null,
       filesByLowerName: null,
       specTargets: new Map(),
@@ -67,16 +69,19 @@ function memoFor(context: ResolutionContext): Memo {
 }
 
 function ensureFileIndexes(context: ResolutionContext, memo: Memo): {
+  indexedFiles: Set<string>;
   byName: Map<string, string[]>;
   byLowerName: Map<string, string[]>;
 } {
-  if (memo.filesByName && memo.filesByLowerName) {
-    return { byName: memo.filesByName, byLowerName: memo.filesByLowerName };
+  if (memo.indexedFiles && memo.filesByName && memo.filesByLowerName) {
+    return { indexedFiles: memo.indexedFiles, byName: memo.filesByName, byLowerName: memo.filesByLowerName };
   }
+  const indexedFiles = new Set<string>();
   const byName = new Map<string, string[]>();
   const byLowerName = new Map<string, string[]>();
   for (const rawFile of context.getAllFiles()) {
     const f = rawFile.replace(/\\/g, '/');
+    indexedFiles.add(f);
     const name = fileName(f);
     const list = byName.get(name);
     if (list) list.push(f);
@@ -86,9 +91,10 @@ function ensureFileIndexes(context: ResolutionContext, memo: Memo): {
     if (lowerList) lowerList.push(f);
     else byLowerName.set(lower, [f]);
   }
+  memo.indexedFiles = indexedFiles;
   memo.filesByName = byName;
   memo.filesByLowerName = byLowerName;
-  return { byName, byLowerName };
+  return { indexedFiles, byName, byLowerName };
 }
 
 const isCFamily = (language: string): boolean => language === 'c' || language === 'cpp';
@@ -112,11 +118,16 @@ const toInclude = (n: Pick<Node, 'id' | 'name' | 'filePath' | 'language' | 'star
 function includedFile(include: Include, context: ResolutionContext, memo: Memo): string | null {
   const normalizedSpec = include.spec.replace(/\\/g, '/').replace(/\/+/g, '/');
   const dir = dirOf(include.file);
+  const { indexedFiles, byName, byLowerName } = ensureFileIndexes(context, memo);
+  const hasIndexed = indexedFiles.size > 0;
 
   // Fast path 1: non-relative `#include "foo.h"` matching a sibling file in `dir`.
+  // Check the in-memory `indexedFiles` set directly (O(1), zero disk `lstat`/`realpathSync`)
+  // whenever the context has indexed files; fall back to `fileExists` only for minimal mocks.
   if (!normalizedSpec.startsWith('.') && !normalizedSpec.includes('..')) {
-    if (context.fileExists(dir + normalizedSpec)) {
-      return dir + normalizedSpec;
+    const sibling = dir + normalizedSpec;
+    if (hasIndexed ? indexedFiles.has(sibling) : context.fileExists(sibling)) {
+      return sibling;
     }
 
     // Fast path 2: dir-independent cache + indexed file-suffix lookup.
@@ -126,12 +137,11 @@ function includedFile(include: Include, context: ResolutionContext, memo: Memo):
     const specHit = memo.specTargets.get(specKey);
     if (specHit !== undefined) return specHit;
 
-    if (context.fileExists(normalizedSpec)) {
+    if (hasIndexed ? indexedFiles.has(normalizedSpec) : context.fileExists(normalizedSpec)) {
       memo.specTargets.set(specKey, normalizedSpec);
       return normalizedSpec;
     }
 
-    const { byName, byLowerName } = ensureFileIndexes(context, memo);
     if (byName.size > 0) {
       const base = fileName(normalizedSpec);
       const exactPool = byName.get(base);
@@ -184,7 +194,10 @@ function includesByName(context: ResolutionContext, memo: Memo): Map<string, Inc
   if (memo.byName) return memo.byName;
   const byName = new Map<string, Include[]>();
   const byFile = new Map<string, Include[]>();
-  const nodes = context.iterateNodesByKind?.('import') ?? context.getNodesByKind('import');
+  const nodes =
+    context.getCppIncludeNodes?.() ??
+    context.iterateNodesByKind?.('import') ??
+    context.getNodesByKind('import');
   for (const n of nodes) {
     if (!isCFamily(n.language)) continue;
     const inc = toInclude(n);

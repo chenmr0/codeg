@@ -251,7 +251,9 @@ export class ReferenceResolver {
   // unbounded Maps that grew with every distinct lookup and OOM'd on
   // codebases with 20k+ files (see issue: unbounded cache growth).
   private nodeCache: LRUCache<string, Node[]>; // per-file node cache
+  private nodeByIdCache: LRUCache<string, Node | null>; // node id -> node cache
   private fileCache: LRUCache<string, string | null>; // per-file content cache
+  private fileExistsMemo = new Map<string, boolean>(); // bounded negative/positive memo for fileExists
   private readonly textCache = new ResolutionTextCache();
   private readonly cppReceiverCache = new CppReceiverDeclarationCache();
   private importMappingCache: LRUCache<string, ImportMapping[]>;
@@ -290,6 +292,7 @@ export class ReferenceResolver {
     // smaller budget than the metadata caches.
     const contentLimit = Math.max(64, Math.floor(limit / 5));
     this.nodeCache = new LRUCache(limit);
+    this.nodeByIdCache = new LRUCache(Math.max(limit * 4, 20_000));
     this.fileCache = new LRUCache(contentLimit);
     this.importMappingCache = new LRUCache(limit);
     this.reExportCache = new LRUCache(limit);
@@ -439,7 +442,9 @@ export class ReferenceResolver {
 
   clearCaches(): void {
     this.nodeCache.clear();
+    this.nodeByIdCache.clear();
     this.fileCache.clear();
+    this.fileExistsMemo.clear();
     this.textCache.clear();
     this.cppReceiverCache.clear();
     this.importMappingCache.clear();
@@ -488,7 +493,7 @@ export class ReferenceResolver {
         return this.nodeCache.get(c)!;
       },
 
-      getNodeById: (id: string) => this.queries.getNodeById(id),
+      getNodeById: (id: string) => this.nodeById(id),
 
       getNodesByName: (name: string) => {
         const cached = this.nameCache.get(name);
@@ -587,30 +592,40 @@ export class ReferenceResolver {
       },
 
       iterateNodesByKind: (kind: Node['kind']) => this.queries.iterateNodesByKind(kind),
+      getCppIncludeNodes: () => this.queries.getCppIncludeNodes(),
 
       resolveImport: (ref: UnresolvedRef) =>
         resolveViaImport(ref, this.context) ??
         (ref.referenceKind === 'imports' ? matchByFilePath(ref, this.context) : null),
 
       fileExists: (filePath: string) => {
+        // Fast path 1: most internal callers pass already-canonical POSIX paths
+        // present in `knownFiles` — skip `canonicalFilePath` (`fs.realpathSync`).
+        if (this.knownFiles?.has(filePath)) return true;
+        // Fast path 2: memoized negative/positive lookup avoids hammering disk
+        // with repeated `fs.realpathSync` + `fs.existsSync` on missing `#include` probes.
+        const memoHit = this.fileExistsMemo.get(filePath);
+        if (memoHit !== undefined) return memoHit;
+
         // Canonicalize so a symlink path hits the canonical (realpath-relative)
         // entry in knownFiles; otherwise the disk fallback could say "true"
         // while no stored node matches that logical path (silent resolution miss).
         const c = canonicalFilePath(this.projectRoot, filePath);
-        // Check pre-built known files set first (O(1))
-        if (this.knownFiles) {
-          if (this.knownFiles.has(c)) {
-            return true;
+        let exists = false;
+        if (this.knownFiles?.has(c)) {
+          exists = true;
+        } else {
+          const fullPath = path.join(this.projectRoot, c);
+          try {
+            exists = fs.existsSync(fullPath);
+          } catch (error) {
+            logDebug('Error checking file existence', { filePath, error: String(error) });
+            exists = false;
           }
         }
-        // Fall back to filesystem for files not yet indexed
-        const fullPath = path.join(this.projectRoot, c);
-        try {
-          return fs.existsSync(fullPath);
-        } catch (error) {
-          logDebug('Error checking file existence', { filePath, error: String(error) });
-          return false;
-        }
+        if (this.fileExistsMemo.size >= 200_000) this.fileExistsMemo.clear();
+        this.fileExistsMemo.set(filePath, exists);
+        return exists;
       },
 
       readFile: (filePath: string) => {
@@ -722,7 +737,7 @@ export class ReferenceResolver {
             const edges = this.queries.getOutgoingEdges(tn.id, ['implements', 'extends']);
             declared ||= edges.length > 0;
             for (const edge of edges) {
-              const target = this.queries.getNodeById(edge.target);
+              const target = this.nodeById(edge.target);
               if (target?.name && target.name !== typeName) supertypes.add(language === 'cpp' ? target.qualifiedName : target.name);
             }
             if (language === 'cpp') {
@@ -734,7 +749,7 @@ export class ReferenceResolver {
               declared ||= pendingBases.length > 0;
               for (const pending of pendingBases) {
                 const resolved = this.resolveOne({...pending, filePath:tn.filePath, language:tn.language});
-                const target = resolved && this.queries.getNodeById(resolved.targetNodeId);
+                const target = resolved && this.nodeById(resolved.targetNodeId);
                 if (target && SUPERTYPE_BEARING_KINDS.has(target.kind) && target.language === language
                   && target.name !== typeName) supertypes.add(target.qualifiedName);
               }
@@ -1196,9 +1211,9 @@ export class ReferenceResolver {
 
       // Promote "extends" to "implements" when a class/struct targets an interface
       if (kind === 'extends') {
-        const targetNode = this.queries.getNodeById(ref.targetNodeId);
+        const targetNode = this.nodeById(ref.targetNodeId);
         if (targetNode && (targetNode.kind === 'interface' || targetNode.kind === 'protocol')) {
-          const sourceNode = this.queries.getNodeById(ref.original.fromNodeId);
+          const sourceNode = this.nodeById(ref.original.fromNodeId);
           if (sourceNode && sourceNode.kind !== 'interface' && sourceNode.kind !== 'protocol') {
             kind = 'implements';
           }
@@ -1211,7 +1226,7 @@ export class ReferenceResolver {
       // apart from a function call without symbol info, but resolution
       // can: if `Foo` resolves to a class, the call IS an instantiation.
       if (kind === 'calls') {
-        const targetNode = this.queries.getNodeById(ref.targetNodeId);
+        const targetNode = this.nodeById(ref.targetNodeId);
         if (targetNode && (targetNode.kind === 'class' || targetNode.kind === 'struct')) {
           kind = 'instantiates';
         }
@@ -1978,11 +1993,20 @@ export class ReferenceResolver {
     return false;
   }
 
+  /** Cached single-node lookup by ID (avoids millions of repeated point queries). */
+  private nodeById(id: string): Node | null {
+    const cached = this.nodeByIdCache.get(id);
+    if (cached !== undefined) return cached;
+    const node = this.queries.getNodeById(id);
+    this.nodeByIdCache.set(id, node);
+    return node;
+  }
+
   /**
    * Get file path from node ID
    */
   private getFilePathFromNodeId(nodeId: string): string {
-    const node = this.queries.getNodeById(nodeId);
+    const node = this.nodeById(nodeId);
     return node?.filePath || '';
   }
 
@@ -1990,7 +2014,7 @@ export class ReferenceResolver {
    * Get language from node ID
    */
   private getLanguageFromNodeId(nodeId: string): UnresolvedRef['language'] {
-    const node = this.queries.getNodeById(nodeId);
+    const node = this.nodeById(nodeId);
     return node?.language || 'unknown';
   }
 
@@ -2057,7 +2081,7 @@ export class ReferenceResolver {
 
   private gateLanguage(result: ResolvedRef | null, ref: UnresolvedRef): ResolvedRef | null {
     if (!result) return result;
-    const target = this.queries.getNodeById(result.targetNodeId);
+    const target = this.nodeById(result.targetNodeId);
     if (ref.referenceKind === 'instantiates' && target && !isValidInstantiationTarget(target, ref)) {
       return null;
     }

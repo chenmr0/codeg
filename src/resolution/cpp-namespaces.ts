@@ -8,7 +8,17 @@ import type { ResolutionContext } from './types';
 import { stripCommentsForRegex } from './strip-comments';
 import { cppDirectIncludedFiles } from './cpp-includers';
 
-const CPP_NS_MACROS = new WeakMap<ResolutionContext, { openers: Map<string, string[]>; openerFns: Set<string>; closers: Map<string, number>; aliases: Map<string, string> }>();
+const CPP_NS_MACROS = new WeakMap<
+  ResolutionContext,
+  {
+    openers: Map<string, string[]>;
+    openerFns: Set<string>;
+    closers: Map<string, number>;
+    aliases: Map<string, string>;
+    heads: Set<string>;
+    openerRegex: RegExp | null;
+  }
+>();
 const CPP_NS_FRAMES = new WeakMap<ResolutionContext, Map<string, Array<{ start: number; end: number; path: string[] }>>>();
 /** A closing macro's body: `}` / `} }`, maybe beside a pragma macro (`PYBIND11_WARNING_POP }`). */
 const CPP_CLOSER_BODY = /^(?:[A-Za-z_]\w*\s+)*\}(?:\s*\})*\s*;?$/;
@@ -163,7 +173,14 @@ function classifyMacroLine(
  * rapidjson`) — as the namespace path each opens (inline namespaces are
  * transparent), and the closing macros as how many scopes each closes.
  */
-function cppNamespaceMacros(context: ResolutionContext): { openers: Map<string, string[]>; openerFns: Set<string>; closers: Map<string, number>; aliases: Map<string, string> } {
+function cppNamespaceMacros(context: ResolutionContext): {
+  openers: Map<string, string[]>;
+  openerFns: Set<string>;
+  closers: Map<string, number>;
+  aliases: Map<string, string>;
+  heads: Set<string>;
+  openerRegex: RegExp | null;
+} {
   const hit = CPP_NS_MACROS.get(context);
   if (hit) return hit;
   const openers = new Map<string, string[]>();
@@ -214,7 +231,16 @@ function cppNamespaceMacros(context: ResolutionContext): { openers: Map<string, 
       .map((m) => aliases.get(m[1]!) ?? m[1]!);
     if (path.length > 0) openers.set(name, path);
   }
-  const macros = { openers, openerFns, closers, aliases };
+  const heads = new Set<string>();
+  for (const path of openers.values()) {
+    if (path[0]) heads.add(path[0]);
+  }
+  const allOpenerNames = [...openers.keys(), ...openerFns];
+  const openerRegex =
+    allOpenerNames.length > 0 && allOpenerNames.length <= 64
+      ? new RegExp(`\\b(?:${allOpenerNames.join('|')})\\b`)
+      : null;
+  const macros = { openers, openerFns, closers, aliases, heads, openerRegex };
   CPP_NS_MACROS.set(context, macros);
   return macros;
 }
@@ -225,9 +251,19 @@ export function hasCppMacroNamespaces(context: ResolutionContext): boolean {
   return openers.size > 0 || openerFns.size > 0;
 }
 
-/** The outermost namespaces the project's namespace-opening macros open: `fmt` for `FMT_BEGIN_NAMESPACE`. */
+/** Whether the project defines any parameterized namespace-opening macro (`NS_BEGIN(foo)`). */
+export function hasCppFunctionMacroNamespaces(context: ResolutionContext): boolean {
+  return cppNamespaceMacros(context).openerFns.size > 0;
+}
+
+/** The outermost namespaces the project's object-like namespace-opening macros open: `fmt` for `FMT_BEGIN_NAMESPACE`. */
 export function cppMacroNamespaceHeads(context: ResolutionContext): string[] {
-  return [...cppNamespaceMacros(context).openers.values()].map((path) => path[0]!);
+  return [...cppNamespaceMacros(context).heads];
+}
+
+/** Fast O(1) check for whether `head` is opened by any object-like namespace macro. */
+export function cppMacroNamespaceHeadSet(context: ResolutionContext): ReadonlySet<string> {
+  return cppNamespaceMacros(context).heads;
 }
 
 /** The project's macros that stand for a single name, by the macro's name. */
@@ -245,20 +281,25 @@ export function cppMacroNamespaceFrames(file: string, context: ResolutionContext
   const hit = memo.get(file);
   if (hit) return hit;
   const frames: Array<{ start: number; end: number; path: string[] }> = [];
-  const { openers, openerFns, closers, aliases } = cppNamespaceMacros(context);
+  const { openers, openerFns, closers, aliases, openerRegex } = cppNamespaceMacros(context);
   if (openers.size > 0 || openerFns.size > 0) {
-    const lines = context.getFileLines?.(file) ?? context.readFile(file)?.split(/\r?\n/) ?? [];
-    const open: Array<{ start: number; path: string[] }> = [];
-    lines.forEach((text, i) => {
-      const m = /^[ \t]*([A-Z_][A-Z0-9_]*)(?:\(\s*([A-Za-z_]\w*)?\s*\))?[ \t]*;?[ \t]*(?:\/\/.*|\/\*.*\*\/[ \t]*)?\r?$/.exec(text);
-      const token = m?.[1];
-      if (!token) return;
-      const arg = m[2];
-      const path = arg !== undefined && openerFns.has(token) ? [aliases.get(arg) ?? arg] : arg === undefined ? openers.get(token) : undefined;
-      if (path) open.push({ start: i + 1, path });
-      else if (closers.has(token) && open.length > 0) frames.push({ ...open.pop()!, end: i + 1 });
-    });
-    for (const frame of open) frames.push({ ...frame, end: lines.length });
+    // Use non-evicting `readForScan` so scanning candidate files does not thrash
+    // the hot `fileCache` LRU during qualified-name resolution.
+    const source = readForScan(file, context);
+    if (source && (!openerRegex || openerRegex.test(source))) {
+      const lines = source.split(/\r?\n/);
+      const open: Array<{ start: number; path: string[] }> = [];
+      lines.forEach((text, i) => {
+        const m = /^[ \t]*([A-Z_][A-Z0-9_]*)(?:\(\s*([A-Za-z_]\w*)?\s*\))?[ \t]*;?[ \t]*(?:\/\/.*|\/\*.*\*\/[ \t]*)?\r?$/.exec(text);
+        const token = m?.[1];
+        if (!token) return;
+        const arg = m[2];
+        const path = arg !== undefined && openerFns.has(token) ? [aliases.get(arg) ?? arg] : arg === undefined ? openers.get(token) : undefined;
+        if (path) open.push({ start: i + 1, path });
+        else if (closers.has(token) && open.length > 0) frames.push({ ...open.pop()!, end: i + 1 });
+      });
+      for (const frame of open) frames.push({ ...frame, end: lines.length });
+    }
   }
   memo.set(file, frames);
   return frames;

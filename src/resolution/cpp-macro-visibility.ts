@@ -40,9 +40,12 @@ type FileSummary = {
 };
 type Cache = {
   summaries: Map<string, FileSummary>;
+  /** Lightweight per-file `#undef` sets (avoids full `summarize` parse when checking `transitiveUndefsOf`). */
+  fileUndefs: Map<string, ReadonlySet<string>>;
   includes: Map<string, string | null>;
   /** `${language}\0${normalizedSpec}` -> resolved indexed file path (or null) for dir-independent `#include`s. */
   specIncludes: Map<string, string | null>;
+  indexedFiles: Set<string> | null;
   byBasename: Map<string, string[]> | null;
   /** Memoized transitive `#undef` sets per file (post-order DFS over `cppDirectIncludedFiles`). */
   transitiveUndefs: Map<string, ReadonlySet<string>>;
@@ -157,8 +160,10 @@ function cacheFor(context: ResolutionContext): Cache {
   if (!cache) {
     cache = {
       summaries: new Map(),
+      fileUndefs: new Map(),
       includes: new Map(),
       specIncludes: new Map(),
+      indexedFiles: null,
       byBasename: null,
       transitiveUndefs: new Map(),
       roots: new Map(),
@@ -166,6 +171,56 @@ function cacheFor(context: ResolutionContext): Cache {
     memo.set(context, cache);
   }
   return cache;
+}
+
+const UNDEF_LINE_RE = /^[ \t]*#[ \t]*undef[ \t]+(\w+)/gm;
+
+/** Cheap per-file `#undef` extractor — avoids building full `FileSummary` for headers that have no `#undef`. */
+function undefsInFile(file: string, context: ResolutionContext, cache: Cache): ReadonlySet<string> {
+  const cached = cache.fileUndefs.get(file);
+  if (cached) return cached;
+  const summary = cache.summaries.get(file);
+  if (summary) {
+    cache.fileUndefs.set(file, summary.undefs);
+    return summary.undefs;
+  }
+  const raw = context.scanFile ? context.scanFile(file) : context.readFile(file);
+  if (!raw || raw.indexOf('undef') === -1) {
+    cache.fileUndefs.set(file, EMPTY_STRING_SET);
+    return EMPTY_STRING_SET;
+  }
+  let found: Set<string> | null = null;
+  UNDEF_LINE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = UNDEF_LINE_RE.exec(raw)) !== null) {
+    found ??= new Set();
+    found.add(m[1]!);
+  }
+  const result: ReadonlySet<string> = found ?? EMPTY_STRING_SET;
+  cache.fileUndefs.set(file, result);
+  return result;
+}
+
+function ensureIndexedFiles(context: ResolutionContext, cache: Cache): {
+  indexedFiles: Set<string>;
+  byBasename: Map<string, string[]>;
+} {
+  if (cache.indexedFiles && cache.byBasename) {
+    return { indexedFiles: cache.indexedFiles, byBasename: cache.byBasename };
+  }
+  const indexedFiles = new Set<string>();
+  const byBasename = new Map<string, string[]>();
+  for (const f of context.getAllFiles()) {
+    const nf = f.replace(/\\/g, '/');
+    indexedFiles.add(nf);
+    const base = nf.slice(nf.lastIndexOf('/') + 1);
+    const list = byBasename.get(base);
+    if (list) list.push(nf);
+    else byBasename.set(base, [nf]);
+  }
+  cache.indexedFiles = indexedFiles;
+  cache.byBasename = byBasename;
+  return { indexedFiles, byBasename };
 }
 
 /** Post-order memoized set of all `#undef` macro names reachable from `filePath`. */
@@ -183,7 +238,7 @@ function transitiveUndefsOf(
     if (inProgress.has(file)) return EMPTY_STRING_SET;
     inProgress.add(file);
 
-    const own = summarize(file, context, cache).undefs;
+    const own = undefsInFile(file, context, cache);
     let merged: Set<string> | null = own.size > 0 ? new Set(own) : null;
     let sawCycle = false;
 
@@ -234,6 +289,7 @@ function summarize(file: string, context: ResolutionContext, cache: Cache): File
   const lines = directiveLines(raw ?? '');
   for (let i = 0; i < lines.length; i++) {
     const text = lines[i]!;
+    if (text.indexOf('#') === -1) continue;
     const branch = text.match(/^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)$/);
     if (branch) {
       events.push({
@@ -299,10 +355,33 @@ function summarize(file: string, context: ResolutionContext, cache: Cache): File
   let firstIncludeLine = Infinity;
   let branchDepth = 0;
   const guardDepth = includeGuard ? 1 : 0;
+  // Track self-guarding `#ifndef X` / `#define X(...)` blocks at top/file-guard
+  // depth so defensive header definitions (e.g. `#ifndef UNUSED\n#define UNUSED(v) ...`)
+  // also qualify for the O(1) unconditional-macro fast path.
+  const selfGuardStack: Array<{ depth: number; name: string }> = [];
   for (const ev of events) {
     if (ev.kind === 'branch') {
-      if (ev.op === 'if' || ev.op === 'ifdef' || ev.op === 'ifndef') branchDepth++;
-      else if (ev.op === 'endif') branchDepth = Math.max(0, branchDepth - 1);
+      if (ev.op === 'if' || ev.op === 'ifdef' || ev.op === 'ifndef') {
+        branchDepth++;
+        if (ev.guard && branchDepth === guardDepth + 1) {
+          const guardName =
+            ev.op === 'ifndef'
+              ? ev.expression.trim()
+              : ev.expression.match(/^\s*!\s*defined\s*(?:\(\s*(\w+)\s*\)|(\w+))\s*$/)?.slice(1).find(Boolean);
+          if (guardName && /^\w+$/.test(guardName)) {
+            selfGuardStack.push({ depth: branchDepth, name: guardName });
+          }
+        }
+      } else if (ev.op === 'else' || ev.op === 'elif') {
+        if (selfGuardStack.length > 0 && selfGuardStack[selfGuardStack.length - 1]!.depth === branchDepth) {
+          selfGuardStack.pop();
+        }
+      } else if (ev.op === 'endif') {
+        if (selfGuardStack.length > 0 && selfGuardStack[selfGuardStack.length - 1]!.depth === branchDepth) {
+          selfGuardStack.pop();
+        }
+        branchDepth = Math.max(0, branchDepth - 1);
+      }
       continue;
     }
     if (ev.kind === 'include') {
@@ -312,7 +391,12 @@ function summarize(file: string, context: ResolutionContext, cache: Cache): File
     if (ev.kind === 'define') {
       touched ??= new Set();
       touched.add(ev.name);
-      if (ev.functionLike && !ev.wrapsItself && branchDepth <= guardDepth) {
+      const isSelfGuarded =
+        branchDepth === guardDepth + 1 &&
+        selfGuardStack.length > 0 &&
+        selfGuardStack[selfGuardStack.length - 1]!.depth === branchDepth &&
+        selfGuardStack[selfGuardStack.length - 1]!.name === ev.name;
+      if (ev.functionLike && !ev.wrapsItself && (branchDepth <= guardDepth || isSelfGuarded)) {
         unconditional ??= new Set();
         unconditional.add(ev.name);
       }
@@ -337,6 +421,7 @@ function summarize(file: string, context: ResolutionContext, cache: Cache): File
 }
 
 export function directiveLines(source: string): string[] {
+  if (source.indexOf('#') === -1) return [];
   const out: string[] = [];
   let inBlock = false;
   for (const raw of maskRawStrings(source).split(/\r?\n/)) {
@@ -419,84 +504,88 @@ function resolveInclude(
   context: ResolutionContext,
   cache: Cache
 ): string | null {
+  // Check per-(file, include) cache FIRST so repeated walks across hundreds of
+  // `.cpp` files never re-probe the filesystem or re-normalize the same header.
+  const key = `${language}\0${file}\0${quote}${spec}`;
+  const cached = cache.includes.get(key);
+  if (cached !== undefined) return cached;
+
   const normalized = spec.replace(/\\/g, '/').replace(/\/+/g, '/');
-  // Fast path 1: same-directory `"foo.h"` hit via O(1) `fileExists`.
+  const { indexedFiles, byBasename } = ensureIndexedFiles(context, cache);
+  const hasIndexed = indexedFiles.size > 0;
+
+  // Fast path 1: same-directory `"foo.h"` hit via O(1) in-memory `indexedFiles`
+  // (avoids calling `fs.realpathSync` / `fs.existsSync` thousands of times per TU).
   if (quote === '"' && !normalized.startsWith('.') && !normalized.includes('..')) {
     const slash = file.lastIndexOf('/');
     const dir = slash >= 0 ? file.slice(0, slash + 1) : '';
-    if (context.fileExists(dir + normalized)) return dir + normalized;
+    const sibling = dir + normalized;
+    if (hasIndexed ? indexedFiles.has(sibling) : context.fileExists(sibling)) {
+      cache.includes.set(key, sibling);
+      return sibling;
+    }
 
     // Fast path 2: dir-independent cache + basename suffix lookup avoids calling
     // `resolveImportPath` (`fs.realpathSync`) on every new `.cpp` file for `-I` headers.
     const specKey = `${language}\0${normalized}`;
     const specHit = cache.specIncludes.get(specKey);
-    if (specHit !== undefined) return specHit;
-    if (context.fileExists(normalized)) {
+    if (specHit !== undefined) {
+      cache.includes.set(key, specHit);
+      return specHit;
+    }
+    if (hasIndexed ? indexedFiles.has(normalized) : context.fileExists(normalized)) {
       cache.specIncludes.set(specKey, normalized);
+      cache.includes.set(key, normalized);
       return normalized;
     }
-    if (!cache.byBasename) {
-      cache.byBasename = new Map();
-      for (const f of context.getAllFiles()) {
-        const nf = f.replace(/\\/g, '/');
-        const base = nf.slice(nf.lastIndexOf('/') + 1);
-        const list = cache.byBasename.get(base);
-        if (list) list.push(nf);
-        else cache.byBasename.set(base, [nf]);
-      }
-    }
-    if (cache.byBasename.size > 0) {
+    if (byBasename.size > 0) {
       const base = normalized.slice(normalized.lastIndexOf('/') + 1);
-      const pool = cache.byBasename.get(base);
+      const pool = byBasename.get(base);
       const suffix = '/' + normalized;
       const matches = pool ? pool.filter((f) => f === normalized || f.endsWith(suffix)) : [];
       if (matches.length === 1) {
         cache.specIncludes.set(specKey, matches[0]!);
+        cache.includes.set(key, matches[0]!);
         return matches[0]!;
       }
       if (matches.length === 0) {
         cache.specIncludes.set(specKey, null);
+        cache.includes.set(key, null);
         return null;
       }
     }
   } else if (quote === '<' && !normalized.startsWith('.') && !normalized.includes('..')) {
     const specKey = `${language}\0<\0${normalized}`;
     const specHit = cache.specIncludes.get(specKey);
-    if (specHit !== undefined) return specHit;
-    if (!cache.byBasename) {
-      cache.byBasename = new Map();
-      for (const f of context.getAllFiles()) {
-        const nf = f.replace(/\\/g, '/');
-        const base = nf.slice(nf.lastIndexOf('/') + 1);
-        const list = cache.byBasename.get(base);
-        if (list) list.push(nf);
-        else cache.byBasename.set(base, [nf]);
-      }
+    if (specHit !== undefined) {
+      cache.includes.set(key, specHit);
+      return specHit;
     }
-    if (cache.byBasename.size > 0) {
+    if (byBasename.size > 0) {
       const base = normalized.slice(normalized.lastIndexOf('/') + 1);
-      const pool = cache.byBasename.get(base);
+      const pool = byBasename.get(base);
       const suffix = '/' + normalized;
       const matches = pool ? pool.filter((f) => f === normalized || f.endsWith(suffix)) : [];
       if (matches.length === 1) {
         cache.specIncludes.set(specKey, matches[0]!);
+        cache.includes.set(key, matches[0]!);
         return matches[0]!;
       }
       if (matches.length === 0) {
         cache.specIncludes.set(specKey, null);
+        cache.includes.set(key, null);
         return null;
       }
     }
   }
 
-  const key = `${language}\0${file}\0${quote}${spec}`;
-  const cached = cache.includes.get(key);
-  if (cached !== undefined) return cached;
   const local = path.posix.normalize(path.posix.join(path.posix.dirname(file), normalized));
-  let target =
-    quote === '"' && !local.startsWith('../') && !path.posix.isAbsolute(local) && context.fileExists(local)
-      ? local
-      : resolveImportPath(spec, file, language, context);
+  const localHit =
+    quote === '"' &&
+    !local.startsWith('../') &&
+    !path.posix.isAbsolute(local) &&
+    (hasIndexed ? indexedFiles.has(local) : context.fileExists(local));
+  const target = localHit ? local : resolveImportPath(spec, file, language, context);
   cache.includes.set(key, target);
   return target;
 }

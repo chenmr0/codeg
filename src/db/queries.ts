@@ -369,6 +369,8 @@ export class QueryBuilder {
     this.db = db;
     this.stmts = {};
     this.batchStmts.clear();
+    this.edgeQueryStmts.clear();
+    this.scopedRefStmts.clear();
   }
 
   /** Independent consumers must not lose invalidation when a node lookup probes first. */
@@ -399,6 +401,7 @@ export class QueryBuilder {
     getNodesByFile?: SqliteStatement;
     hasMacrosInFile?: SqliteStatement;
     getNodesByKind?: SqliteStatement;
+    getCppIncludeNodes?: SqliteStatement;
     getClassesContainingMethod?: SqliteStatement;
     insertEdge?: SqliteStatement;
     upsertFile?: SqliteStatement;
@@ -438,6 +441,7 @@ export class QueryBuilder {
   // batch of 32 keeps even the 22-column node insert below sql.js's commonly
   // compiled 999-variable limit while removing most JS-to-SQLite call overhead.
   private batchStmts: Map<string, SqliteStatement> = new Map();
+  private edgeQueryStmts: Map<string, SqliteStatement> = new Map();
 
   // Keys depend only on query shape and <=500 placeholders, never paths or
   // page numbers. sql.js retains prepared statements until connection close.
@@ -1173,6 +1177,41 @@ export class QueryBuilder {
     }
     const rows = this.stmts.getClassesContainingMethod.all(name) as NodeRow[];
     return rows.map(rowToNode);
+  }
+
+  /**
+   * Lightweight C/C++ `#include` import rows for include-graph construction
+   * (avoids hydrating 60k–90k full `Node` rows with JSON metadata).
+   */
+  getCppIncludeNodes(): Array<{
+    id: string;
+    name: string;
+    filePath: string;
+    language: Language;
+    startLine: number;
+    startColumn: number;
+  }> {
+    if (!this.stmts.getCppIncludeNodes) {
+      this.stmts.getCppIncludeNodes = this.db.prepare(
+        "SELECT id, name, file_path, language, start_line, start_column FROM nodes WHERE kind = 'import' AND language IN ('c', 'cpp')"
+      );
+    }
+    const rows = this.stmts.getCppIncludeNodes.all() as Array<{
+      id: string;
+      name: string;
+      file_path: string;
+      language: Language;
+      start_line: number;
+      start_column: number;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      filePath: r.file_path,
+      language: r.language,
+      startLine: r.start_line,
+      startColumn: r.start_column,
+    }));
   }
 
   /**
@@ -2264,20 +2303,23 @@ export class QueryBuilder {
 
   getOutgoingEdges(sourceId: string, kinds?: EdgeKind[], provenance?: string): Edge[] {
     if ((kinds && kinds.length > 0) || provenance) {
-      let sql = 'SELECT * FROM edges WHERE source = ?';
+      const stmtKey = `out:${kinds ? kinds.join(',') : ''}:${provenance ? '1' : '0'}`;
+      let stmt = this.edgeQueryStmts.get(stmtKey);
+      if (!stmt) {
+        let sql = 'SELECT * FROM edges WHERE source = ?';
+        if (kinds && kinds.length > 0) {
+          sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
+        }
+        if (provenance) {
+          sql += ' AND provenance = ?';
+        }
+        stmt = this.db.prepare(sql);
+        this.edgeQueryStmts.set(stmtKey, stmt);
+      }
       const params: (string | number)[] = [sourceId];
-
-      if (kinds && kinds.length > 0) {
-        sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
-        params.push(...kinds);
-      }
-
-      if (provenance) {
-        sql += ' AND provenance = ?';
-        params.push(provenance);
-      }
-
-      const rows = this.db.prepare(sql).all(...params) as EdgeRow[];
+      if (kinds && kinds.length > 0) params.push(...kinds);
+      if (provenance) params.push(provenance);
+      const rows = stmt.all(...params) as EdgeRow[];
       return rows.map(rowToEdge);
     }
 
@@ -2293,8 +2335,14 @@ export class QueryBuilder {
    */
   getIncomingEdges(targetId: string, kinds?: EdgeKind[]): Edge[] {
     if (kinds && kinds.length > 0) {
-      const sql = `SELECT * FROM edges WHERE target = ? AND kind IN (${kinds.map(() => '?').join(',')})`;
-      const rows = this.db.prepare(sql).all(targetId, ...kinds) as EdgeRow[];
+      const stmtKey = `in:${kinds.join(',')}`;
+      let stmt = this.edgeQueryStmts.get(stmtKey);
+      if (!stmt) {
+        const sql = `SELECT * FROM edges WHERE target = ? AND kind IN (${kinds.map(() => '?').join(',')})`;
+        stmt = this.db.prepare(sql);
+        this.edgeQueryStmts.set(stmtKey, stmt);
+      }
+      const rows = stmt.all(targetId, ...kinds) as EdgeRow[];
       return rows.map(rowToEdge);
     }
 
