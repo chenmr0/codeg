@@ -360,6 +360,17 @@ export class QueryBuilder {
   private externalCacheVersion: number | undefined;
   private externalCacheEpoch = 0;
 
+  /**
+   * Swap the underlying SQLite connection (used when read-only resolver workers
+   * reopen their connection to release WAL checkpoint read marks). Prepared
+   * statements are cleared and re-prepared lazily; in-memory caches survive.
+   */
+  rebind(db: SqliteDatabase): void {
+    this.db = db;
+    this.stmts = {};
+    this.batchStmts.clear();
+  }
+
   /** Independent consumers must not lose invalidation when a node lookup probes first. */
   getExternalCacheEpoch(): number { return this.externalCacheEpoch; }
 

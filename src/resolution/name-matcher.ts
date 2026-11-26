@@ -277,6 +277,31 @@ function applyTargetKindGate(candidates: Node[], ref: UnresolvedRef): Node[] {
   if (isCppInheritance(ref)) {
     return candidates.filter(n => n.kind === 'class' || n.kind === 'struct' || n.kind === 'type_alias');
   }
+  if (
+    ref.referenceKind === 'references' &&
+    (ref.language === 'c' || ref.language === 'cpp') &&
+    !ref.referenceName.includes('::')
+  ) {
+    // Bare C/C++ value references inside function bodies must never bind to
+    // unrelated namespaces/imports/callables, and lowercase bare names must
+    // never bind to type_alias or cross-file lowercase enum_members (`other`,
+    // `expr`, `tenant_id`, `ret`, `session`).
+    const startsUpper = /^[A-Z]/.test(ref.referenceName);
+    return candidates.filter((n) => {
+      if (n.kind === 'namespace' || n.kind === 'import' || n.kind === 'function' || n.kind === 'method') {
+        return false;
+      }
+      if (!startsUpper) {
+        if (n.kind === 'type_alias' || n.kind === 'class' || n.kind === 'struct' || n.kind === 'enum') {
+          return false;
+        }
+        if (n.kind === 'enum_member' && n.filePath !== ref.filePath) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }
   if (ref.referenceKind !== 'instantiates') return candidates;
   return candidates.filter((candidate) => isValidInstantiationTarget(candidate, ref));
 }

@@ -26,15 +26,19 @@ if (!parentPort) {
 
 const port = parentPort;
 let db: SqliteDatabase | null = null;
+let queries: QueryBuilder | null = null;
 let resolver: ReferenceResolver | null = null;
+let openedDbPath: string | null = null;
 
 type WorkerMessage =
   | { type: 'open'; dbPath: string; projectRoot: string }
+  | { type: 'recycle'; id: number }
   | { type: 'resolve'; id: number; refs: UnresolvedReference[] };
 
 port.on('message', (message: WorkerMessage) => {
   try {
     if (message.type === 'open') {
+      openedDbPath = message.dbPath;
       const opened = createDatabase(message.dbPath, { readOnly: true });
       if (opened.backend !== 'node-sqlite') {
         throw new Error('parallel resolution requires node:sqlite');
@@ -43,10 +47,30 @@ port.on('message', (message: WorkerMessage) => {
       db.pragma('busy_timeout = 5000');
       db.pragma('query_only = ON');
       db.pragma('cache_size = -32000');
-      const queries = new QueryBuilder(db);
+      queries = new QueryBuilder(db);
       resolver = new ReferenceResolver(message.projectRoot, queries);
       resolver.initialize();
       port.postMessage({ type: 'ready' });
+      return;
+    }
+
+    if (message.type === 'recycle') {
+      if (!queries || !openedDbPath) throw new Error('resolver worker received recycle before open');
+      try {
+        db?.close();
+      } catch {
+        // Already closed.
+      }
+      const reopened = createDatabase(openedDbPath, { readOnly: true });
+      if (reopened.backend !== 'node-sqlite') {
+        throw new Error('parallel resolution requires node:sqlite');
+      }
+      db = reopened.db;
+      db.pragma('busy_timeout = 5000');
+      db.pragma('query_only = ON');
+      db.pragma('cache_size = -32000');
+      queries.rebind(db);
+      port.postMessage({ type: 'recycled', id: message.id });
       return;
     }
 

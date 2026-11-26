@@ -15,7 +15,7 @@
 import * as path from 'path';
 import type { ResolutionContext, UnresolvedRef } from './types';
 import { resolveImportPath } from './import-resolver';
-import { cppIncluders } from './cpp-includers';
+import { cppDirectIncludedFiles, cppIncluders } from './cpp-includers';
 
 type Truth = boolean | undefined;
 type FileEvent =
@@ -29,6 +29,14 @@ type FileSummary = {
   events: FileEvent[];
   /** Standard whole-file `#ifndef GUARD` / `#define GUARD` macro name, if detected. */
   includeGuard: string | null;
+  /** Function-like macros defined unconditionally (outside `#if` except own include guard), not self-wrapping, and not `#undef`'d in this file. */
+  unconditionalFnMacros: ReadonlySet<string>;
+  /** All macro names `#define`'d or `#undef`'d in this file. */
+  touchedMacros: ReadonlySet<string>;
+  /** All macro names `#undef`'d anywhere in this file. */
+  undefs: ReadonlySet<string>;
+  /** Earliest `#include` line in this file (Infinity if none). */
+  firstIncludeLine: number;
 };
 type Cache = {
   summaries: Map<string, FileSummary>;
@@ -36,8 +44,12 @@ type Cache = {
   /** `${language}\0${normalizedSpec}` -> resolved indexed file path (or null) for dir-independent `#include`s. */
   specIncludes: Map<string, string | null>;
   byBasename: Map<string, string[]> | null;
+  /** Memoized transitive `#undef` sets per file (post-order DFS over `cppDirectIncludedFiles`). */
+  transitiveUndefs: Map<string, ReadonlySet<string>>;
   roots: Map<string, Timeline>;
 };
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
 const memo = new WeakMap<ResolutionContext, Cache>();
 const ROOT_TIMELINE_CAP = 256;
@@ -98,6 +110,34 @@ export function isVisibleCppMacro(ref: UnresolvedRef, context: ResolutionContext
   if (!reachable) return false;
 
   const cache = cacheFor(context);
+
+  // Fast path: if `ref.filePath` itself does not `#define`/`#undef` this macro,
+  // no transitively included header `#undef`s it, and at least one transitively
+  // included header defines it unconditionally (not self-wrapping) before
+  // `ref.line` (via top-of-file includes), it is definitely visible — skip
+  // walking the full preprocessor timeline of all 500+ headers.
+  const rootSummary = summarize(ref.filePath, context, cache);
+  if (
+    !rootSummary.touchedMacros.has(ref.referenceName) &&
+    rootSummary.firstIncludeLine < ref.line
+  ) {
+    let unconditionallyDefined = false;
+    for (const m of fnMacros) {
+      if (m.filePath === ref.filePath) continue;
+      if (!cppIncluders(m.filePath, context).has(ref.filePath)) continue;
+      if (summarize(m.filePath, context, cache).unconditionalFnMacros.has(ref.referenceName)) {
+        unconditionallyDefined = true;
+        break;
+      }
+    }
+    if (
+      unconditionallyDefined &&
+      !transitiveUndefsOf(ref.filePath, context, cache).has(ref.referenceName)
+    ) {
+      return true;
+    }
+  }
+
   const rootKey = `${ref.language}\0${ref.filePath}`;
   let timeline = cache.roots.get(rootKey);
   if (!timeline) {
@@ -120,11 +160,50 @@ function cacheFor(context: ResolutionContext): Cache {
       includes: new Map(),
       specIncludes: new Map(),
       byBasename: null,
+      transitiveUndefs: new Map(),
       roots: new Map(),
     };
     memo.set(context, cache);
   }
   return cache;
+}
+
+/** Post-order memoized set of all `#undef` macro names reachable from `filePath`. */
+function transitiveUndefsOf(
+  filePath: string,
+  context: ResolutionContext,
+  cache: Cache,
+): ReadonlySet<string> {
+  const hit = cache.transitiveUndefs.get(filePath);
+  if (hit) return hit;
+  const inProgress = new Set<string>();
+  const resolveNode = (file: string, isRoot: boolean): ReadonlySet<string> => {
+    const cached = cache.transitiveUndefs.get(file);
+    if (cached) return cached;
+    if (inProgress.has(file)) return EMPTY_STRING_SET;
+    inProgress.add(file);
+
+    const own = summarize(file, context, cache).undefs;
+    let merged: Set<string> | null = own.size > 0 ? new Set(own) : null;
+    let sawCycle = false;
+
+    for (const target of cppDirectIncludedFiles(file, context)) {
+      if (inProgress.has(target)) {
+        sawCycle = true;
+        continue;
+      }
+      const child = resolveNode(target, false);
+      if (child.size === 0) continue;
+      merged ??= new Set();
+      for (const name of child) merged.add(name);
+    }
+
+    inProgress.delete(file);
+    const result: ReadonlySet<string> = merged ?? EMPTY_STRING_SET;
+    if (isRoot || !sawCycle) cache.transitiveUndefs.set(file, result);
+    return result;
+  };
+  return resolveNode(filePath, true);
 }
 
 /** Blank C++ raw string literals (`R"delim(...)delim"`) preserving newlines. */
@@ -214,7 +293,45 @@ function summarize(file: string, context: ResolutionContext, cache: Cache): File
       includeGuard = secondEv.name;
     }
   }
-  const summary: FileSummary = { events, includeGuard };
+  let unconditional: Set<string> | null = null;
+  let touched: Set<string> | null = null;
+  let undefs: Set<string> | null = null;
+  let firstIncludeLine = Infinity;
+  let branchDepth = 0;
+  const guardDepth = includeGuard ? 1 : 0;
+  for (const ev of events) {
+    if (ev.kind === 'branch') {
+      if (ev.op === 'if' || ev.op === 'ifdef' || ev.op === 'ifndef') branchDepth++;
+      else if (ev.op === 'endif') branchDepth = Math.max(0, branchDepth - 1);
+      continue;
+    }
+    if (ev.kind === 'include') {
+      if (ev.line < firstIncludeLine) firstIncludeLine = ev.line;
+      continue;
+    }
+    if (ev.kind === 'define') {
+      touched ??= new Set();
+      touched.add(ev.name);
+      if (ev.functionLike && !ev.wrapsItself && branchDepth <= guardDepth) {
+        unconditional ??= new Set();
+        unconditional.add(ev.name);
+      }
+    } else if (ev.kind === 'undef') {
+      touched ??= new Set();
+      touched.add(ev.name);
+      undefs ??= new Set();
+      undefs.add(ev.name);
+      unconditional?.delete(ev.name);
+    }
+  }
+  const summary: FileSummary = {
+    events,
+    includeGuard,
+    unconditionalFnMacros: unconditional ?? EMPTY_STRING_SET,
+    touchedMacros: touched ?? EMPTY_STRING_SET,
+    undefs: undefs ?? EMPTY_STRING_SET,
+    firstIncludeLine,
+  };
   cache.summaries.set(file, summary);
   return summary;
 }

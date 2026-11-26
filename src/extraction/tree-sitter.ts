@@ -4002,22 +4002,7 @@ export class TreeSitterExtractor {
     // global-var references from function bodies.
     if (this.language === 'c' || this.language === 'cpp') {
       this.currentLocalNames.clear();
-      // C/C++: parameters live inside function_declarator, not directly on
-      // function_definition. Unwrap: function_definition → declarator →
-      // parameters → parameter_declaration → declarator → identifier.
-      const funcDecl = getChildByField(node, this.extractor.nameField);
-      const params = funcDecl ? getChildByField(funcDecl, this.extractor.paramsField) : null;
-      if (params) {
-        for (let i = 0; i < params.namedChildCount; i++) {
-          const param = params.namedChild(i);
-          if (!param) continue;
-          const d = getChildByField(param, 'declarator');
-          if (d) {
-            const name = this.extractVarNameFromDeclarator(d);
-            if (name) this.currentLocalNames.add(name);
-          }
-        }
-      }
+      this.collectCppParameterNames(node);
     }
 
     // Push to stack and visit body
@@ -4347,7 +4332,18 @@ export class TreeSitterExtractor {
     const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
       ?? getChildByField(node, this.extractor.bodyField);
     if (body) {
-      this.visitFunctionBody(body, methodNode.id);
+      if (this.language === 'c' || this.language === 'cpp') {
+        const savedLocals = new Set(this.currentLocalNames);
+        this.currentLocalNames.clear();
+        this.collectCppParameterNames(node);
+        try {
+          this.visitFunctionBody(body, methodNode.id);
+        } finally {
+          this.currentLocalNames = savedLocals;
+        }
+      } else {
+        this.visitFunctionBody(body, methodNode.id);
+      }
     }
     this.nodeStack.pop();
   }
@@ -7494,6 +7490,22 @@ export class TreeSitterExtractor {
   ): void {
     if (!this.extractor) return;
 
+    // Deduplicate C/C++ body `references` per function so repeated mentions of
+    // constants/fields (`OB_SUCCESS`, `inited_`) emit one ref per callable.
+    const seenBodyRefNames = (this.language === 'c' || this.language === 'cpp') ? new Set<string>() : null;
+    // File-scope variables/constants already extracted in this TU, so genuine
+    // lowercase C/C++ file-scope globals without `g_` prefix still emit refs.
+    let fileScopeVarNames: Set<string> | null = null;
+    const isKnownFileScopeVar = (ident: string): boolean => {
+      if (!fileScopeVarNames) {
+        fileScopeVarNames = new Set<string>();
+        for (const n of this.nodes) {
+          if (n.kind === 'variable' || n.kind === 'constant') fileScopeVarNames.add(n.name);
+        }
+      }
+      return fileScopeVarNames.has(ident);
+    };
+
     const visitForCallsAndStructure = (node: SyntaxNode): void => {
       const nodeType = node.type;
       this.maybeCaptureFnRefs(node, nodeType);
@@ -7727,11 +7739,36 @@ export class TreeSitterExtractor {
         // identifiers that still need reference tracking.
       }
 
-      // Global variable reference tracking (C/C++ only): bare `identifier`
-      // nodes that are not shadowed by a local variable/parameter and not
-      // the callee of a call_expression (already handled by extractCall)
-      // emit a `references` edge. Resolution matches only names that
-      // resolve to actual variable/constant nodes in the index.
+      if (
+        (nodeType === 'for_range_loop' || nodeType === 'catch_clause' || nodeType === 'parameter_declaration' || nodeType === 'optional_parameter_declaration') &&
+        (this.language === 'c' || this.language === 'cpp')
+      ) {
+        const d = getChildByField(node, 'declarator');
+        if (d) {
+          const name = this.extractVarNameFromDeclarator(d);
+          if (name && !leakedGlobalNames?.has(name)) this.currentLocalNames.add(name);
+        } else if (nodeType === 'catch_clause') {
+          const param = getChildByField(node, 'parameters');
+          if (param) {
+            for (let i = 0; i < param.namedChildCount; i++) {
+              const pd = param.namedChild(i);
+              const decl = pd ? getChildByField(pd, 'declarator') : null;
+              const name = decl ? this.extractVarNameFromDeclarator(decl) : undefined;
+              if (name) this.currentLocalNames.add(name);
+            }
+          }
+        }
+      }
+
+      // Global variable / scoped symbol reference tracking (C/C++ only):
+      // - Qualified identifiers (`Color::kFloat`, `::a::Options`, `ns::value`)
+      //   always emit `references`.
+      // - Bare identifiers emit `references` for globals (`g_*`, `s_*`, file-scope
+      //   vars), constants/enum members (`ALL_CAPS` / `PascalCase`), and member
+      //   fields (`*_`), skipping locals, short loop vars (`<= 2` chars),
+      //   receiver bases of `obj.field`/`obj->field`, and plain lowercase names
+      //   that are almost always unshadowed locals/macro args.
+      // - Deduplicated per `(callerId, identName)` within each function body.
       if (
         nodeType === 'identifier' &&
         (this.language === 'c' || this.language === 'cpp')
@@ -7739,32 +7776,55 @@ export class TreeSitterExtractor {
         // Skip identifiers that are the function target of a call expression
         // — those are already handled by extractCall.
         let referenceNode = node;
+        let isQualified = false;
         if (this.language === 'cpp' && node.parent?.type === 'qualified_identifier') {
           const name = getChildByField(node.parent, 'name');
           // Only the leaf emits the complete qualified name. Namespace/scope
           // identifiers are not independent variable references.
           if (name?.id !== node.id) return;
           referenceNode = node.parent;
+          isQualified = true;
         }
         const parent = referenceNode.parent;
-        if (parent && (parent.type === 'call_expression' || parent.type === 'macro_invocation')) {
-          // Inside call_expression — handled by extractCall
+        if (
+          parent &&
+          (parent.type === 'call_expression' ||
+            parent.type === 'macro_invocation' ||
+            parent.type === 'labeled_statement' ||
+            parent.type === 'goto_statement')
+        ) {
+          // Inside call_expression / goto label — handled elsewhere or not a value ref
         } else {
           const identName = getNodeText(referenceNode, this.source);
-          if (
-            identName &&
-            !this.currentLocalNames.has(identName) &&
-            this.nodeStack.length > 0
-          ) {
-            const callerId = this.nodeStack[this.nodeStack.length - 1];
-            if (callerId) {
-              this.unresolvedReferences.push({
-                fromNodeId: callerId,
-                referenceName: identName,
-                referenceKind: 'references',
-                line: referenceNode.startPosition.row + 1,
-                column: referenceNode.startPosition.column,
-              });
+          if (identName && this.nodeStack.length > 0) {
+            let allow = isQualified;
+            if (!allow && !this.currentLocalNames.has(identName)) {
+              const isGlobalPrefix =
+                (identName.length > 2 && identName.startsWith('g_') && /^g_[a-zA-Z]/.test(identName)) ||
+                (identName.length > 2 && identName.startsWith('s_') && /^s_[a-zA-Z]/.test(identName));
+              const isFieldReceiver = parent?.type === 'field_expression';
+              if (isGlobalPrefix) {
+                allow = true;
+              } else if (!isFieldReceiver && identName.length > 2) {
+                if (identName.endsWith('_') || /^[A-Z]/.test(identName)) {
+                  allow = true;
+                } else if (isKnownFileScopeVar(identName)) {
+                  allow = true;
+                }
+              }
+            }
+            if (allow && (!seenBodyRefNames || !seenBodyRefNames.has(identName))) {
+              seenBodyRefNames?.add(identName);
+              const callerId = this.nodeStack[this.nodeStack.length - 1];
+              if (callerId) {
+                this.unresolvedReferences.push({
+                  fromNodeId: callerId,
+                  referenceName: identName,
+                  referenceKind: 'references',
+                  line: referenceNode.startPosition.row + 1,
+                  column: referenceNode.startPosition.column,
+                });
+              }
             }
           }
         }
@@ -7793,6 +7853,31 @@ export class TreeSitterExtractor {
       if (c?.type === 'storage_class_specifier' && c.text === keyword) return true;
     }
     return false;
+  }
+
+  /** Collect C/C++ parameter names from a function_definition / method declarator into `currentLocalNames`. */
+  private collectCppParameterNames(node: SyntaxNode): void {
+    if (!this.extractor) return;
+    let decl = getChildByField(node, this.extractor.nameField) ?? getChildByField(node, 'declarator');
+    while (
+      decl &&
+      (decl.type === 'pointer_declarator' ||
+        decl.type === 'reference_declarator' ||
+        decl.type === 'attributed_declarator')
+    ) {
+      decl = getChildByField(decl, 'declarator') ?? decl.namedChild(0);
+    }
+    const params = decl ? getChildByField(decl, this.extractor.paramsField) : null;
+    if (!params) return;
+    for (let i = 0; i < params.namedChildCount; i++) {
+      const param = params.namedChild(i);
+      if (!param) continue;
+      const d = getChildByField(param, 'declarator');
+      if (d) {
+        const name = this.extractVarNameFromDeclarator(d);
+        if (name) this.currentLocalNames.add(name);
+      }
+    }
   }
 
   private extractVarNameFromDeclarator(node: SyntaxNode): string | undefined {

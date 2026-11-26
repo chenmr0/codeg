@@ -1621,31 +1621,74 @@ export class ReferenceResolver {
     }
 
     let afterRowId = 0;
+    // Double-buffered pipelining: while the main thread persists batch k
+    // (createEdges + insertEdges + delete/mark cleanup), the worker pool is
+    // already resolving batch k+1. Every RECYCLE_EVERY_BATCHES parallel batches
+    // we pause prefetch for 1 step so the pool goes idle and releases its WAL
+    // read marks via `recycleWorkers()` without dropping in-memory caches.
+    const RECYCLE_EVERY_BATCHES = 8;
+    let batchesSinceRecycle = 0;
+    type PoolSettled =
+      | { ok: true; out: ResolverAdmissionResult }
+      | { ok: false; err: unknown };
+    type Prefetched = {
+      batch: UnresolvedReference[];
+      inFlight: Promise<PoolSettled>;
+    };
+    const startParallelBatch = (b: UnresolvedReference[]): Prefetched => ({
+      batch: b,
+      inFlight: pool!.resolveBatch(b).then(
+        (out) => ({ ok: true as const, out }),
+        (err: unknown) => ({ ok: false as const, err })
+      ),
+    });
+
+    let prefetched: Prefetched | null = null;
     try {
       while (true) {
-        const batch = this.queries.getUnresolvedReferencesBatchAfter(afterRowId, batchSize);
+        let batch: UnresolvedReference[];
+        let currentInFlight: Promise<PoolSettled> | null = null;
+        if (prefetched) {
+          batch = prefetched.batch;
+          currentInFlight = prefetched.inFlight;
+          prefetched = null;
+        } else {
+          batch = this.queries.getUnresolvedReferencesBatchAfter(afterRowId, batchSize);
+        }
         if (batch.length === 0) break;
+
+        const batchLastRowId = batch[batch.length - 1]?.rowId ?? afterRowId;
+        const canUsePool = !!(pool && poolReady && ResolverPool.worthParallel(batch.length));
+        if (!currentInFlight && canUsePool) {
+          currentInFlight = pool!.resolveBatch(batch).then(
+            (out) => ({ ok: true as const, out }),
+            (err: unknown) => ({ ok: false as const, err })
+          );
+        }
 
         const deferredStart = this.deferredChainRefs.length;
         let result: ResolutionResult;
-        if (pool && poolReady && ResolverPool.worthParallel(batch.length)) {
-          try {
-            const parallel = await pool.resolveBatch(batch);
+        let ranParallel = false;
+        if (currentInFlight) {
+          const settled = await currentInFlight;
+          if (settled.ok) {
             parallelBatches++;
-            this.appendDeferredFromWorkers(parallel.deferredChain);
+            batchesSinceRecycle++;
+            ranParallel = true;
+            this.appendDeferredFromWorkers(settled.out.deferredChain);
             result = {
-              resolved: parallel.resolved,
-              unresolved: parallel.unresolved,
+              resolved: settled.out.resolved,
+              unresolved: settled.out.unresolved,
               stats: {
                 total: batch.length,
-                resolved: parallel.resolved.length,
-                unresolved: parallel.unresolved.length,
-                byMethod: parallel.byMethod,
+                resolved: settled.out.resolved.length,
+                unresolved: settled.out.unresolved.length,
+                byMethod: settled.out.byMethod,
               },
             };
-          } catch (error) {
+          } else {
             logDebug('Parallel resolution failed; retrying the batch sequentially', {
-              error: error instanceof Error ? error.message : String(error),
+              error: settled.err instanceof Error ? settled.err.message : String(settled.err),
             });
             const failedPool = pool;
             pool = null;
@@ -1657,6 +1700,23 @@ export class ReferenceResolver {
         } else {
           sequentialBatches++;
           result = this.resolveAll(batch);
+        }
+
+        // Prefetch and fan out batch k+1 BEFORE persisting batch k so workers
+        // stay busy during SQLite edge inserts & row cleanups. Skip prefetch on
+        // recycle boundaries so workers go idle for WAL checkpoint advancement.
+        const shouldRecycle = ranParallel && pool !== null && batchesSinceRecycle >= RECYCLE_EVERY_BATCHES;
+        if (
+          !shouldRecycle &&
+          pool &&
+          poolReady &&
+          batchLastRowId > afterRowId &&
+          batch.length === batchSize
+        ) {
+          const nextBatch = this.queries.getUnresolvedReferencesBatchAfter(batchLastRowId, batchSize);
+          if (nextBatch.length > 0 && ResolverPool.worthParallel(nextBatch.length)) {
+            prefetched = startParallelBatch(nextBatch);
+          }
         }
 
         // Journal before any cleanup/yield can lose the in-memory deferred
@@ -1697,6 +1757,21 @@ export class ReferenceResolver {
         processed += batch.length;
         onProgress?.(processed, total);
 
+        if (shouldRecycle && pool) {
+          batchesSinceRecycle = 0;
+          try {
+            await pool.recycleWorkers();
+          } catch (err) {
+            logDebug('Parallel worker recycle failed; falling back to sequential', {
+              error: err instanceof Error ? err.message : String(err),
+            });
+            const failedPool = pool;
+            pool = null;
+            poolReady = false;
+            if (failedPool) await failedPool.destroy().catch(() => undefined);
+          }
+        }
+
         // Admission and exact cleanup are complete, including results from
         // read-only workers. Never pause inside their resolution/fallback try.
         const wait = options?.afterWrite?.();
@@ -1713,9 +1788,12 @@ export class ReferenceResolver {
         if (removedThisBatch === 0 && batch.some((ref) => ref.rowId !== undefined)) {
           break;
         }
-        afterRowId = batch[batch.length - 1]?.rowId ?? afterRowId;
+        afterRowId = batchLastRowId;
       }
     } finally {
+      if (prefetched) {
+        await prefetched.inFlight.catch(() => undefined);
+      }
       const activePool = pool;
       pool = null;
       if (activePool) await activePool.destroy().catch(() => undefined);

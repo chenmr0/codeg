@@ -29,7 +29,10 @@ interface Memo {
   specTargets: Map<string, string | null>;
   /** `${language}\0${dir}\0${spec}` -> resolved indexed file path (or null) for relative/ambiguous `#include`s. */
   targets: Map<string, string | null>;
-  directIncluded: Map<string, readonly string[]>;
+  /** Pre-resolved forward adjacency: file -> direct included files. */
+  directIncluded: Map<string, string[]> | null;
+  /** Pre-resolved reverse adjacency: targetFile -> direct includer files. */
+  directIncluders: Map<string, string[]> | null;
   includers: Map<string, ReadonlySet<string>>;
   sameStemHeaders: Map<string, string[]>;
 }
@@ -53,7 +56,8 @@ function memoFor(context: ResolutionContext): Memo {
       filesByLowerName: null,
       specTargets: new Map(),
       targets: new Map(),
-      directIncluded: new Map(),
+      directIncluded: null,
+      directIncluders: null,
       includers: new Map(),
       sameStemHeaders: new Map(),
     };
@@ -197,25 +201,44 @@ function includesByName(context: ResolutionContext, memo: Memo): Map<string, Inc
   return byName;
 }
 
-/** Direct indexed files that `filePath` `#include`s (uses cached `import` index, zero `getNodesInFile` queries). */
+/**
+ * Build both forward (`file -> direct included files`) and reverse
+ * (`targetFile -> direct includer files`) adjacency lists in one pass over the
+ * project's C/C++ `import` nodes. Eliminates per-query `byName` / `includedFile`
+ * rescans during `cppIncluders` BFS and `cppDirectIncludedFiles`.
+ */
+function ensureIncludeGraph(context: ResolutionContext, memo: Memo): {
+  directIncluded: Map<string, string[]>;
+  directIncluders: Map<string, string[]>;
+} {
+  if (memo.directIncluded && memo.directIncluders) {
+    return { directIncluded: memo.directIncluded, directIncluders: memo.directIncluders };
+  }
+  includesByName(context, memo);
+  const directIncluded = new Map<string, string[]>();
+  const directIncluders = new Map<string, string[]>();
+  for (const [file, incs] of memo.byFile!) {
+    for (const inc of incs) {
+      const target = includedFile(inc, context, memo);
+      if (!target || target === file) continue;
+      let fwd = directIncluded.get(file);
+      if (!fwd) directIncluded.set(file, (fwd = [target]));
+      else if (!fwd.includes(target)) fwd.push(target);
+
+      let rev = directIncluders.get(target);
+      if (!rev) directIncluders.set(target, (rev = [file]));
+      else if (!rev.includes(file)) rev.push(file);
+    }
+  }
+  memo.directIncluded = directIncluded;
+  memo.directIncluders = directIncluders;
+  return { directIncluded, directIncluders };
+}
+
+/** Direct indexed files that `filePath` `#include`s (uses pre-resolved adjacency list). */
 export function cppDirectIncludedFiles(filePath: string, context: ResolutionContext): readonly string[] {
   const memo = memoFor(context);
-  const hit = memo.directIncluded.get(filePath);
-  if (hit) return hit;
-  includesByName(context, memo);
-  const incs = memo.byFile?.get(filePath);
-  if (!incs || incs.length === 0) {
-    memo.directIncluded.set(filePath, EMPTY_LIST);
-    return EMPTY_LIST;
-  }
-  const out: string[] = [];
-  for (const inc of incs) {
-    const target = includedFile(inc, context, memo);
-    if (target && target !== filePath && !out.includes(target)) out.push(target);
-  }
-  const result = out.length === 0 ? EMPTY_LIST : out;
-  memo.directIncluded.set(filePath, result);
-  return result;
+  return ensureIncludeGraph(context, memo).directIncluded.get(filePath) ?? EMPTY_LIST;
 }
 
 function includesByStem(context: ResolutionContext, memo: Memo): Map<string, Include[]> {
@@ -272,10 +295,8 @@ export function cppIncluders(filePath: string, context: ResolutionContext): Read
   const memo = memoFor(context);
   const hit = memo.includers.get(filePath);
   if (hit) return hit;
-  const byName = includesByName(context, memo);
-  const rootName = fileName(filePath);
-  const rootDot = rootName.lastIndexOf('.');
-  if (!byName.has(rootName) && !(rootDot > 0 && byName.has(rootName.slice(0, rootDot)))) {
+  const { directIncluders } = ensureIncludeGraph(context, memo);
+  if (!directIncluders.has(filePath)) {
     memo.includers.set(filePath, EMPTY_SET);
     return EMPTY_SET;
   }
@@ -292,15 +313,13 @@ export function cppIncluders(filePath: string, context: ResolutionContext): Read
         continue;
       }
     }
-    const name = fileName(target);
-    const dot = name.lastIndexOf('.');
-    for (const spelled of dot > 0 ? [name, name.slice(0, dot)] : [name]) {
-      for (const include of byName.get(spelled) ?? []) {
-        if (include.file === filePath || found.has(include.file)) continue;
-        if (includedFile(include, context, memo) !== target) continue;
-        found.add(include.file);
-        queue.push(include.file);
-      }
+    const rev = directIncluders.get(target);
+    if (!rev) continue;
+    for (let j = 0; j < rev.length; j++) {
+      const incFile = rev[j]!;
+      if (incFile === filePath || found.has(incFile)) continue;
+      found.add(incFile);
+      queue.push(incFile);
     }
   }
   const result = found.size === 0 ? EMPTY_SET : found;

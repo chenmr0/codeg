@@ -100,7 +100,10 @@ export function resolveResolverPoolSize(options: {
 
 export class ResolverPool {
   private readonly workers: PoolWorker[] = [];
+  /** File-affinity map: keep a file's chunks on the worker that already cached its reads (#3183). */
+  private readonly fileWorkers = new Map<string | undefined, PoolWorker>();
   private readonly waiters = new Map<number, Waiter>();
+  private readonly recycleWaiters = new Map<number, () => void>();
   private nextId = 1;
   private failed: Error | null = null;
   private destroying = false;
@@ -194,6 +197,13 @@ export class ResolverPool {
           waiter.resolve(message.result);
           return;
         }
+        if (message.type === 'recycled' && message.id !== undefined) {
+          const done = this.recycleWaiters.get(message.id);
+          if (!done) return;
+          this.recycleWaiters.delete(message.id);
+          done();
+          return;
+        }
         if (message.type === 'error') {
           const error = new Error(message.error || 'resolver worker failed');
           readyReject(error);
@@ -233,9 +243,16 @@ export class ResolverPool {
     for (let offset = 0; offset < refs.length; offset += RESOLUTION_CHUNK_SIZE) {
       const chunk = refs.slice(offset, offset + RESOLUTION_CHUNK_SIZE);
       const id = this.nextId++;
-      const member = this.workers.reduce((best, candidate) =>
+      // File-affinity dispatch: keep chunks of the same file on the worker that
+      // already holds its file lines, nodes, and macro/namespace scans, unless
+      // that worker is already more than 1 chunk ahead of the least-busy worker.
+      const least = this.workers.reduce((best, candidate) =>
         candidate.busy < best.busy ? candidate : best
       );
+      const holder = this.fileWorkers.get(chunk[0]?.filePath);
+      const member = holder && holder.busy <= least.busy + 1 ? holder : least;
+      if (this.fileWorkers.size > 4096) this.fileWorkers.clear();
+      this.fileWorkers.set(chunk[chunk.length - 1]?.filePath, member);
       member.busy++;
 
       chunks.push(new Promise<ResolverAdmissionResult>((resolve, reject) => {
@@ -269,6 +286,35 @@ export class ResolverPool {
     return combined;
   }
 
+  /**
+   * Close and reopen every worker's read-only SQLite connection at a pool-idle
+   * boundary so WAL checkpoints advance without losing worker in-memory caches.
+   */
+  async recycleWorkers(): Promise<void> {
+    if (this.failed) throw this.failed;
+    await Promise.all(
+      this.workers.map(
+        (member) =>
+          new Promise<void>((resolve, reject) => {
+            const id = this.nextId++;
+            const timer = setTimeout(() => {
+              if (this.recycleWaiters.delete(id)) {
+                const err = new Error('resolver worker recycle timed out');
+                this.fail(err);
+                reject(err);
+              }
+            }, 10_000);
+            timer.unref?.();
+            this.recycleWaiters.set(id, () => {
+              clearTimeout(timer);
+              resolve();
+            });
+            member.worker.postMessage({ type: 'recycle', id });
+          })
+      )
+    );
+  }
+
   private fail(error: Error): void {
     if (!this.failed) this.failed = error;
     for (const waiter of this.waiters.values()) {
@@ -276,6 +322,8 @@ export class ResolverPool {
       waiter.reject(this.failed);
     }
     this.waiters.clear();
+    for (const done of this.recycleWaiters.values()) done();
+    this.recycleWaiters.clear();
   }
 
   async destroy(): Promise<void> {
