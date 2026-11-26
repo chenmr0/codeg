@@ -182,13 +182,31 @@ export function cppParameterKeysMatch(left: string, right: string): boolean {
  * `namespace::Class::method`; that suffix relationship is valid. Two fully
  * qualified but different owners are not (`left::Class` vs `right::Class`).
  */
+/** Strip balanced C++ template argument lists (`Foo<A, B<C>>` -> `Foo`). */
+export function stripCppTemplateArgs(value: string): string {
+  if (!value.includes('<')) return value;
+  let out = '';
+  let depth = 0;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]!;
+    if (ch === '<') {
+      depth++;
+    } else if (ch === '>' && value[i - 1] !== '-' && depth > 0) {
+      depth--;
+    } else if (depth === 0) {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 export function cppCallableOwnersMatch(
   left: Pick<Node, 'qualifiedName'>,
   right: Pick<Node, 'qualifiedName'>,
   caseSensitive = false,
 ): boolean {
   const ownerParts = (qualifiedName: string): string[] => {
-    const parts = qualifiedName.replace(/\./g, '::').split('::').filter(Boolean);
+    const parts = stripCppTemplateArgs(qualifiedName).replace(/\./g, '::').split('::').filter(Boolean);
     parts.pop();
     return caseSensitive ? parts : parts.map((part) => part.toLowerCase());
   };

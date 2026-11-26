@@ -279,9 +279,33 @@ function isCppInheritance(ref: UnresolvedRef): boolean {
     (ref.referenceKind === 'extends' || ref.referenceKind === 'implements');
 }
 
+function isCppForwardTypeDecl(node: Node): boolean {
+  return (
+    (node.language === 'c' || node.language === 'cpp') &&
+    node.isDeclaration === true &&
+    (node.kind === 'class' || node.kind === 'struct' || node.kind === 'enum')
+  );
+}
+
+/**
+ * When concrete C/C++ type definitions exist alongside forward declarations
+ * (`class device_t;` in an unrelated header), never let a forward declaration
+ * compete for `extends`, `implements`, `instantiates`, or type `references`.
+ */
+function preferCppConcreteTypes(candidates: Node[], ref: UnresolvedRef): Node[] {
+  if (ref.language !== 'c' && ref.language !== 'cpp') return candidates;
+  if (candidates.length <= 1) return candidates;
+  const hasConcrete = candidates.some((n) => !isCppForwardTypeDecl(n));
+  if (!hasConcrete) return candidates;
+  return candidates.filter((n) => !isCppForwardTypeDecl(n));
+}
+
 function applyTargetKindGate(candidates: Node[], ref: UnresolvedRef): Node[] {
   if (isCppInheritance(ref)) {
-    return candidates.filter(n => n.kind === 'class' || n.kind === 'struct' || n.kind === 'type_alias');
+    return preferCppConcreteTypes(
+      candidates.filter(n => n.kind === 'class' || n.kind === 'struct' || n.kind === 'type_alias'),
+      ref,
+    );
   }
   if (
     ref.referenceKind === 'references' &&
@@ -293,7 +317,7 @@ function applyTargetKindGate(candidates: Node[], ref: UnresolvedRef): Node[] {
     // never bind to type_alias or cross-file lowercase enum_members (`other`,
     // `expr`, `tenant_id`, `ret`, `session`).
     const startsUpper = /^[A-Z]/.test(ref.referenceName);
-    return candidates.filter((n) => {
+    return preferCppConcreteTypes(candidates.filter((n) => {
       if (n.kind === 'namespace' || n.kind === 'import' || n.kind === 'function' || n.kind === 'method') {
         return false;
       }
@@ -306,10 +330,10 @@ function applyTargetKindGate(candidates: Node[], ref: UnresolvedRef): Node[] {
         }
       }
       return true;
-    });
+    }), ref);
   }
-  if (ref.referenceKind !== 'instantiates') return candidates;
-  return candidates.filter((candidate) => isValidInstantiationTarget(candidate, ref));
+  if (ref.referenceKind !== 'instantiates') return preferCppConcreteTypes(candidates, ref);
+  return preferCppConcreteTypes(candidates.filter((candidate) => isValidInstantiationTarget(candidate, ref)), ref);
 }
 
 function applyReferenceGates(candidates: Node[], ref: UnresolvedRef): Node[] {
@@ -744,6 +768,8 @@ function resolveMethodOnType(
   preferredFqn?: string,
   /** Recursion guard for the supertype/conformance walk. */
   depth = 0,
+  /** Optional qualified owner prefix (e.g. `device_t` vs `netlist::device_t`) for implicit-this disambiguation. */
+  preferredOwner?: string,
 ): ResolvedRef | null {
   // Look up methods by name and match by qualifiedName ending in
   // `<typeName>::<methodName>`. This works whether the method is defined
@@ -788,6 +814,24 @@ function resolveMethodOnType(
     return null;
   }
 
+  if (ref.language === 'cpp' && matches.length > 1 && preferredOwner) {
+    const ownerOf = (m: Node): string => {
+      const stripped = stripCppTemplateArguments(m.qualifiedName);
+      const sep = stripped.lastIndexOf('::');
+      return sep >= 0 ? stripped.slice(0, sep) : '';
+    };
+    const exactOwner = matches.filter((m) => ownerOf(m) === preferredOwner);
+    if (exactOwner.length > 0) {
+      matches = exactOwner;
+    } else {
+      const suffixOwner = matches.filter((m) => {
+        const o = ownerOf(m);
+        return o.endsWith(`::${preferredOwner}`) || preferredOwner.endsWith(`::${o}`);
+      });
+      if (suffixOwner.length > 0) matches = suffixOwner;
+    }
+  }
+
   if (matches.length > 1 && preferredFqn) {
     const ext = ref.language === 'kotlin' ? '.kt' : '.java';
     const fqnPath = preferredFqn.replace(/\./g, '/') + ext;
@@ -805,9 +849,13 @@ function resolveMethodOnType(
     }
   }
 
+  const chosen =
+    matches.length === 1
+      ? matches[0]!
+      : (ref.language === 'cpp' ? findBestMatch(ref, matches, context) ?? matches[0]! : matches[0]!);
   return {
     original: ref,
-    targetNodeId: matches[0]!.id,
+    targetNodeId: chosen.id,
     confidence,
     resolvedBy,
   };
@@ -2011,6 +2059,10 @@ function findBestMatch(
       if ((ref.language === 'c' || ref.language === 'cpp') && candidate.isDeclaration !== true) {
         score += 15;
       }
+    } else if ((ref.language === 'c' || ref.language === 'cpp') && !isCppForwardTypeDecl(candidate)
+      && (candidate.kind === 'class' || candidate.kind === 'struct' || candidate.kind === 'enum')) {
+      // Concrete class/struct/enum definitions always beat forward declarations.
+      score += 120;
     }
 
     // For instantiation references (`new Foo()`), prefer class-like
@@ -2103,6 +2155,48 @@ export function matchFuzzy(
 }
 
 /**
+ * Resolve a bare C++ call inside a class method (`device_t::start()` calling
+ * `device_start()`) against the caller's own class and its base classes before
+ * falling back to whole-project exact-name matching. Without this, an
+ * out-of-line method in `.cpp` calling a virtual/declared member in `.h` can
+ * be stolen by an unrelated free function of the same name elsewhere in the
+ * repo (e.g. `device_t::start` -> `teletex800.cpp:device_start`).
+ */
+function matchCppImplicitThisCall(
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+): ResolvedRef | null {
+  if (ref.language !== 'cpp' || ref.referenceKind !== 'calls' || !/^\w+$/.test(ref.referenceName)) {
+    return null;
+  }
+  if (isVisibleCppMacro(ref, context)) return null;
+  const caller =
+    context.getNodeById?.(ref.fromNodeId) ??
+    context.getNodesInFile(ref.filePath).find((n) => n.id === ref.fromNodeId);
+  if (!caller || caller.kind !== 'method' || !caller.qualifiedName.includes('::')) {
+    return null;
+  }
+  const stripped = stripCppTemplateArguments(caller.qualifiedName);
+  const lastSep = stripped.lastIndexOf('::');
+  if (lastSep <= 0) return null;
+  const fullOwner = stripped.slice(0, lastSep);
+  const ownerParts = fullOwner.split('::').filter(Boolean);
+  const ownerClass = ownerParts[ownerParts.length - 1];
+  if (!ownerClass) return null;
+  return resolveMethodOnType(
+    ownerClass,
+    ref.referenceName,
+    ref,
+    context,
+    0.9,
+    'instance-method',
+    undefined,
+    0,
+    fullOwner,
+  );
+}
+
+/**
  * Match all strategies in order of confidence
  */
 export function matchReference(
@@ -2177,6 +2271,12 @@ export function matchReference(
   // 2. Method call pattern
   result = matchMethodCall(ref, context);
   if (result) return result;
+
+  // 2b. C++ implicit-`this` bare member call inside a class method
+  if (ref.language === 'cpp') {
+    result = matchCppImplicitThisCall(ref, context);
+    if (result) return result;
+  }
 
   // 3. Exact name match
   result = matchByExactName(ref, context);

@@ -3612,6 +3612,14 @@ export class TreeSitterExtractor {
   }
 
   private isMisparsedCallable(name: string, node: SyntaxNode): boolean {
+    if (
+      (this.language === 'c' || this.language === 'cpp') &&
+      (name === 'TEST' || name === 'TEST_F' || name === 'TEST_P' || name === 'TYPED_TEST' || name === 'TYPED_TEST_P') &&
+      node.type === 'function_definition' &&
+      node.parent?.type !== 'compound_statement'
+    ) {
+      return false;
+    }
     if (this.extractor?.isMisparsedFunction?.(name, node, this.macroNameLookup)) return true;
     if ((this.language === 'c' || this.language === 'cpp') && this.macroNameLookup.has(name)) {
       const type = getChildByField(node, 'type');

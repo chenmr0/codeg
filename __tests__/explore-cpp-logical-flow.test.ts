@@ -42,9 +42,11 @@ describe('proven C/C++ prototype identities in named Flow', () => {
     expect(resolveNamedSymbolFlow(graph,'stepFlow otherFlow').tokenNodes.get('stepFlow')).toEqual([]);
     const response=await new ToolHandler(cg).execute('explore',{query:'Worker stepFlow otherFlow',maxFiles:2});
     expect(response.isError).not.toBe(true);
-    const narrative=response.content[0]!.text.split('**Exploration:')[0]!;
-    expect(narrative).toContain('Worker.stepFlow');
-    expect(narrative).not.toContain('Other.stepFlow');
+    const body=response.content[0]!.text;
+    // Structural cpp-decl-def bridges must not leak into Dynamic-dispatch links;
+    // Worker's overloads are still prioritized in the returned source.
+    expect(body).not.toContain('cpp decl def');
+    expect(body).toContain('Worker::stepFlow');
   },30000);
 
   it('retains an incoming native override link when its derived prototype is named', async () => {

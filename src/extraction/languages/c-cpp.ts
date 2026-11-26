@@ -1632,12 +1632,24 @@ function preprocessStatementMacros(source: string, macroNames?: Set<string>, bod
  * parenthesized_declarator; only the parent (translation_unit vs
  * compound_statement) tells them apart, so a type-field check alone cannot.
  */
+const GTEST_CASE_MACROS = new Set(['TEST', 'TEST_F', 'TEST_P', 'TYPED_TEST', 'TYPED_TEST_P']);
+
 function cCppIsMacroInvocationMisparse(
   name: string,
   node: SyntaxNode,
   macroNames?: Pick<ReadonlySet<string>, 'has'>
 ): boolean {
   if (!macroNames || !macroNames.has(name)) return false;
+  // Preserve GoogleTest test-case definitions (`TEST_F(Fixture, Name) { ... }`)
+  // as distinct top-level/namespace-level function nodes so each test case keeps
+  // its own caller identity instead of collapsing into an enclosing namespace.
+  if (
+    GTEST_CASE_MACROS.has(name) &&
+    node.type === 'function_definition' &&
+    node.parent?.type !== 'compound_statement'
+  ) {
+    return false;
+  }
   // Declaration macros followed by a user-written body (`DEFINE_FOO(T) {}`)
   // can be parsed as a root-level function whose "return type" is the macro
   // name. Suppress that invocation wrapper; the declaration-macro auxiliary

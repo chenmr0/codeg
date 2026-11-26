@@ -34,6 +34,7 @@ import {
   cppCallableOwnersMatch,
   cppParameterKey,
   cppParameterKeysMatch,
+  stripCppTemplateArgs,
 } from './cpp-signature';
 import { getHeapStatistics } from 'node:v8';
 
@@ -601,7 +602,7 @@ function* cppOverrideEdges(
  * of namespace nesting — see the grouping comment below.
  */
 function cppLastTwoSegments(qn: string): string {
-  const parts = qn.split('::').filter(Boolean);
+  const parts = stripCppTemplateArgs(qn).split('::').filter(Boolean);
   if (parts.length < 2) return '';
   return parts.slice(-2).join('::');
 }
@@ -695,7 +696,11 @@ function* cppDeclDefEdges(
 
     for (const def of defs) {
       for (const decl of decls) {
-        if (def.filePath === decl.filePath) continue; // cross-file only
+        if (def.id === decl.id) continue;
+        // Allow both cross-file (.h -> .cpp) and same-header out-of-line
+        // template/inline definitions (`template<...> int Foo<T>::bar() {}`
+        // below `class Foo` in the same `.h` file).
+        if (def.filePath === decl.filePath && def.startLine === decl.startLine) continue;
         if (!cppCallableOwnersMatch(def, decl)) continue;
         const defParams = cppParameterKey(def);
         const declParams = cppParameterKey(decl);

@@ -1,5 +1,5 @@
 import type { Edge, Node } from '../types';
-import { cppCallableParametersMatch } from '../../resolution/cpp-signature';
+import { cppCallableParametersMatch, stripCppTemplateArgs } from '../../resolution/cpp-signature';
 
 /** Query-only owner identity. Keep native synthesis semantics unchanged: the
  * legacy graph may contain a case-folded bridge, which Explore must not trust.
@@ -8,7 +8,7 @@ export function exploreCppCallableOwnersMatch(
   left: Pick<Node, 'qualifiedName'>,
   right: Pick<Node, 'qualifiedName'>,
 ): boolean {
-  const owner = (name: string) => name.replace(/\./g, '::').split('::').filter(Boolean).slice(0, -1);
+  const owner = (name: string) => stripCppTemplateArgs(name).replace(/\./g, '::').split('::').filter(Boolean).slice(0, -1);
   const a = owner(left.qualifiedName), b = owner(right.qualifiedName);
   if (!a.length || !b.length) return false;
   const shorter = a.length <= b.length ? a : b;

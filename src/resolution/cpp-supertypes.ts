@@ -193,6 +193,11 @@ function classNode(named: CppNamedClass, site: CppNameSite, context: ResolutionC
 
 function pick(classes: Node[], file: string): Node | undefined {
   if (classes.length <= 1) return classes[0];
+  // Concrete class/struct definitions always win over forward declarations
+  // (`class Foo;`), even when a forward declaration lives in a closer folder.
+  const concrete = classes.filter((n) => n.isDeclaration !== true);
+  if (concrete.length > 0) classes = concrete;
+  if (classes.length === 1) return classes[0];
   const own = classes.find((n) => n.filePath === file);
   if (own) return own;
   const stem = (p: string): string => p.replace(/\.[^./\\]+$/, '');
@@ -209,9 +214,11 @@ function pick(classes: Node[], file: string): Node | undefined {
 }
 
 function namedClasses(segments: readonly string[], site: CppNameSite, context: ResolutionContext, visible: (n: Node) => boolean): Node[] {
-  return context
+  const all = context
     .getNodesByName(segments[segments.length - 1]!)
     .filter((n) => isCFamily(n) && CLASS_KINDS.has(n.kind) && n.id !== site.self?.id && visible(n));
+  const concrete = all.filter((n) => n.isDeclaration !== true);
+  return concrete.length > 0 ? concrete : all;
 }
 
 function macroQualifiedName(n: Node, context: ResolutionContext): string {

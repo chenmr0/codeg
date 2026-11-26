@@ -2258,11 +2258,20 @@ export class ToolHandler {
         // initial top-k context missed. Admit only explicitly spelled, exact,
         // unambiguous data names; never turn a common word or a large family
         // of same-named members into a flood of named-first files.
+        const isCppForwardTypeDecl = (n: Node): boolean =>
+          (n.language === 'c' || n.language === 'cpp') &&
+          n.isDeclaration === true &&
+          (n.kind === 'class' || n.kind === 'struct' || n.kind === 'enum' || n.kind === 'union');
         const dataAnchors = namedDataAnchors(t, raw.filter(n => !isTestPath(n.filePath)));
         const dataIds = new Set(dataAnchors.map(n => n.id));
         let cands = raw
           .filter((n) => SEEDABLE.has(n.kind) && !isTestPath(n.filePath))
           .sort((a, b) => (bodyLines(b) > 1 ? 1 : 0) - (bodyLines(a) > 1 ? 1 : 0) || bodyLines(b) - bodyLines(a));
+        // C/C++ forward declarations (`class Foo;`) must not displace or tie
+        // concrete type definitions during named-symbol seeding.
+        if (cands.some((n) => !isCppForwardTypeDecl(n))) {
+          cands = cands.filter((n) => !isCppForwardTypeDecl(n));
+        }
         // Field-name seeding fallback (#1196): a camelCase token that names NO
         // definition of its own is usually an object-literal key / API field
         // (`profileInfo`) — no node exists, so it contributed zero seeds and
@@ -2363,7 +2372,7 @@ export class ToolHandler {
         // file — the exact inversion CG-28 exists to prevent, arriving on a key
         // that sorts above the CG-28 penalty.
         for (const n of tierPicks) {
-          if (!isInterfaceOwnedMethod(n)) tierSeedIds.add(n.id);
+          if (!isInterfaceOwnedMethod(n) && !isCppForwardTypeDecl(n)) tierSeedIds.add(n.id);
         }
       }
     }
@@ -2546,8 +2555,20 @@ export class ToolHandler {
       const root = subgraph.nodes.get(id);
       return root !== undefined && isCopybookInclude(root);
     }));
+    const isCppForwardTypeDeclNode = (n: Node): boolean =>
+      (n.language === 'c' || n.language === 'cpp') &&
+      n.isDeclaration === true &&
+      (n.kind === 'class' || n.kind === 'struct' || n.kind === 'enum' || n.kind === 'union');
+    const concreteCppTypeNames = new Set<string>();
+    for (const node of subgraph.nodes.values()) {
+      if ((node.language === 'c' || node.language === 'cpp') && !node.isDeclaration && TYPE_KINDS.has(node.kind)) {
+        concreteCppTypeNames.add(node.name);
+      }
+    }
     const isListedSymbol = (n: Node): boolean =>
-      n.kind !== 'export' && (n.kind !== 'import' || namedIncludeIds.has(n.id));
+      n.kind !== 'export' &&
+      (n.kind !== 'import' || namedIncludeIds.has(n.id)) &&
+      !(isCppForwardTypeDeclNode(n) && !pinnedSet.has(n.filePath) && concreteCppTypeNames.has(n.name));
     for (const node of subgraph.nodes.values()) {
       if (!isListedSymbol(node)) continue;
       // SECURITY (#383): never render the on-disk source of a config-leaf
@@ -2968,12 +2989,12 @@ export class ToolHandler {
     // them + which tests cover them — locations only, no source — so the agent
     // knows what to update/verify before editing without a separate call.
     diag?.queryCheckpoint('identity-and-file-ranking');
-    const blastRadius = this.buildBlastRadiusSection(cg, subgraph, exactNodeIds);
+    const blastRadius = this.buildBlastRadiusSection(cg, subgraph, exactNodeIds, cppTargets);
     if (blastRadius) lines.push(blastRadius);
 
     // Relationship map — show how symbols connect
     const significantEdges = subgraph.edges.filter(e =>
-      e.kind !== 'contains' // skip contains — it's implied by file grouping
+      e.kind !== 'contains' && e.kind !== 'defines' // skip contains (implied) & defines (decl-def bridge)
     );
 
     if (budget.includeRelationships && significantEdges.length > 0) {
@@ -5792,6 +5813,7 @@ export class ToolHandler {
      * the agent took that as the tool having found the wrong method.
      */
     leadingIds: Iterable<string> = [],
+    cppTargets?: CppTargetIdentity,
   ): string {
     const ROOT_CAP = 5; // only the symbols the query actually targeted
     const FILE_CAP = 4; // caller files listed per symbol before "+N more"
@@ -5800,23 +5822,61 @@ export class ToolHandler {
       'function', 'method', 'class', 'interface', 'struct', 'union', 'trait', 'protocol',
       'enum', 'type_alias', 'component', 'constant', 'variable', 'property', 'field',
     ]);
+    const isCppForwardTypeDecl = (n: Node): boolean =>
+      (n.language === 'c' || n.language === 'cpp') &&
+      n.isDeclaration === true &&
+      (n.kind === 'class' || n.kind === 'struct' || n.kind === 'enum' || n.kind === 'union');
     const rel = (p: string) => p.replace(/\\/g, '/');
 
-    const roots = [...new Set([...leadingIds, ...subgraph.roots])]
+    const rawRoots = [...new Set([...leadingIds, ...subgraph.roots])]
       .map((id) => subgraph.nodes.get(id))
-      .filter((n): n is Node => !!n && MEANINGFUL.has(n.kind))
-      .slice(0, ROOT_CAP);
+      .filter((n): n is Node => !!n && MEANINGFUL.has(n.kind) && !isCppForwardTypeDecl(n));
+    // Canonicalize C/C++ declarations onto their concrete definitions so a
+    // paired `.h` prototype and `.cpp` body do not burn two Blast-radius slots.
+    const seenCanonical = new Set<string>();
+    const roots: Node[] = [];
+    for (const r of rawRoots) {
+      const canonical = cppTargets ? cppTargets.canonical(r) : r;
+      if (seenCanonical.has(canonical.id)) continue;
+      seenCanonical.add(canonical.id);
+      roots.push(canonical);
+      if (roots.length >= ROOT_CAP) break;
+    }
     if (roots.length === 0) return '';
 
+    const DECL_DEF_PASSES = new Set(['cpp-decl-def', 'c-decl-def', 'c-cpp-var-decl-def']);
     const entries: string[] = [];
     for (const root of roots) {
-      let callers: Array<{ node: Node }> = [];
-      try { callers = cg.getCallers(root.id) as Array<{ node: Node }>; } catch { /* skip this root */ }
+      // Collect callers of `root` PLUS any paired C/C++ declaration/definition
+      // linked via a `defines` bridge so callers attached to a header prototype
+      // are never hidden when the definition is shown (or vice versa).
+      const targetIds = new Set<string>([root.id]);
+      if (root.language === 'c' || root.language === 'cpp') {
+        try {
+          for (const e of cg.getOutgoingEdges(root.id)) {
+            if (e.kind === 'defines' && DECL_DEF_PASSES.has(String(e.metadata?.synthesizedBy ?? ''))) {
+              targetIds.add(e.target);
+            }
+          }
+          for (const e of cg.getIncomingEdges(root.id)) {
+            if (e.kind === 'defines' && DECL_DEF_PASSES.has(String(e.metadata?.synthesizedBy ?? ''))) {
+              targetIds.add(e.source);
+            }
+          }
+        } catch { /* ignore adjacency lookup failures */ }
+      }
 
       const seen = new Set<string>();
       const uniq: Node[] = [];
-      for (const c of callers) {
-        if (c?.node && !seen.has(c.node.id)) { seen.add(c.node.id); uniq.push(c.node); }
+      for (const tid of targetIds) {
+        let callers: Array<{ node: Node }> = [];
+        try { callers = cg.getCallers(tid) as Array<{ node: Node }>; } catch { /* skip */ }
+        for (const c of callers) {
+          if (c?.node && !targetIds.has(c.node.id) && !seen.has(c.node.id)) {
+            seen.add(c.node.id);
+            uniq.push(c.node);
+          }
+        }
       }
       if (uniq.length === 0) continue; // no blast radius → nothing to flag
 
@@ -5919,6 +5979,10 @@ export class ToolHandler {
           // — a static edge over the same pair hides the synthesized one from getCallers.
           for (const edge of [...cg.getIncomingEdges(n.id), ...cg.getOutgoingEdges(n.id)]) {
             if (edge.provenance !== 'heuristic') continue;
+            // C/C++ declaration↔definition bridges (`defines`) are structural
+            // identity links, NOT runtime dynamic dispatch — never let them
+            // crowd out real `cpp-override` or `fn-pointer-dispatch` links.
+            if (edge.kind === 'defines') continue;
             const otherId = edge.source === n.id ? edge.target : edge.source;
             const key = `${edge.source}>${edge.target}`;
             if (otherId === n.id || seen.has(key)) continue;
