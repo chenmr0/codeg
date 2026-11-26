@@ -571,6 +571,148 @@ export function cppTemplateParameters(node: Node, context: ResolutionContext): R
   return templateParametersAround(node, context);
 }
 
+/** One parameter of a C++ `template <…>` head, in order: an unnamed one holds its place. */
+export interface CppTemplateParameter {
+  name: string | null;
+  pack: boolean;
+  fallback: string | null;
+}
+
+const MAX_TEMPLATE_HEADER = 1000;
+const ONLY_SPECIFIERS = /^(?:\s*(?:\[\[[^\]]*\]\]|(?:static|inline|constexpr|consteval|virtual|explicit|friend|extern)\b|[A-Z][A-Z0-9]*_[A-Z0-9_]*\b(?:\s*\([^()]*\))?))*\s*$/;
+
+function addTemplateParameter(item: string, names: Set<string>): void {
+  const declared = stripCppTemplateArguments(item).split('=')[0]!;
+  const name = /([A-Za-z_]\w*)\s*$/.exec(declared)?.[1];
+  if (name && name !== 'typename' && name !== 'class') names.add(name);
+}
+
+function templateHeaderEnd(text: string, open: number): number {
+  let depth = 0;
+  let parens = 0;
+  for (let i = open; i < text.length && i < open + MAX_TEMPLATE_HEADER; i++) {
+    const c = text[i]!;
+    if (c === '(' || c === '[') parens++;
+    else if (c === ')' || c === ']') parens = Math.max(0, parens - 1);
+    else if (parens > 0) continue;
+    else if (c === '<') depth++;
+    else if (c === '>') {
+      if (--depth === 0) return i;
+    } else if (c === ';' || c === '{' || c === '}') return -1;
+  }
+  return -1;
+}
+
+function typedefDeclarators(text: string, from: number): string {
+  let depth = 0;
+  let start = from;
+  for (let i = from; i < text.length && i < from + 4 * MAX_TEMPLATE_HEADER; i++) {
+    const c = text[i]!;
+    if (c === '{') depth++;
+    else if (c === '}') {
+      if (--depth < 0) return '';
+      if (depth === 0) start = i + 1;
+    } else if (c === ';' && depth === 0) return text.slice(start, i);
+  }
+  return '';
+}
+
+export function cppTypeNamesDeclared(text: string): Set<string> {
+  const names = new Set<string>();
+  for (const m of text.matchAll(/\btemplate\s*</g)) {
+    const open = m.index! + m[0].length - 1;
+    const close = templateHeaderEnd(text, open);
+    if (close > open) for (const item of splitTopLevel(text.slice(open + 1, close))) addTemplateParameter(item, names);
+  }
+  for (const m of text.matchAll(/\busing\s+([A-Za-z_]\w*)\s*(?:\[\[[^\]]*\]\]\s*)?=(?!=)/g)) names.add(m[1]!);
+  for (const m of text.matchAll(/\btypedef\b/g)) {
+    for (const declarator of splitTopLevel(typedefDeclarators(text, m.index! + m[0].length))) {
+      const name = /\(\s*(?:[A-Za-z_]\w*\s*::\s*)*[*&^]+\s*(?:const\s+)?([A-Za-z_]\w*)\s*\)/.exec(declarator)?.[1] ??
+        /([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*$/.exec(declarator.replace(/\([^()]*\)\s*(?:const\s*)?$/, ''))?.[1];
+      if (name) names.add(name);
+    }
+  }
+  return names;
+}
+
+function templateParameter(item: string): CppTemplateParameter {
+  const declared = stripCppTemplateArguments(item);
+  const at = declared.indexOf('=');
+  const name = /([A-Za-z_]\w*)\s*$/.exec(at < 0 ? declared : declared.slice(0, at))?.[1];
+  const eq = item.indexOf('=');
+  return {
+    name: name && name !== 'typename' && name !== 'class' ? name : null,
+    pack: declared.includes('...'),
+    fallback: at < 0 || eq < 0 ? null : item.slice(eq + 1).trim(),
+  };
+}
+
+export function cppTemplateParametersIn(inner: string): CppTemplateParameter[] {
+  return inner.trim() ? splitTopLevel(inner).map(templateParameter) : [];
+}
+
+export function cppTemplateHeads(node: Node, context: ResolutionContext): CppTemplateParameter[][] {
+  const lines = linesOf(node.filePath, context);
+  if (!lines) return [];
+  const before = [
+    ...lines.slice(Math.max(0, node.startLine - 13), node.startLine - 1),
+    (lines[node.startLine - 1] ?? '').slice(0, node.startColumn),
+  ].join('\n');
+  const heads: CppTemplateParameter[][] = [];
+  const starts = [...before.matchAll(/\btemplate\s*</g)];
+  let end = before.length;
+  for (let i = starts.length - 1; i >= 0; i--) {
+    const open = starts[i]!.index! + starts[i]![0].length - 1;
+    const close = templateHeaderEnd(before, open);
+    if (close < 0 || !ONLY_SPECIFIERS.test(before.slice(close + 1, end))) break;
+    const inner = before.slice(open + 1, close);
+    heads.unshift(cppTemplateParametersIn(inner));
+    end = starts[i]!.index!;
+  }
+  return heads;
+}
+
+export function cppAliasWrittenAt(
+  name: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+): { text: string; alias?: Node } | undefined {
+  const caller = context.getNodeById?.(ref.fromNodeId);
+  const local = localAliasedType(name, caller, ref, context);
+  if (local !== undefined) return local === null ? undefined : { text: local };
+  const found = lookupUnqualified(name, false, scopesWithin(callerScope(caller)), ref, context);
+  if (!found || typeof found !== 'object' || !('alias' in found)) return undefined;
+  const text = declarationText(found.alias, context);
+  const written = text ? aliasedTypeIn(text, found.alias.name) : null;
+  return written ? { text: written, alias: found.alias } : undefined;
+}
+
+export type CppNamedType = CppNamedClass | { enums: Node[] };
+
+export function cppTypeNamed(
+  written: string,
+  scopes: readonly string[],
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  visible?: Visible,
+): CppNamedType {
+  const name = cppTypeName(written);
+  if (!name) return null;
+  const lookup = lookupSegments({ ...name, templated: name.names.map(() => true) }, scopes, ref, context, visible);
+  const { found, next } = lookup;
+  if (found && typeof found === 'object' && 'alias' in found && next === name.names.length) return found;
+  if (found === 'other' && next === name.names.length) {
+    const qualified = scopes
+      .map((s) => (s ? `${s}::${name.names.join('::')}` : name.names.join('::')))
+      .find((q) => context.getNodesByQualifiedName(q).some((n) => isCFamily(n) && n.kind === 'enum' && (!visible || visible(n))));
+    if (qualified) {
+      const enums = context.getNodesByQualifiedName(qualified).filter((n) => isCFamily(n) && n.kind === 'enum' && (!visible || visible(n)));
+      if (enums.length > 0) return { enums };
+    }
+  }
+  return cppClassNamed(written, scopes, ref, context, visible);
+}
+
 function lookupSegments(
   name: TypeName,
   scopes: readonly string[],

@@ -9,7 +9,7 @@ import { SqliteDatabase } from './sqlite-adapter';
 /**
  * Current schema version
  */
-export const CURRENT_SCHEMA_VERSION = 9;
+export const CURRENT_SCHEMA_VERSION = 10;
 
 /**
  * Migration definition
@@ -145,6 +145,19 @@ const migrations: Migration[] = [
         WHEN OLD.kind IS NOT NEW.kind OR OLD.name IS NOT NEW.name OR OLD.signature IS NOT NEW.signature BEGIN
           DELETE FROM project_metadata WHERE key = 'resolution:cpp-macro-evidence-clean-v1';
         END;
+      `);
+    },
+  },
+  {
+    version: 10,
+    description: 'Persist name_segment_vocab at index/sync time to eliminate cold-start Explore scans',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS name_segment_vocab (
+          segment TEXT NOT NULL,
+          name TEXT NOT NULL,
+          PRIMARY KEY (segment, name)
+        ) WITHOUT ROWID;
       `);
     },
   },

@@ -20,6 +20,11 @@ export function createExploreGraphApi(projectRoot: string, queries: QueryBuilder
     },
     getStats: () => queries.getStats(),
     getUnseenNames: names => queries.getUnseenNames(names),
+    getChildren: id => queries.getChildren(id),
+    getUnlinkedReferencesNamed: (name, limit = 50) =>
+      queries.getFailedReferencesByTail(name, ['imports', 'exports'], limit),
+    getUnlinkedReferencesWritten: (names, limit = 200) =>
+      queries.getFailedReferencesByNames(names, limit),
     findNamedCopybooks: query => findNamedCopybooks(queries, query),
     getNode: id => queries.getNodeById(id),
     getNodesByIds: ids => queries.getNodesByIds(ids),

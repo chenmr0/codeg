@@ -40,6 +40,7 @@ import {
   matchesSymbol,
 } from '../search/symbol-match';
 import { isGeneratedFile } from '../extraction/generated-detection';
+import { splitIdentifierSegments } from '../upstream-explore/search/identifier-segments';
 
 /**
  * Path-only heuristic for files that should not be candidates for
@@ -3607,6 +3608,174 @@ WHERE e.kind = 'imports'
     })();
   }
 
+  // ===========================================================================
+  // C++ Template Instantiation Synthesis Queries
+  // ===========================================================================
+
+  /** File-to-file `#include` edges for C/C++ visibility checks. */
+  getCppIncludeEdges(): Array<{ source: string; target: string }> {
+    return this.db
+      .prepare(
+        `SELECT s.file_path AS source, t.file_path AS target
+         FROM edges e
+         JOIN nodes s ON s.id = e.source
+         JOIN nodes t ON t.id = e.target
+         WHERE e.kind = 'imports' AND s.kind = 'file' AND t.kind = 'file'
+           AND s.language IN ('c', 'cpp')`
+      )
+      .all() as Array<{ source: string; target: string }>;
+  }
+
+  /**
+   * Failed C++ references (`calls` / `instantiates` / `function_ref`) in `files`,
+   * read chunked through `idx_unresolved_file_path` so non-template files are skipped.
+   */
+  *iterateFailedCppTypeReferences(files: readonly string[]): IterableIterator<UnresolvedReference> {
+    if (files.length === 0) return;
+    for (let i = 0; i < files.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = files.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM unresolved_refs INDEXED BY idx_unresolved_file_path
+           WHERE file_path IN (${placeholders})
+             AND status = 'failed'
+             AND language = 'cpp'
+             AND reference_kind IN ('calls', 'instantiates', 'function_ref')`
+        )
+        .all(...chunk) as UnresolvedRefRow[];
+      for (const row of rows) {
+        yield {
+          rowId: row.id,
+          fromNodeId: row.from_node_id,
+          referenceName: row.reference_name,
+          referenceKind: row.reference_kind as EdgeKind,
+          line: row.line,
+          column: row.col,
+          candidates: row.candidates ? safeJsonParse(row.candidates, undefined) : undefined,
+          filePath: row.file_path,
+          language: row.language as Language,
+        };
+      }
+    }
+  }
+
+  // ===========================================================================
+  // Persistent Name-Segment Vocabulary (Explore cold-start elimination)
+  // ===========================================================================
+
+  hasPersistentNameSegmentVocab(): boolean {
+    return (
+      this.db
+        .prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'name_segment_vocab'")
+        .get() !== undefined
+    );
+  }
+
+  isNameSegmentVocabEmpty(): boolean {
+    if (!this.hasPersistentNameSegmentVocab()) return true;
+    return this.db.prepare('SELECT 1 FROM main.name_segment_vocab LIMIT 1').get() === undefined;
+  }
+
+  private insertPersistentNameSegments(names: Iterable<string>): number {
+    const insertRows = (batch: Array<[string, string]>): void => {
+      if (batch.length === 0) return;
+      const CHUNK = 450; // 900 bind params < SQLite's 999 limit
+      for (let i = 0; i < batch.length; i += CHUNK) {
+        const slice = batch.slice(i, i + CHUNK);
+        const placeholders = slice.map(() => '(?,?)').join(',');
+        const params: string[] = [];
+        for (const [seg, name] of slice) {
+          params.push(seg, name);
+        }
+        this.db
+          .prepare(`INSERT OR IGNORE INTO main.name_segment_vocab (segment, name) VALUES ${placeholders}`)
+          .run(...params);
+      }
+    };
+
+    const rows: Array<[string, string]> = [];
+    let totalPairs = 0;
+    const seenNames = new Set<string>();
+    for (const name of names) {
+      if (!name || seenNames.has(name)) continue;
+      seenNames.add(name);
+      for (const seg of splitIdentifierSegments(name)) {
+        rows.push([seg, name]);
+        totalPairs++;
+        if (rows.length >= 4500) {
+          insertRows(rows);
+          rows.length = 0;
+        }
+      }
+    }
+    if (rows.length > 0) insertRows(rows);
+    return totalPairs;
+  }
+
+  /**
+   * Rebuild the persistent `main.name_segment_vocab` table from `nodes`.
+   * Uses keyset pagination over `idx_nodes_name` (BINARY collation) so no
+   * temporary DISTINCT/ORDER BY B-tree is needed and NUL/encoding are preserved.
+   */
+  rebuildNameSegmentVocab(pageSize = 4000): number {
+    if (!this.hasPersistentNameSegmentVocab()) return 0;
+    const firstStmt = this.db.prepare(
+      "SELECT CAST(name AS BLOB) AS name_bytes FROM (SELECT DISTINCT name COLLATE BINARY AS name FROM nodes WHERE kind NOT IN ('file', 'import') ORDER BY name COLLATE BINARY LIMIT ?)"
+    );
+    const nextStmt = this.db.prepare(
+      "SELECT CAST(name AS BLOB) AS name_bytes FROM (SELECT DISTINCT name COLLATE BINARY AS name FROM nodes WHERE kind NOT IN ('file', 'import') AND name COLLATE BINARY > ? ORDER BY name COLLATE BINARY LIMIT ?)"
+    );
+    const encoding = this.db.pragma('encoding', { simple: true }) as string;
+    const decoder = new TextDecoder(encoding, { fatal: true, ignoreBOM: true });
+
+    let totalPairs = 0;
+    this.db.transaction(() => {
+      this.db.exec('DELETE FROM main.name_segment_vocab');
+      let after: string | undefined;
+      for (;;) {
+        const rawRows = (after === undefined
+          ? firstStmt.all(pageSize)
+          : nextStmt.all(after, pageSize)) as Array<{ name_bytes: Uint8Array }>;
+        if (rawRows.length === 0) break;
+        const pageNames = rawRows.map((row) => decoder.decode(row.name_bytes));
+        const next = pageNames[pageNames.length - 1]!;
+        if (next === after) {
+          throw new Error('Name segment vocabulary cursor did not advance');
+        }
+        totalPairs += this.insertPersistentNameSegments(pageNames);
+        after = next;
+      }
+    })();
+    return totalPairs;
+  }
+
+  /**
+   * Incrementally add identifier segments for symbols in `filePaths` into
+   * `main.name_segment_vocab` (used by small incremental syncs to avoid a full scan).
+   */
+  insertNameSegmentsForFiles(filePaths: readonly string[]): number {
+    if (!this.hasPersistentNameSegmentVocab() || filePaths.length === 0) return 0;
+    const uniqueFiles = [...new Set(filePaths)];
+    const names = new Set<string>();
+    for (let i = 0; i < uniqueFiles.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = uniqueFiles.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT DISTINCT name FROM nodes WHERE file_path IN (${placeholders}) AND kind NOT IN ('file', 'import')`
+        )
+        .all(...chunk) as Array<{ name: string }>;
+      for (const row of rows) names.add(row.name);
+    }
+    if (names.size === 0) return 0;
+    let added = 0;
+    this.db.transaction(() => {
+      added = this.insertPersistentNameSegments(names);
+    })();
+    return added;
+  }
+
   /**
    * Clear all data from the database
    */
@@ -3617,6 +3786,9 @@ WHERE e.kind = 'imports'
       this.db.exec('DELETE FROM edges');
       this.db.exec('DELETE FROM nodes');
       this.db.exec('DELETE FROM files');
+      if (this.hasPersistentNameSegmentVocab()) {
+        this.db.exec('DELETE FROM main.name_segment_vocab');
+      }
       this.db.exec("DELETE FROM project_metadata WHERE key GLOB 'sync-retry:*'");
       this.db.exec("DELETE FROM project_metadata WHERE key GLOB 'resolution-deferred:*' OR key = 'index_conformance_pending'");
     })();

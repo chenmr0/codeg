@@ -23,6 +23,12 @@ import { EXPLORE_DEDUP, dedupeRange, exploreDedupEnabled, fileFingerprint, forma
 import { indexedHashInput } from '../file-limits';
 import { CppTargetIdentity, cppIdentityRankingView } from './cpp-target-identity';
 import { CppSignatureTypeEvidence } from './cpp-signature-evidence';
+import {
+  oneSymbolDefinitions,
+  oneSymbolQueryName,
+  renderOneSymbolAnswer,
+  type OneSymbolAnswer,
+} from './explore-one-symbol';
 
 
 
@@ -1935,6 +1941,16 @@ export class ToolHandler {
         if (!pinnedFiles.includes(file.filePath)) pinnedFiles = [...pinnedFiles, file.filePath];
       }
     }
+
+    // A query that names ONE symbol — "what is X", "who calls X", "what breaks
+    // if X changes" — gets its definition and every line that depends on it,
+    // sized to the symbol rather than to the budget (#3407). A query that pins
+    // a file, a line or a copybook keeps the general path, which owns those.
+    if (pinnedFiles.length === 0 && unresolvedPathSpans.length === 0 && lineAnchors.length === 0) {
+      const oneSymbol = this.exploreOneSymbol(cg, matchQuery, query, projectRoot, budget, maxFiles, indexedFileCount);
+      if (oneSymbol) return oneSymbol;
+    }
+
     // A same-named file the span did not pin is named in the summary line, so
     // an agent that did mean it sees where it went instead of a silent drop.
     const setAsideNote = setAsideMatches.map((s) => {
@@ -6248,6 +6264,100 @@ export class ToolHandler {
     return stale;
   }
 
+
+  /**
+   * explore for a query that names one symbol (#3407; see `explore-one-symbol.ts`).
+   * Null hands the query to the general path. `CODEGRAPH_EXPLORE_ONE_SYMBOL=0` turns it off.
+   */
+  private exploreOneSymbol(
+    cg: CodeGraph,
+    matchQuery: string,
+    query: string,
+    projectRoot: string,
+    budget: ExploreOutputBudget,
+    maxFiles: number,
+    indexedFileCount: number,
+  ): ToolResult | null {
+    if (process.env.CODEGRAPH_EXPLORE_ONE_SYMBOL === '0') return null;
+    const name = oneSymbolQueryName(matchQuery);
+    if (!name) return null;
+    let defs: Node[] | null;
+    try {
+      defs = oneSymbolDefinitions(cg, name);
+    } catch {
+      return null;
+    }
+    if (!defs) return null;
+
+    const read = new Map<string, { content: string; lines: string[] } | null>();
+    const readFile = (filePath: string) => {
+      const held = read.get(filePath);
+      if (held !== undefined) return held;
+      let entry: { content: string; lines: string[] } | null = null;
+      try {
+        const verified = cg.getVerifiedSource?.(filePath);
+        if (verified !== undefined) {
+          entry = { content: verified, lines: verified.split(/\r?\n/) };
+        } else {
+          const abs = validatePathWithinRoot(projectRoot, filePath);
+          if (abs && existsSync(abs)) {
+            const content = readFileSync(abs, 'utf-8');
+            if (!this.isFileStaleOnDisk(cg, filePath, content)) {
+              entry = { content, lines: content.split(/\r?\n/) };
+            }
+          }
+        }
+      } catch {
+        entry = null;
+      }
+      read.set(filePath, entry);
+      return entry;
+    };
+
+    const rel = (p: string) => p.replace(/\\/g, '/');
+    const isTest = (node: Node) => isTestFile(rel(node.filePath));
+    const exploreTool = this.toolName('explore');
+    let answer: OneSymbolAnswer | null;
+    try {
+      answer = renderOneSymbolAnswer({
+        cg,
+        maxChars: budget.maxOutputChars,
+        bodyChars: Math.max(budget.maxCharsPerFile, Math.floor(budget.maxOutputChars / 2)),
+        readLines: (filePath) => readFile(filePath)?.lines ?? null,
+        isTest,
+        synthNote: (edge) => this.synthEdgeNote(edge),
+        elidedNote: (fp, sym, from, to) => elidedBodyNote(fp, sym, from, to, exploreTool),
+        testsThroughCallers: (dependents) => this.indirectTestNote(cg, dependents, rel).replace(/^;\s*/, ''),
+        nodeServed: this.isToolServed('node'),
+        exploreToolName: exploreTool,
+        nodeToolName: this.toolName('node'),
+      }, name, defs);
+    } catch {
+      return null;
+    }
+    if (!answer) return null;
+    ExploreDiagnostics.start(query, projectRoot, budget, maxFiles, indexedFileCount)
+      ?.finish(answer.text, answer.text.length, budget.maxOutputChars, answer.files.length);
+
+    const result = this.answerResult(cg, answer.text, answer.files);
+    const files: ExploreFileEmission[] = answer.shown.map((s) => {
+      const content = readFile(s.filePath)?.content;
+      return {
+        path: s.filePath,
+        ranges: [{ start: s.start, end: s.end }],
+        bytes: s.chars,
+        fingerprint: content === undefined ? undefined : fileFingerprint(content),
+      };
+    });
+    result[EXPLORE_EMISSION_KEY] = {
+      projectRoot,
+      query,
+      files,
+      sourceBytes: files.reduce((sum, f) => sum + f.bytes, 0),
+      responseBytes: answer.text.length,
+    };
+    return result;
+  }
 
   private answerResult(cg: CodeGraph, text: string, paths: Iterable<string>): ToolResult {
     const result = this.textResult(text);

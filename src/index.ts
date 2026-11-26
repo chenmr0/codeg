@@ -1113,6 +1113,10 @@ export class CodeGraph {
 
           }
 
+          if (result.success && (result.filesIndexed > 0 || scopeChanged || extractionChanged || semanticChanged || this.queries.isNameSegmentVocabEmpty())) {
+            this.queries.rebuildNameSegmentVocab();
+          }
+
           if (walValve) await walValve.foldNow();
           if (result.success && resolutionDiagnostics.length === 0 &&
               !options.signal?.aborted) this.publishRelationshipsReady();
@@ -1289,6 +1293,10 @@ export class CodeGraph {
         if (this.needsLanguageScopeReconciliation()) return this.indexAllLocked({}, true);
         const ownership = !this.portableBound && this.db.getBackend() === 'node-sqlite' ? beginSourceWrite(this.db.getDb()) : null;
         const result = await this.orchestrator.indexFiles(filePaths);
+        if (result.success) {
+          if (this.queries.isNameSegmentVocabEmpty()) this.queries.rebuildNameSegmentVocab();
+          else if (filePaths.length > 0) this.queries.insertNameSegmentsForFiles(filePaths);
+        }
         if (result.success && this.queries.getMetadata('indexed_language_scope') !== getLanguageScopeKey()) {
           this.queries.setMetadata('indexed_language_scope', getLanguageScopeKey());
         }
@@ -2113,6 +2121,25 @@ export class CodeGraph {
             throw error;
           }
         }
+        // Refresh persistent name_segment_vocab so read-only Explore never needs
+        // a cold-start TEMP scan. Small edits append only changed files; deletions,
+        // large batches, or an unpopulated v10 table trigger a full rebuild.
+        if (
+          result.complete !== false &&
+          (hasSuccessfulChangedFiles || result.filesRemoved > 0 || scopeChanged || reextract || this.queries.isNameSegmentVocabEmpty())
+        ) {
+          const changed = result.changedFilePaths ?? [];
+          const shouldFullRebuild =
+            result.filesRemoved > 0 ||
+            scopeChanged ||
+            reextract ||
+            this.queries.isNameSegmentVocabEmpty() ||
+            changed.length > 200 ||
+            this.queries.getNodeAndEdgeCount().nodes < 20_000;
+          if (shouldFullRebuild) this.queries.rebuildNameSegmentVocab();
+          else if (changed.length > 0) this.queries.insertNameSegmentsForFiles(changed);
+        }
+
         // Synthesis/conformance may append more edges after the final reference
         // batch. Fold them before certifying success, outside best-effort catches.
         if (walValve) await walValve.foldNow();

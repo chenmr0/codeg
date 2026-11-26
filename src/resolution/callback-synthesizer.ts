@@ -29,6 +29,7 @@ import { isLanguageEnabled } from '../extraction/language-scope';
 import { memoryBudgetBytes } from './memory-budget';
 import { stripCommentsForRegex } from './strip-comments';
 import { cFnPointerDispatchEdges } from './c-fnptr-synthesizer';
+import { cppTemplateArgumentEdges } from './cpp-template-instantiations';
 import { cppSpecializationArguments } from './cpp-templates';
 import {
   cppCallableOwnersMatch,
@@ -2272,7 +2273,7 @@ export async function synthesizeCallbackEdges(
     queries.deleteSynthesizedEdges([
       'callback', 'closure-collection', 'event-emitter', 'react-render',
       'flutter-build', 'cpp-override', 'cpp-decl-def', 'c-decl-def',
-      'c-cpp-var-decl-def', 'go-implements', 'kotlin-expect-actual',
+      'c-cpp-var-decl-def', 'cpp-template-argument', 'go-implements', 'kotlin-expect-actual',
       'interface-impl', 'go-grpc-stub-impl', 'jsx-render', 'vue-handler',
       'rn-event-channel', 'expo-cross-platform', 'rn-cross-platform',
       'fabric-native-impl', 'mybatis-java-xml', 'gin-middleware-chain',
@@ -2330,6 +2331,7 @@ export async function synthesizeCallbackEdges(
     { name: 'pascalEdges', enabled: isLanguageEnabled('pascal'), run: () => pascalFormEdges(ctx) },
     { name: 'flutterEdges', enabled: has('dart'), run: () => flutterBuildEdges(queries, ctx) },
     { name: 'cppEdges', enabled: has('cpp'), run: () => cppOverrideEdges(queries, undefined, ctx) },
+    { name: 'cppTemplateArgs', enabled: has('cpp'), run: () => cppTemplateArgumentEdges(queries, ctx, yieldToEventLoop) },
     { name: 'cppDeclDef', enabled: has('cpp'), run: () => cppDeclDefEdges(queries) },
     { name: 'cDeclDef', enabled: has('c'), run: () => cDeclDefEdges(queries) },
     { name: 'varDeclDef', enabled: has('c', 'cpp'), run: () => cCppVarDeclDefEdges(queries) },

@@ -3829,6 +3829,89 @@ export class QueryBuilder {
   }
 
   /**
+   * Direct children contained by a node (via outgoing `contains` edges).
+   */
+  getChildren(nodeId: string): Node[] {
+    const edges = this.getOutgoingEdges(nodeId, ['contains']);
+    if (edges.length === 0) return [];
+    const byId = this.getNodesByIds(edges.map((e) => e.target));
+    const out: Node[] = [];
+    for (const e of edges) {
+      const child = byId.get(e.target);
+      if (child) out.push(child);
+    }
+    return out;
+  }
+
+  /**
+   * Failed unresolved references whose final identifier segment is `tail`,
+   * excluding `excludeKinds`. Uses `idx_unresolved_failed_tail`.
+   */
+  getFailedReferencesByTail(
+    tail: string,
+    excludeKinds: readonly string[],
+    limit: number,
+  ): { refs: UnresolvedReference[]; total: number } {
+    if (!tail) return { refs: [], total: 0 };
+    const kindFilter = excludeKinds.length > 0
+      ? ` AND reference_kind NOT IN (${excludeKinds.map(() => '?').join(',')})`
+      : '';
+    const where = `WHERE status = 'failed' AND name_tail = ?${kindFilter}`;
+    const total = (this.db
+      .prepare(`SELECT COUNT(*) AS n FROM unresolved_refs ${where}`)
+      .get(tail, ...excludeKinds) as { n: number }).n;
+    if (total === 0 || limit <= 0) return { refs: [], total };
+    const rows = this.db
+      .prepare(`SELECT * FROM unresolved_refs ${where} ORDER BY file_path, line, col LIMIT ?`)
+      .all(tail, ...excludeKinds, limit) as UnresolvedRefRow[];
+    return {
+      total,
+      refs: rows.map((row) => ({
+        fromNodeId: row.from_node_id,
+        referenceName: row.reference_name,
+        referenceKind: row.reference_kind as EdgeKind,
+        line: row.line,
+        column: row.col,
+        filePath: row.file_path,
+        language: row.language as Language,
+        rowId: row.id,
+      })),
+    };
+  }
+
+  /**
+   * Failed unresolved references written exactly as one of `names`.
+   * Uses `idx_unresolved_name`.
+   */
+  getFailedReferencesByNames(names: readonly string[], limit: number): UnresolvedReference[] {
+    const unique = [...new Set(names)].filter((n) => n.length > 0);
+    if (unique.length === 0 || limit <= 0) return [];
+    const rows: UnresolvedRefRow[] = [];
+    for (let i = 0; i < unique.length && rows.length < limit; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = unique.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      rows.push(
+        ...(this.db
+          .prepare(
+            `SELECT * FROM unresolved_refs WHERE reference_name IN (${placeholders}) AND status = 'failed'
+              ORDER BY file_path, line, col LIMIT ?`
+          )
+          .all(...chunk, limit - rows.length) as UnresolvedRefRow[]),
+      );
+    }
+    return rows.map((row) => ({
+      fromNodeId: row.from_node_id,
+      referenceName: row.reference_name,
+      referenceKind: row.reference_kind as EdgeKind,
+      line: row.line,
+      column: row.col,
+      filePath: row.file_path,
+      language: row.language as Language,
+      rowId: row.id,
+    }));
+  }
+
+  /**
    * Get unresolved references by name (for resolution)
    */
   getUnresolvedByName(name: string): UnresolvedReference[] {

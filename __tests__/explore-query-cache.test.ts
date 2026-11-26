@@ -138,6 +138,7 @@ describe('Explore query caches with request-local source verification', () => {
     api.getNode(node.id); expect(counts.nodePreparations).toBe(1);
     first.db.exec('ALTER TABLE nodes ADD COLUMN cache_fixture_marker TEXT');
     api.getNode(node.id); expect(counts.nodePreparations).toBe(2);
+    first.db.exec('DROP TABLE IF EXISTS main.name_segment_vocab');
     await api.findRelevantContext('loadOrder saveOrder');
     first.db.exec('DROP TABLE temp.name_segment_vocab');
     await api.findRelevantContext('loadOrder saveOrder');

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -13,6 +13,9 @@ import type { ExploreDiagnosticReport } from '../src/upstream-explore/mcp/explor
 
 const roots: string[] = [];
 const opened: CodeGraph[] = [];
+beforeEach(() => {
+  vi.stubEnv('CODEGRAPH_EXPLORE_ONE_SYMBOL', '0');
+});
 afterEach(async () => {
   for (const cg of opened.splice(0)) {
     await cg.whenIdle();

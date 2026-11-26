@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -14,6 +14,9 @@ const data = (name: string, extra: Partial<Node> = {}): Node => ({
   filePath: 'metric.h', startLine: 1, endLine: 1, startColumn: 0, endColumn: 0, updatedAt: 0, ...extra,
 });
 const roots: string[] = [], graphs: CodeGraph[] = [];
+beforeEach(() => {
+  vi.stubEnv('CODEGRAPH_EXPLORE_ONE_SYMBOL', '0');
+});
 afterEach(async () => {
   for (const graph of graphs.splice(0)) { await graph.whenIdle(); graph.close(); await graph.whenIdle(); }
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });

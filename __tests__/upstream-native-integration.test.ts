@@ -67,8 +67,8 @@ describe('official Explore hosted on the native graph', () => {
     const found = await api.findRelevantContext('state machine');
     expect([...found.nodes.values()].some(n => n.name === 'OrderStateMachine')).toBe(true);
     const db = reader.getExploreQueryConnection();
-    expect(db.prepare("SELECT name FROM main.sqlite_master WHERE name='name_segment_vocab'").get()).toBeUndefined();
-    expect(db.prepare("SELECT name FROM temp.sqlite_master WHERE name='name_segment_vocab'").get()).toBeTruthy();
+    expect(db.prepare("SELECT name FROM main.sqlite_master WHERE name='name_segment_vocab'").get()).toBeTruthy();
+    expect(db.prepare("SELECT name FROM temp.sqlite_master WHERE name='name_segment_vocab'").get()).toBeUndefined();
     reader.close(); opened.splice(opened.indexOf(reader), 1);
     expect(hash()).toBe(before);
   });

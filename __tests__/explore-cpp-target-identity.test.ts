@@ -223,6 +223,7 @@ describe('Explore consumes C++ identity through ranking and explicit targets', (
     const edgesBefore = allNodes.flatMap(n => graph.getIncomingEdges(n.id));
     const sidecar = path.join(root, 'diagnostics.jsonl');
     vi.stubEnv('CODEGRAPH_EXPLORE_DEBUG', sidecar);
+    vi.stubEnv('CODEGRAPH_EXPLORE_ONE_SYMBOL', '0');
     const handler = new ToolHandler(cg);
     handlers.push(handler);
     const response = await handler.execute('explore', { query: 'app::Worker::run', maxFiles: 2 });

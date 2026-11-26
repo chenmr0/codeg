@@ -50,6 +50,8 @@ function fixture() {
   const cg = native ? CodeGraph.openPortableRaw(root, path.join(root, '.codegraph-wx', 'codegraph.db'), false) : initialized;
   graphs.push(cg);
   const db = cg.getExploreQueryConnection();
+  // Simulate a pre-v10 legacy database so this suite exercises the TEMP vocabulary fallback.
+  db.exec('DROP TABLE IF EXISTS main.name_segment_vocab');
   const api = createUpstreamExploreGraph(cg);
   // A real segment lookup exercises preparation through the public adapter.
   const build = () => api.getSegmentMatches(['order', 'store'], 1);

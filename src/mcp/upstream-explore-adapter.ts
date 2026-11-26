@@ -117,11 +117,33 @@ function vocabularyStamp(db: SqliteDatabase): { mainVersion: string; value: stri
   return { mainVersion: `${dataVersion}:${schemaVersion}`, value: `${dataVersion}:${changes}:${schemaVersion}:${tempSchemaVersion}` };
 }
 
-/** TEMP vocabulary avoids upgrading/mutating a native index from a read tool.
+/** True when the persistent `main.name_segment_vocab` is populated and not shadowed
+ * by a connection-local `temp.name_segment_vocab`. Allows read-only Explore to
+ * skip the cold-start full-graph TEMP scan on v10+ databases while preserving
+ * transparent TEMP fallback on pre-v10 or empty-vocab databases. */
+function hasPopulatedPersistentVocab(db: SqliteDatabase): boolean {
+  const hasTemp = db
+    .prepare("SELECT 1 FROM temp.sqlite_master WHERE type = 'table' AND name = 'name_segment_vocab'")
+    .get();
+  if (hasTemp) return false;
+  const hasMain = db
+    .prepare("SELECT 1 FROM main.sqlite_master WHERE type = 'table' AND name = 'name_segment_vocab'")
+    .get();
+  if (!hasMain) return false;
+  if (db.prepare('SELECT 1 FROM main.name_segment_vocab LIMIT 1').get()) return true;
+  return db.prepare("SELECT 1 FROM nodes WHERE kind NOT IN ('file', 'import') LIMIT 1").get() === undefined;
+}
+
+/** Use the persistent index-time vocabulary when populated; otherwise build a
+ * connection-local TEMP vocabulary without mutating a legacy/read-only DB.
  * Rebuild on either same-connection writes or another connection's commit. */
 function ensureVocabulary(db: SqliteDatabase, queries: QueryBuilder): void {
   const current = vocabularyStamp(db);
   if (db.inTransaction === false && vocabStamps.get(db) === current.value) return;
+  if (hasPopulatedPersistentVocab(db)) {
+    if (db.inTransaction === false) vocabStamps.set(db, current.value);
+    return;
+  }
   vocabStamps.delete(db);
   let before = current;
   for (let attempt = 0; attempt < 2; attempt++) {

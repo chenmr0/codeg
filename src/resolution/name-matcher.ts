@@ -1158,7 +1158,74 @@ function inferCppReceiverRawType(
     }
   }
 
+  // Enclosing class (and base-class) data member fallback: catches inherited
+  // fields like `ObMPBase::gctx_` or `m_slot` whose declaration lives in a base
+  // header rather than the caller's same-stem header.
+  if (depth < 3) {
+    const caller = context.getNodeById?.(ref.fromNodeId);
+    if (caller && (caller.kind === 'method' || caller.kind === 'function') && caller.qualifiedName.includes('::')) {
+      const callerClass = stripCppTemplateArguments(
+        caller.qualifiedName.slice(0, caller.qualifiedName.lastIndexOf('::')),
+      );
+      if (callerClass) {
+        const fieldRaw = lookupCppFieldRawType(callerClass, receiverName, ref, context);
+        if (fieldRaw) return fieldRaw;
+      }
+    }
+
+    // Object-like singleton macro fallback (`#define GCTX (::ns::ObGlobalContext::get_instance())`):
+    // only for ALL-CAPS identifiers without macro parameters.
+    if (ref.language === 'cpp' && /^[A-Z][A-Z0-9_]{1,}$/.test(receiverName)) {
+      const macroType = resolveCppSingletonMacroType(receiverName, ref, context, depth);
+      if (macroType) return macroType;
+    }
+  }
+
   return null;
+}
+
+/**
+ * Resolve an object-like C++ singleton/accessor macro such as
+ * `#define GCTX (::oceanbase::share::ObGlobalContext::get_instance())` to the
+ * return type of the call it expands to. Never matches function-like macros.
+ */
+function resolveCppSingletonMacroType(
+  macroName: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  depth: number,
+): string | null {
+  const macros = context.getNodesByName(macroName).filter(
+    (n) => n.kind === 'macro' && (n.language === 'cpp' || n.language === 'c') && !!n.signature,
+  );
+  if (macros.length === 0) return null;
+  const escaped = macroName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const defRe = new RegExp(`#\\s*define\\s+${escaped}[ \\t]+(.+)$`);
+  const resolvedTypes = new Set<string>();
+  for (const m of macros) {
+    const sig = m.signature!.replace(/\\\r?\n/g, ' ').trim();
+    const dm = defRe.exec(sig);
+    if (!dm || !dm[1]) continue;
+    let body = dm[1].trim();
+    // Peel balanced outer parens: `(::ns::Cls::get_instance())` -> `::ns::Cls::get_instance()`
+    while (body.startsWith('(') && body.endsWith(')')) {
+      let bal = 0;
+      let wrapsWhole = true;
+      for (let i = 0; i < body.length - 1; i++) {
+        if (body[i] === '(') bal++;
+        else if (body[i] === ')') bal--;
+        if (bal === 0) { wrapsWhole = false; break; }
+      }
+      if (!wrapsWhole) break;
+      body = body.slice(1, -1).trim();
+    }
+    if (body.startsWith('*')) body = body.slice(1).trim();
+    const call = /^(?:::)?([A-Za-z_][\w:]*(?:\.[A-Za-z_]\w*)*)\s*\(\s*\)$/.exec(body);
+    if (!call || !call[1]) continue;
+    const ret = resolveCppCallResultType(call[1], ref, context, depth + 1);
+    if (ret) resolvedTypes.add(ret);
+  }
+  return resolvedTypes.size === 1 ? [...resolvedTypes][0]! : null;
 }
 
 /** Resolve a written C++ raw type (aliases + holder/iterator unwrapping) to a class name. */
@@ -1196,20 +1263,24 @@ function inferCppReceiverType(
  * or one of its supertypes (up to depth 4). Supports inherited member chains
  * such as `options.statistics->getTickerCount()` (#2628).
  */
-function lookupCppFieldRawType(
+export function lookupCppFieldRawType(
   ownerType: string,
   fieldName: string,
   ref: UnresolvedRef,
   context: ResolutionContext,
   depth = 0,
+  seen: Set<string> = new Set(),
 ): string | null {
-  if (depth > 4) return null;
+  if (depth > 4 || seen.has(ownerType)) return null;
+  seen.add(ownerType);
   const want = `${ownerType}::${fieldName}`;
   const candidates = context.getNodesByName(fieldName).filter(
     (n) =>
       (n.kind === 'field' || n.kind === 'property') &&
       (n.language === 'cpp' || n.language === 'c') &&
-      (n.qualifiedName === want || n.qualifiedName.endsWith(`::${want}`)),
+      (n.qualifiedName === want ||
+        n.qualifiedName.endsWith(`::${want}`) ||
+        want.endsWith(`::${n.qualifiedName}`)),
   );
   for (const field of candidates) {
     if (field.signature) {
@@ -1228,8 +1299,12 @@ function lookupCppFieldRawType(
     }
   }
   if (context.getSupertypes) {
-    for (const base of context.getSupertypes(ownerType, ref.language)) {
-      const via = lookupCppFieldRawType(base, fieldName, ref, context, depth + 1);
+    let bases = context.getSupertypes(ownerType, ref.language);
+    if (bases.length === 0 && ownerType.includes('::')) {
+      bases = context.getSupertypes(cppLastSegment(ownerType), ref.language);
+    }
+    for (const base of bases) {
+      const via = lookupCppFieldRawType(base, fieldName, ref, context, depth + 1, seen);
       if (via) return via;
     }
   }
@@ -1237,8 +1312,8 @@ function lookupCppFieldRawType(
 }
 
 /**
- * Follow a dotted C++ receiver chain (`options.statistics`, `it.second`) to
- * the raw type of its final segment (#2601, #2628).
+ * Follow a dotted C++ receiver chain (`options.statistics`, `it.second`,
+ * `gctx_.sql_engine_`, `m_slot.m_program`) to the raw type of its final segment (#2601, #2628).
  */
 function resolveCppMemberChainRawType(
   chain: string,
@@ -1247,7 +1322,9 @@ function resolveCppMemberChainRawType(
 ): string | null {
   const parts = chain.split('.').filter(Boolean);
   if (parts.length < 2) return null;
-  let currentRaw = inferCppReceiverRawType(parts[0]!, ref, context);
+  let currentRaw = parts[0]!.endsWith('()')
+    ? resolveCppCallResultType(parts[0]!.slice(0, -2), ref, context, 1)
+    : inferCppReceiverRawType(parts[0]!, ref, context);
   if (!currentRaw) return null;
 
   for (let i = 1; i < parts.length; i++) {
@@ -1265,6 +1342,12 @@ function resolveCppMemberChainRawType(
     }
     const owner = resolveCppTypeFromRaw(unwrapped, ref, context);
     if (!owner) return null;
+    if (step.endsWith('()')) {
+      const ret = lookupCppMethodReturnType(owner, step.slice(0, -2), ref, context);
+      if (!ret) return null;
+      currentRaw = ret;
+      continue;
+    }
     let nextRaw = lookupCppFieldRawType(owner, step, ref, context);
     if (!nextRaw) {
       const arrowTarget = resolveCppOperatorArrowRawType(currentRaw, ref, context, 0);
@@ -1363,6 +1446,45 @@ function cppLastSegment(name: string): string {
 }
 
 /**
+ * Look up the recorded `returnType` of method `methodName` on `ownerType` or
+ * one of its supertypes (up to depth 4). Supports implicit-`this` calls like
+ * `zorro_space().install_read_handler(...)` and inherited getters (`machine().scheduler()`).
+ */
+function lookupCppMethodReturnType(
+  ownerType: string,
+  methodName: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  depth = 0,
+  seen: Set<string> = new Set(),
+): string | null {
+  if (depth > 4 || seen.has(ownerType)) return null;
+  seen.add(ownerType);
+  const want = `${ownerType}::${methodName}`;
+  const candidates = context.getNodesByName(methodName).filter(
+    (n) => n.kind === 'method' && n.language === ref.language && !!n.returnType,
+  );
+  const direct = candidates.find(
+    (n) =>
+      n.qualifiedName === want ||
+      n.qualifiedName.endsWith(`::${want}`) ||
+      want.endsWith(`::${n.qualifiedName}`),
+  );
+  if (direct?.returnType) return direct.returnType;
+  if (context.getSupertypes) {
+    let bases = context.getSupertypes(ownerType, ref.language);
+    if (bases.length === 0 && ownerType.includes('::')) {
+      bases = context.getSupertypes(cppLastSegment(ownerType), ref.language);
+    }
+    for (const base of bases) {
+      const inherited = lookupCppMethodReturnType(base, methodName, ref, context, depth + 1, seen);
+      if (inherited) return inherited;
+    }
+  }
+  return null;
+}
+
+/**
  * Return type captured at extraction for `Class::method` (or a free function),
  * read off the indexed node's `returnType` — used by the C++ (#645) and PHP
  * (#608) chained-call resolvers. Language-filtered. Null when not indexed or no
@@ -1380,20 +1502,16 @@ function lookupCalleeReturnType(
     method = parts[parts.length - 1] ?? callee;
     cls = parts.slice(0, -1).join('::');
   }
-  const candidates = context.getNodesByName(method).filter(
-    (n) =>
-      (n.kind === 'method' || n.kind === 'function') &&
-      n.language === ref.language &&
-      !!n.returnType,
-  );
   if (cls) {
+    const methodRet = lookupCppMethodReturnType(cls, method, ref, context);
+    if (methodRet) return methodRet;
+    const candidates = context.getNodesByName(method).filter(
+      (n) =>
+        (n.kind === 'method' || n.kind === 'function') &&
+        n.language === ref.language &&
+        !!n.returnType,
+    );
     const want = `${cls}::${method}`;
-    // The call site may name the class with MORE namespace qualification than
-    // the stored node (`details::registry::instance` at the call vs
-    // `registry::instance` on the node — the receiver type only carries the
-    // immediate class), or LESS. Accept an exact match or either being a
-    // namespace-suffix of the other; the shared `::<class>::<method>` tail keeps
-    // it specific.
     const m = candidates.find(
       (n) =>
         n.qualifiedName === want ||
@@ -1402,7 +1520,24 @@ function lookupCalleeReturnType(
     );
     return m?.returnType ?? null;
   }
-  return candidates.find((n) => n.kind === 'function')?.returnType ?? null;
+  // Bare call inside a C++ member function (`zorro_space()`, `space()`, `machine()`):
+  // check the caller's own class and its base classes before falling back to free functions.
+  if (ref.language === 'cpp') {
+    const caller = context.getNodeById?.(ref.fromNodeId);
+    if (caller && (caller.kind === 'method' || caller.kind === 'function') && caller.qualifiedName.includes('::')) {
+      const callerClass = stripCppTemplateArguments(
+        caller.qualifiedName.slice(0, caller.qualifiedName.lastIndexOf('::')),
+      );
+      if (callerClass) {
+        const ownRet = lookupCppMethodReturnType(callerClass, method, ref, context);
+        if (ownRet) return ownRet;
+      }
+    }
+  }
+  const candidates = context.getNodesByName(method).filter(
+    (n) => n.kind === 'function' && n.language === ref.language && !!n.returnType,
+  );
+  return candidates[0]?.returnType ?? null;
 }
 
 /** Does the graph contain a class/struct named `name`'s last segment? */
@@ -1417,11 +1552,9 @@ function cppClassExists(name: string, ref: UnresolvedRef, context: ResolutionCon
  * Infer the class produced by a C++ call/construction expression, using return
  * types captured at extraction (#645). Handles, in order:
  *   - `make_unique<T>()` / `make_shared<T>()`        → T
- *   - single-level member call `recv.method()`       → recv's type, then method's return
- *   - `Class::method()` / free `func()`              → the callee's recorded return type
+ *   - member call `recv.method()` / `a.b.method()` / `a().method()` → recv's type, then method's return
+ *   - `Class::method()` / implicit-`this` `method()` / free `func()` → recorded return type
  *   - direct construction `Type()` / `ns::Type()`    → Type
- * Returns null when undeterminable. Callers MUST still validate the outer method
- * exists on the result before creating an edge, so a wrong guess stays silent.
  */
 function resolveCppCallResultType(
   inner: string,
@@ -1435,13 +1568,22 @@ function resolveCppCallResultType(
   const make = expr.match(/(?:^|::)(?:make_unique|make_shared)\s*<\s*([A-Za-z_]\w*)/);
   if (make) return make[1] ?? null;
 
-  // Single-level member call `recv.method` (the `manager.view().render()` shape).
+  // Member call `recv.method` (including `a.b.method()` and `a().method()`).
   const dotIdx = expr.lastIndexOf('.');
   if (dotIdx > 0) {
     const recv = expr.slice(0, dotIdx);
     const method = expr.slice(dotIdx + 1);
-    if (recv.includes('.') || recv.includes('(') || recv.includes('::')) return null; // single level only
-    const recvType = inferCppReceiverType(recv, ref, context, depth + 1);
+    let recvType: string | null = null;
+    if (recv.endsWith('()')) {
+      recvType = resolveCppCallResultType(recv.slice(0, -2), ref, context, depth + 1);
+    } else if (!recv.includes('(') && !recv.includes('::')) {
+      if (recv.includes('.')) {
+        const chainRaw = resolveCppMemberChainRawType(recv, ref, context);
+        recvType = chainRaw ? resolveCppTypeFromRaw(chainRaw, ref, context) : null;
+      } else {
+        recvType = inferCppReceiverType(recv, ref, context, depth + 1);
+      }
+    }
     if (!recvType) return null;
     return lookupCalleeReturnType(`${recvType}::${method}`, ref, context);
   }
@@ -1452,6 +1594,65 @@ function resolveCppCallResultType(
   // Direct construction — the callee itself names a class/struct.
   if (cppClassExists(expr, ref, context)) return cppLastSegment(expr);
 
+  return null;
+}
+
+/** Exported helpers used by `cpp-template-instantiations.ts`. */
+export function cppArgumentRawType(
+  arg: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+): string | null {
+  const trimmed = arg.trim().replace(/^[*&]+/, '').trim();
+  if (!trimmed) return null;
+  if (/^[A-Za-z_]\w*$/.test(trimmed)) {
+    return inferCppReceiverRawType(trimmed, ref, context);
+  }
+  if (/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+$/.test(trimmed)) {
+    return resolveCppMemberChainRawType(trimmed, ref, context);
+  }
+  return null;
+}
+
+export function cppMethodOf(
+  cls: Node,
+  name: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  depth = 0,
+  seen: Set<string> = new Set(),
+): Node | null {
+  if (depth > 4 || seen.has(cls.qualifiedName)) return null;
+  seen.add(cls.qualifiedName);
+  const owner = cls.qualifiedName;
+  const want = `${owner}::${name}`;
+  const matches = context.getNodesByName(name).filter(
+    (n) =>
+      (n.kind === 'method' || n.kind === 'function') &&
+      (n.language === 'cpp' || n.language === 'c') &&
+      (n.qualifiedName === want ||
+        n.qualifiedName.endsWith(`::${want}`) ||
+        want.endsWith(`::${n.qualifiedName}`)),
+  );
+  if (matches.length > 0) {
+    // Prefer concrete definition over header prototype.
+    return matches.find((n) => n.isDeclaration !== true) ?? matches[0]!;
+  }
+  if (context.getSupertypes) {
+    let bases = context.getSupertypes(owner, ref.language);
+    if (bases.length === 0 && owner.includes('::')) {
+      bases = context.getSupertypes(cls.name, ref.language);
+    }
+    for (const base of bases) {
+      const baseNodes = context.getNodesByQualifiedName(base).filter(
+        (n) => (n.kind === 'class' || n.kind === 'struct') && (n.language === 'cpp' || n.language === 'c'),
+      );
+      for (const bn of baseNodes) {
+        const hit = cppMethodOf(bn, name, ref, context, depth + 1, seen);
+        if (hit) return hit;
+      }
+    }
+  }
   return null;
 }
 

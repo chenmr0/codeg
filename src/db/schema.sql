@@ -161,6 +161,14 @@ CREATE TABLE IF NOT EXISTS project_metadata (
     updated_at INTEGER NOT NULL
 );
 
+-- Materialized identifier segments for Explore search / prompt-hook recall.
+-- Populated at index/sync time so read-only queries skip cold-start full scans.
+CREATE TABLE IF NOT EXISTS name_segment_vocab (
+    segment TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (segment, name)
+) WITHOUT ROWID;
+
 -- A persisted clean fingerprint makes unchanged syncs independent of macro count.
 -- Invalidate on every insertion/deletion: INSERT OR REPLACE can implicitly delete
 -- a macro without firing a DELETE trigger when recursive_triggers is off.

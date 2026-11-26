@@ -89,7 +89,7 @@ it.each([false, true])('refreshes warmed Explore after automatic publication (br
     expect(first).not.toContain('return value + 947;');
   }
   expect(graph.getPortableCatchup()).toBeNull();
-  const published = persistentState(); expect(published.vocabulary).toBeUndefined();
+  const published = persistentState(); expect(published.vocabulary).toBeTruthy();
   expect(await graph.sync()).toMatchObject({ complete: true, filesAdded: 0, filesModified: 0, filesRemoved: 0 });
   expect(persistentState()).toEqual(published);
   expect(await answer(expectedName)).toBe(first);

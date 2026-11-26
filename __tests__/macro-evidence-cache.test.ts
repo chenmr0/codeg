@@ -142,7 +142,7 @@ it('performs one check after upgrading v8 and preserves the existing fingerprint
     DROP TRIGGER nodes_macro_evidence_ai;
     DROP TRIGGER nodes_macro_evidence_ad;
     DROP TRIGGER nodes_macro_evidence_au;
-    UPDATE schema_versions SET version=8 WHERE version=9;
+    UPDATE schema_versions SET version=8 WHERE version>=9;
   `);
   reopen();
   expect(queries.getMetadata(hashKey)).toBe(fingerprint);

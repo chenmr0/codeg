@@ -46,6 +46,7 @@ function seenFrom(site: CppNameSite, context: ResolutionContext): (n: Node) => b
   const visible = visibleFrom(site.file);
   return (n) => {
     if (!visible(n)) return false;
+    if (site.sees && !site.sees(n)) return false;
     const fn = cppFunctionAround(n, context);
     return !fn || (fn.filePath === site.file && site.line >= fn.startLine && site.line <= fn.endLine);
   };
@@ -93,6 +94,7 @@ export interface CppNameSite {
   parameters: ReadonlySet<string>;
   self?: Node;
   classScope?: string;
+  sees?: (n: Node) => boolean;
 }
 
 export interface CppWrittenClass {

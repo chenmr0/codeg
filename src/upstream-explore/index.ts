@@ -2,10 +2,10 @@ import type { QueryBuilder } from './db/queries';
 import type { GraphTraverser } from './graph/traversal';
 import type { UpstreamIndexMethods } from './index-methods';
 import type { NamedCopybook } from './graph/cobol-copybooks';
-import type { FileRecord, Node } from './types';
+import type { FileRecord, Node, UnresolvedReference } from './types';
 export interface ExploreGraph extends Pick<QueryBuilder,
  'getNodesByName' | 'getNodesByNamePrefix' | 'getNodesByIds' | 'getOutgoingEdgesFrom' | 'getIncomingEdgesTo' |
- 'searchNodes' | 'getOutgoingEdges' | 'getIncomingEdges' |
+ 'searchNodes' | 'getOutgoingEdges' | 'getIncomingEdges' | 'getChildren' |
  'getExploreMissDiagnostics' | 'getProjectNameTokens' | 'getStats'>,
  Pick<GraphTraverser, 'getCallers' | 'getCallees' | 'getTypeHierarchy'>,
  Pick<UpstreamIndexMethods, 'findRelevantContext' | 'getSegmentMatches'> {
@@ -14,6 +14,8 @@ export interface ExploreGraph extends Pick<QueryBuilder,
  getNode: QueryBuilder['getNodeById'];
  findNamedCopybooks(query: string): NamedCopybook[];
  getUnseenNames(names: readonly string[]): string[];
+ getUnlinkedReferencesNamed(name: string, limit?: number): { refs: UnresolvedReference[]; total: number };
+ getUnlinkedReferencesWritten(names: readonly string[], limit?: number): UnresolvedReference[];
  getProjectRoot(): string;
  getFile(path: string): FileRecord | null;
  getFiles(): FileRecord[];

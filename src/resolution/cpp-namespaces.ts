@@ -80,6 +80,30 @@ export function cppNamespaceAliases(context: ResolutionContext): Map<string, str
 }
 
 /**
+ * Incremental feeder for a caller that already scans every C/C++ file once:
+ * records `namespace x = y;` aliases without re-reading the codebase.
+ */
+export function cppNamespaceAliasWalk(
+  context: ResolutionContext,
+): { add(file: string, source: string): void; finish(): void } | null {
+  if (CPP_NS_ALIASES.has(context)) return null;
+  const aliases = new Map<string, string>();
+  return {
+    add: (_file, source) => {
+      if (!source || !source.includes('namespace') || !source.includes('=')) return;
+      NS_ALIAS_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = NS_ALIAS_RE.exec(source))) {
+        if (!aliases.has(m[1]!)) aliases.set(m[1]!, m[2]!);
+      }
+    },
+    finish: () => {
+      CPP_NS_ALIASES.set(context, aliases);
+    },
+  };
+}
+
+/**
  * Namespace aliases visible from `filePath`: its own `namespace x = y;`
  * declarations plus any declared in its transitive `#include` closure.
  * Memoizes EVERY visited header in post-order DFS so shared core headers
