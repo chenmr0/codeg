@@ -27,7 +27,7 @@ import {
 } from './cpp-templates';
 import { cppLiteralsBlanked, cppNonCodeLines } from './cpp-raw-strings';
 import { isCppMacroNode, isVisibleCppMacro } from './cpp-macro-visibility';
-import { cppIncluders, isCppReachableViaInclude } from './cpp-includers';
+import { cppIncluders, cppIncluderChecker, isCppReachableViaInclude } from './cpp-includers';
 import { isTestFile } from '../search/query-utils';
 
 /**
@@ -318,15 +318,23 @@ function applyCppMemberScopeGate(candidates: Node[], ref: UnresolvedRef, context
 }
 
 const C_SOURCE_EXT = /\.(?:c|cc|cpp|cxx)$/i;
+const CPP_TEST_PATH_CACHE = new Map<string, boolean>();
+const CPP_TEST_PATH_CACHE_CAP = 32_768;
 
 function isCppTestPath(filePath: string): boolean {
-  if (isTestFile(filePath)) return true;
-  const lower = filePath.replace(/\\/g, '/').toLowerCase();
-  return (
-    lower.startsWith('unittest/') || lower.includes('/unittest/') ||
-    lower.startsWith('mittest/') || lower.includes('/mittest/') ||
-    lower.startsWith('gtest/') || lower.includes('/gtest/')
-  );
+  const hit = CPP_TEST_PATH_CACHE.get(filePath);
+  if (hit !== undefined) return hit;
+  let result = isTestFile(filePath);
+  if (!result) {
+    const lower = filePath.replace(/\\/g, '/').toLowerCase();
+    result =
+      lower.startsWith('unittest/') || lower.includes('/unittest/') ||
+      lower.startsWith('mittest/') || lower.includes('/mittest/') ||
+      lower.startsWith('gtest/') || lower.includes('/gtest/');
+  }
+  if (CPP_TEST_PATH_CACHE.size >= CPP_TEST_PATH_CACHE_CAP) CPP_TEST_PATH_CACHE.clear();
+  CPP_TEST_PATH_CACHE.set(filePath, result);
+  return result;
 }
 
 /**
@@ -344,14 +352,17 @@ function applyCppVisibilityGate(
   if (ref.language !== 'c' && ref.language !== 'cpp') return candidates;
   if (candidates.length === 0) return candidates;
   const callerIsTest = isCppTestPath(ref.filePath);
+  let isIncludedBy: ((targetFile: string, callerFile: string) => boolean) | null = null;
   return candidates.filter((c) => {
     if (c.language !== 'c' && c.language !== 'cpp') return true;
     if (c.filePath === ref.filePath) return true;
     if (!callerIsTest && isCppTestPath(c.filePath)) {
-      if (!cppIncluders(c.filePath, context).has(ref.filePath)) return false;
+      isIncludedBy ??= cppIncluderChecker(context);
+      if (!isIncludedBy(c.filePath, ref.filePath)) return false;
     }
     if (c.kind === 'function' && c.isExported === false && C_SOURCE_EXT.test(c.filePath)) {
-      if (!cppIncluders(c.filePath, context).has(ref.filePath)) return false;
+      isIncludedBy ??= cppIncluderChecker(context);
+      if (!isIncludedBy(c.filePath, ref.filePath)) return false;
     }
     return true;
   });
@@ -837,14 +848,87 @@ function unwrapCppContainerElement(rawType: string): string | null {
   return null;
 }
 
-/** Match multi-declarator lines such as `Widget first, *second;` for `receiverName`. */
-function matchMultiDeclarator(line: string, escapedReceiver: string): string | null {
-  const re = new RegExp(
-    `(?:^|[;{(])\\s*(?:(?:const|volatile|static|mutable|extern|thread_local|register|typename|struct|class)\\s+)*` +
-    `([A-Za-z_][\\w:]*(?:\\s*<[^;=(){}]+>)?)\\s+(?:[*&\\s]*[A-Za-z_]\\w*(?:\\s*=[^,;]+)?\\s*,\\s*)+[*&\\s]*\\b${escapedReceiver}\\b\\s*(?=[;=,)\\[{(]|$)`,
-  );
-  const m = line.match(re);
-  return m?.[1] ?? null;
+const MULTI_DECL_HEAD_RE =
+  /^\s*(?:(?:const|volatile|static|mutable|extern|thread_local|register|typename|struct|class)\s+)*([A-Za-z_][\w:]*(?:\s*<[^;=(){}]+>)?)\s+/;
+const MULTI_DECL_ITEM_RE = /^[*&\s]*([A-Za-z_]\w*)\s*(?:[=[\]{(]|$)/;
+
+/**
+ * Linear-time (non-backtracking) matcher for multi-declarator statements such
+ * as `Widget first, *second;`. Avoids per-line RegExp compilation and
+ * backtracking on comma-heavy macro/log calls (`LOG_WARN(..., K(a), K(b))`).
+ */
+function matchMultiDeclarator(line: string, receiverName: string): string | null {
+  if (!line.includes(',')) return null;
+  // Find the statement slice containing `receiverName` (delimited by `;` or `{`).
+  const pos = line.indexOf(receiverName);
+  if (pos < 0) return null;
+  const stmtStart = Math.max(line.lastIndexOf(';', pos), line.lastIndexOf('{', pos)) + 1;
+  const semiEnd = line.indexOf(';', pos);
+  const stmt = semiEnd >= 0 ? line.slice(stmtStart, semiEnd) : line.slice(stmtStart);
+  if (!stmt.includes(',')) return null;
+  // A function/macro call (`LOG_WARN("...", K(x), K(y))`) has `(` before the
+  // first comma; variable multi-declarators (`Type a, *b;`) do not.
+  const firstComma = stmt.indexOf(',');
+  const firstParen = stmt.indexOf('(');
+  if (firstParen >= 0 && firstParen < firstComma) return null;
+
+  const head = MULTI_DECL_HEAD_RE.exec(stmt);
+  if (!head) return null;
+  const rest = stmt.slice(head[0].length);
+  if (!rest.includes(',')) return null;
+  const items = splitCppTopLevel(rest);
+  if (items.length < 2) return null;
+  for (let i = 1; i < items.length; i++) {
+    const m = MULTI_DECL_ITEM_RE.exec(items[i]!);
+    if (m && m[1] === receiverName) return head[1]!;
+  }
+  return null;
+}
+
+interface CppReceiverRegexes {
+  receiverPattern: RegExp;
+  declaratorRegex: RegExp;
+  rangeForRegex: RegExp;
+  bareDeclaratorLineRegex: RegExp;
+}
+
+const CPP_RECEIVER_REGEX_CACHE = new Map<string, CppReceiverRegexes>();
+const CPP_RECEIVER_REGEX_CACHE_CAP = 4_096;
+
+function getCppReceiverRegexes(receiverName: string): CppReceiverRegexes {
+  let cached = CPP_RECEIVER_REGEX_CACHE.get(receiverName);
+  if (cached) return cached;
+  const escaped = receiverName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  cached = {
+    receiverPattern: new RegExp(`\\b${escaped}\\b`),
+    declaratorRegex: buildDeclaratorRegex(escaped),
+    rangeForRegex: new RegExp(
+      `\\bfor\\s*\\(\\s*(?:const\\s+)?auto\\s*[&*]*\\s*\\b${escaped}\\b\\s*:\\s*([A-Za-z_]\\w*)`,
+    ),
+    bareDeclaratorLineRegex: new RegExp(`^\\s*[*&]*\\s*${escaped}\\b\\s*(?=[;=,)\\[{(]|$)`),
+  };
+  if (CPP_RECEIVER_REGEX_CACHE.size >= CPP_RECEIVER_REGEX_CACHE_CAP) {
+    CPP_RECEIVER_REGEX_CACHE.clear();
+  }
+  CPP_RECEIVER_REGEX_CACHE.set(receiverName, cached);
+  return cached;
+}
+
+function maybeBlankCppLiterals(
+  rawLine: string,
+  lineNum: number,
+  nonCode: ReturnType<typeof cppNonCodeLines>,
+): string {
+  if (
+    !nonCode.has(lineNum) &&
+    !rawLine.includes('"') &&
+    !rawLine.includes("'") &&
+    !rawLine.includes('//') &&
+    !rawLine.includes('/*')
+  ) {
+    return rawLine;
+  }
+  return cppLiteralsBlanked(rawLine, lineNum, nonCode);
 }
 
 /**
@@ -868,26 +952,23 @@ function inferCppReceiverRawType(
   const lineCount = indexed?.lineCount ?? lines!.length;
   if (indexed && lineCount === 1 && indexed.lineText(0) === '') return null;
   const callLineIndex = Math.max(0, Math.min(lineCount - 1, ref.line - 1));
-  const escapedReceiver = receiverName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const receiverPattern = new RegExp(`\\b${escapedReceiver}\\b`);
-  const declaratorRegex = buildDeclaratorRegex(escapedReceiver);
-  const rangeForRegex = new RegExp(
-    `\\bfor\\s*\\(\\s*(?:const\\s+)?auto\\s*[&*]*\\s*\\b${escapedReceiver}\\b\\s*:\\s*([A-Za-z_]\\w*)`,
-  );
-  const bareDeclaratorLineRegex = new RegExp(`^\\s*[*&]*\\s*${escapedReceiver}\\b\\s*(?=[;=,)\\[{(]|$)`);
+  let regexes: CppReceiverRegexes | null = indexed ? null : getCppReceiverRegexes(receiverName);
   const nonCode = indexed ? null : cppNonCodeLines(ref.filePath, context);
 
   const start = indexed ? lastDeclarationBefore(indexed.declarations, callLineIndex) : callLineIndex;
   for (let i = start; i >= 0; i--) {
     const declaration = indexed?.declarations[i];
     const rawLine = indexed ? indexed.lineText(declaration!.line) : lines![i];
-    if (!rawLine || (!indexed && !receiverPattern.test(rawLine))) continue;
-    const line = nonCode ? cppLiteralsBlanked(rawLine, i + 1, nonCode) : rawLine;
+    if (!rawLine) continue;
+    if (!indexed) {
+      if (rawLine.indexOf(receiverName) < 0 || !regexes!.receiverPattern.test(rawLine)) continue;
+    }
+    const line = nonCode ? maybeBlankCppLiterals(rawLine, i + 1, nonCode) : rawLine;
     if (!line.trim()) continue;
 
     // Range-based for: `for (const auto& item : items)`
-    if (!indexed) {
-      const rf = line.match(rangeForRegex);
+    if (!indexed && line.includes('for') && line.includes('auto') && line.includes(':')) {
+      const rf = line.match(regexes!.rangeForRegex);
       if (rf && rf[1] && rf[1] !== receiverName) {
         const containerType = inferCppReceiverRawType(rf[1], ref, context, depth + 1);
         const elem = containerType ? unwrapCppContainerElement(containerType) : null;
@@ -897,11 +978,11 @@ function inferCppReceiverRawType(
 
     let rawType = declaration
       ? declaration.rawType
-      : line.match(declaratorRegex)?.[1] ?? matchMultiDeclarator(line, escapedReceiver) ?? undefined;
+      : line.match(regexes!.declaratorRegex)?.[1] ?? matchMultiDeclarator(line, receiverName) ?? undefined;
 
     // Multi-line declaration: type on line `i - 1`, declarator on line `i`.
-    if (rawType === undefined && !indexed && i > 0 && bareDeclaratorLineRegex.test(line)) {
-      const prevLine = nonCode ? cppLiteralsBlanked(lines![i - 1]!, i, nonCode) : lines![i - 1]!;
+    if (rawType === undefined && !indexed && i > 0 && regexes!.bareDeclaratorLineRegex.test(line)) {
+      const prevLine = nonCode ? maybeBlankCppLiterals(lines![i - 1]!, i, nonCode) : lines![i - 1]!;
       const prevType = prevLine.match(/([A-Za-z_][\w:]*(?:\s*<[^;=(){}]+>)?(?:\s*[*&]+)?)\s*$/)?.[1];
       if (prevType && normalizeCppTypeName(prevType)) rawType = prevType;
     }
@@ -937,13 +1018,14 @@ function inferCppReceiverRawType(
       ? context.getFileLines(headerPath)
       : context.readFile(headerPath)?.split(/\r?\n/);
     if (!headerLines) continue;
+    regexes ??= getCppReceiverRegexes(receiverName);
     const headerNonCode = cppNonCodeLines(headerPath, context);
 
     for (let h = 0; h < headerLines.length; h++) {
       const rawLine = headerLines[h]!;
-      if (!receiverPattern.test(rawLine)) continue;
-      const line = cppLiteralsBlanked(rawLine, h + 1, headerNonCode);
-      const rawHeaderType = line.match(declaratorRegex)?.[1] ?? matchMultiDeclarator(line, escapedReceiver);
+      if (rawLine.indexOf(receiverName) < 0 || !regexes.receiverPattern.test(rawLine)) continue;
+      const line = maybeBlankCppLiterals(rawLine, h + 1, headerNonCode);
+      const rawHeaderType = line.match(regexes.declaratorRegex)?.[1] ?? matchMultiDeclarator(line, receiverName);
       if (!rawHeaderType) continue;
       const normalized = normalizeCppTypeName(rawHeaderType);
       if (normalized && normalized !== 'auto') return rawHeaderType.trim();
@@ -1015,7 +1097,7 @@ function lookupCppFieldRawType(
     const line = lines?.[field.startLine - 1];
     if (line) {
       const escaped = fieldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const m = line.match(buildDeclaratorRegex(escaped))?.[1] ?? matchMultiDeclarator(line, escaped);
+      const m = line.match(buildDeclaratorRegex(escaped))?.[1] ?? matchMultiDeclarator(line, fieldName);
       if (m && normalizeCppTypeName(m)) return m.trim();
     }
   }

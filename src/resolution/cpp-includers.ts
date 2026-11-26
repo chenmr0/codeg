@@ -251,6 +251,22 @@ export function cppIncludedFile(include: Node, context: ResolutionContext): stri
     : null;
 }
 
+/**
+ * Build a fast `(targetFile, callerFile) => boolean` predicate bound to
+ * `context`'s memo once, avoiding repeated `WeakMap` lookups inside large
+ * candidate `.filter()` loops.
+ */
+export function cppIncluderChecker(
+  context: ResolutionContext,
+): (targetFile: string, callerFile: string) => boolean {
+  const memo = memoFor(context);
+  return (targetFile: string, callerFile: string): boolean => {
+    const hit = memo.includers.get(targetFile);
+    if (hit) return hit.size > 0 && hit.has(callerFile);
+    return cppIncluders(targetFile, context).has(callerFile);
+  };
+}
+
 /** Every file that includes `filePath`, directly or transitively. */
 export function cppIncluders(filePath: string, context: ResolutionContext): ReadonlySet<string> {
   const memo = memoFor(context);

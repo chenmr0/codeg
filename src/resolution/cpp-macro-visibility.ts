@@ -15,6 +15,7 @@
 import * as path from 'path';
 import type { ResolutionContext, UnresolvedRef } from './types';
 import { resolveImportPath } from './import-resolver';
+import { cppIncluders } from './cpp-includers';
 
 type Truth = boolean | undefined;
 type FileEvent =
@@ -32,13 +33,15 @@ type FileSummary = {
 type Cache = {
   summaries: Map<string, FileSummary>;
   includes: Map<string, string | null>;
+  /** `${language}\0${normalizedSpec}` -> resolved indexed file path (or null) for dir-independent `#include`s. */
+  specIncludes: Map<string, string | null>;
   byBasename: Map<string, string[]> | null;
   roots: Map<string, Timeline>;
 };
 
 const memo = new WeakMap<ResolutionContext, Cache>();
 const ROOT_TIMELINE_CAP = 256;
-const WALK_EVENT_BUDGET = 200_000;
+const WALK_EVENT_BUDGET = 40_000;
 const NO_CUTS: string[] = [];
 
 const CPP_FUNCTION_MACRO_SIG = /^\s*#\s*define\s+(?:\/\*[\s\S]*?\*\/\s*)*[A-Za-z_]\w*(?:\\\r?\n)*\(/;
@@ -79,8 +82,20 @@ export function isVisibleCppMacro(ref: UnresolvedRef, context: ResolutionContext
   if (ref.referenceKind !== 'calls' || !/^\w+$/.test(ref.referenceName)) return false;
 
   const sameName = context.getNodesByName(ref.referenceName);
-  if (!sameName.some(isFunctionLikeMacroNode)) return false;
+  const fnMacros = sameName.filter(isFunctionLikeMacroNode);
+  if (fnMacros.length === 0) return false;
   if (!sameName.some((n) => !isCppMacroNode(n))) return true;
+  // Fast skip: if none of the files declaring this function-like macro are
+  // `ref.filePath` itself or transitively `#include`d by `ref.filePath`, the
+  // macro cannot be visible here — skip the expensive preprocessor TU walk.
+  let reachable = false;
+  for (const m of fnMacros) {
+    if (m.filePath === ref.filePath || cppIncluders(m.filePath, context).has(ref.filePath)) {
+      reachable = true;
+      break;
+    }
+  }
+  if (!reachable) return false;
 
   const cache = cacheFor(context);
   const rootKey = `${ref.language}\0${ref.filePath}`;
@@ -100,7 +115,13 @@ export function isVisibleCppMacro(ref: UnresolvedRef, context: ResolutionContext
 function cacheFor(context: ResolutionContext): Cache {
   let cache = memo.get(context);
   if (!cache) {
-    cache = { summaries: new Map(), includes: new Map(), byBasename: null, roots: new Map() };
+    cache = {
+      summaries: new Map(),
+      includes: new Map(),
+      specIncludes: new Map(),
+      byBasename: null,
+      roots: new Map(),
+    };
     memo.set(context, cache);
   }
   return cache;
@@ -213,6 +234,11 @@ export function directiveLines(source: string): string[] {
       inBlock = false;
     }
     const directive = /^\s*#/.test(text);
+    // Non-directive lines that cannot start a block comment need no char-by-char scan.
+    if (!directive && !text.includes('/*')) {
+      out.push(raw);
+      continue;
+    }
     let kept = '';
     let quote = '';
     for (let i = 0; i < text.length; i++) {
@@ -276,30 +302,84 @@ function resolveInclude(
   context: ResolutionContext,
   cache: Cache
 ): string | null {
+  const normalized = spec.replace(/\\/g, '/').replace(/\/+/g, '/');
+  // Fast path 1: same-directory `"foo.h"` hit via O(1) `fileExists`.
+  if (quote === '"' && !normalized.startsWith('.') && !normalized.includes('..')) {
+    const slash = file.lastIndexOf('/');
+    const dir = slash >= 0 ? file.slice(0, slash + 1) : '';
+    if (context.fileExists(dir + normalized)) return dir + normalized;
+
+    // Fast path 2: dir-independent cache + basename suffix lookup avoids calling
+    // `resolveImportPath` (`fs.realpathSync`) on every new `.cpp` file for `-I` headers.
+    const specKey = `${language}\0${normalized}`;
+    const specHit = cache.specIncludes.get(specKey);
+    if (specHit !== undefined) return specHit;
+    if (context.fileExists(normalized)) {
+      cache.specIncludes.set(specKey, normalized);
+      return normalized;
+    }
+    if (!cache.byBasename) {
+      cache.byBasename = new Map();
+      for (const f of context.getAllFiles()) {
+        const nf = f.replace(/\\/g, '/');
+        const base = nf.slice(nf.lastIndexOf('/') + 1);
+        const list = cache.byBasename.get(base);
+        if (list) list.push(nf);
+        else cache.byBasename.set(base, [nf]);
+      }
+    }
+    if (cache.byBasename.size > 0) {
+      const base = normalized.slice(normalized.lastIndexOf('/') + 1);
+      const pool = cache.byBasename.get(base);
+      const suffix = '/' + normalized;
+      const matches = pool ? pool.filter((f) => f === normalized || f.endsWith(suffix)) : [];
+      if (matches.length === 1) {
+        cache.specIncludes.set(specKey, matches[0]!);
+        return matches[0]!;
+      }
+      if (matches.length === 0) {
+        cache.specIncludes.set(specKey, null);
+        return null;
+      }
+    }
+  } else if (quote === '<' && !normalized.startsWith('.') && !normalized.includes('..')) {
+    const specKey = `${language}\0<\0${normalized}`;
+    const specHit = cache.specIncludes.get(specKey);
+    if (specHit !== undefined) return specHit;
+    if (!cache.byBasename) {
+      cache.byBasename = new Map();
+      for (const f of context.getAllFiles()) {
+        const nf = f.replace(/\\/g, '/');
+        const base = nf.slice(nf.lastIndexOf('/') + 1);
+        const list = cache.byBasename.get(base);
+        if (list) list.push(nf);
+        else cache.byBasename.set(base, [nf]);
+      }
+    }
+    if (cache.byBasename.size > 0) {
+      const base = normalized.slice(normalized.lastIndexOf('/') + 1);
+      const pool = cache.byBasename.get(base);
+      const suffix = '/' + normalized;
+      const matches = pool ? pool.filter((f) => f === normalized || f.endsWith(suffix)) : [];
+      if (matches.length === 1) {
+        cache.specIncludes.set(specKey, matches[0]!);
+        return matches[0]!;
+      }
+      if (matches.length === 0) {
+        cache.specIncludes.set(specKey, null);
+        return null;
+      }
+    }
+  }
+
   const key = `${language}\0${file}\0${quote}${spec}`;
   const cached = cache.includes.get(key);
   if (cached !== undefined) return cached;
-  const local = path.posix.normalize(path.posix.join(path.posix.dirname(file), spec.replace(/\\/g, '/')));
+  const local = path.posix.normalize(path.posix.join(path.posix.dirname(file), normalized));
   let target =
     quote === '"' && !local.startsWith('../') && !path.posix.isAbsolute(local) && context.fileExists(local)
       ? local
       : resolveImportPath(spec, file, language, context);
-  if (!target) {
-    if (!cache.byBasename) {
-      cache.byBasename = new Map();
-      for (const f of context.getAllFiles()) {
-        const base = f.slice(f.lastIndexOf('/') + 1);
-        const list = cache.byBasename.get(base);
-        if (list) list.push(f);
-        else cache.byBasename.set(base, [f]);
-      }
-    }
-    const normalized = spec.replace(/\\/g, '/');
-    const matches = (cache.byBasename.get(normalized.slice(normalized.lastIndexOf('/') + 1)) ?? []).filter(
-      (f) => f === normalized || f.endsWith('/' + normalized)
-    );
-    if (matches.length === 1) target = matches[0]!;
-  }
   cache.includes.set(key, target);
   return target;
 }
@@ -315,6 +395,7 @@ function walkTranslationUnit(
   const scanning = new Set<string>();
   const macroNames = new Set<string>();
   const once = new Map<string, Truth>();
+  const guardedUnderUnknown = new Set<string>();
   let version = 0;
   const cuts: string[] = [];
   const visits = new Map<string, { inherited: Truth; start: number; end: number; cuts: string[] }>();
@@ -334,6 +415,7 @@ function walkTranslationUnit(
 
   const scan = (file: string, inherited: Truth, includeLine?: number): void => {
     if (inherited === false || once.get(file) === true || cutoff !== Infinity) return;
+    if (inherited === undefined && (once.has(file) || guardedUnderUnknown.has(file))) return;
     if (scanning.has(file)) {
       cuts.push(file);
       return;
@@ -347,8 +429,11 @@ function walkTranslationUnit(
       return;
     }
     const summary = summarize(file, context, cache);
-    if (summary.includeGuard && definitions.get(summary.includeGuard)?.defined === true) {
-      return;
+    if (summary.includeGuard) {
+      const guardDef = definitions.get(summary.includeGuard)?.defined;
+      if (guardDef === true) return;
+      if (inherited === undefined && guardedUnderUnknown.has(file)) return;
+      if (inherited === undefined) guardedUnderUnknown.add(file);
     }
     const start = version;
     const firstCut = cuts.length;
