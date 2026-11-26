@@ -1168,8 +1168,15 @@ interface Rules {
 function condText(node: SyntaxNode | null | undefined): string {
   if (!node) return '';
   let n: SyntaxNode = node;
-  // `(x)` — the parens are the statement's, not the condition's.
-  while (n.type === 'parenthesized_expression' && n.namedChildCount === 1) n = n.namedChild(0)!;
+  // `(x)` — the parens are the statement's, not the condition's (covers both
+  // `parenthesized_expression` and older tree-sitter-java's `condition` wrapper).
+  while (
+    n.namedChildCount === 1 &&
+    (n.type === 'parenthesized_expression' ||
+      (n.firstChild?.text === '(' && n.lastChild?.text === ')'))
+  ) {
+    n = n.namedChild(0)!;
+  }
   const text = n.text.replace(/\s+/g, ' ').trim();
   // A bare keyword is a grammar's error recovery (`let` from an `if let` it
   // could not parse), never a condition a reader can use.
