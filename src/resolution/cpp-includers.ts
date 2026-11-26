@@ -21,14 +21,21 @@ interface Include {
 
 interface Memo {
   byName: Map<string, Include[]> | null;
+  byFile: Map<string, Include[]> | null;
   byStem: Map<string, Include[]> | null;
-  /** `${language}\0${dir}\0${spec}` -> resolved indexed file path (or null). */
+  filesByName: Map<string, string[]> | null;
+  filesByLowerName: Map<string, string[]> | null;
+  /** `${language}\0${normalizedSpec}` -> resolved indexed file path (or null) for dir-independent `#include`s. */
+  specTargets: Map<string, string | null>;
+  /** `${language}\0${dir}\0${spec}` -> resolved indexed file path (or null) for relative/ambiguous `#include`s. */
   targets: Map<string, string | null>;
+  directIncluded: Map<string, readonly string[]>;
   includers: Map<string, ReadonlySet<string>>;
   sameStemHeaders: Map<string, string[]>;
 }
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
+const EMPTY_LIST: readonly string[] = [];
 const MEMO = new WeakMap<ResolutionContext, Memo>();
 
 export function clearCppIncluderMemos(context: ResolutionContext): void {
@@ -40,14 +47,44 @@ function memoFor(context: ResolutionContext): Memo {
   if (!memo) {
     memo = {
       byName: null,
+      byFile: null,
       byStem: null,
+      filesByName: null,
+      filesByLowerName: null,
+      specTargets: new Map(),
       targets: new Map(),
+      directIncluded: new Map(),
       includers: new Map(),
       sameStemHeaders: new Map(),
     };
     MEMO.set(context, memo);
   }
   return memo;
+}
+
+function ensureFileIndexes(context: ResolutionContext, memo: Memo): {
+  byName: Map<string, string[]>;
+  byLowerName: Map<string, string[]>;
+} {
+  if (memo.filesByName && memo.filesByLowerName) {
+    return { byName: memo.filesByName, byLowerName: memo.filesByLowerName };
+  }
+  const byName = new Map<string, string[]>();
+  const byLowerName = new Map<string, string[]>();
+  for (const rawFile of context.getAllFiles()) {
+    const f = rawFile.replace(/\\/g, '/');
+    const name = fileName(f);
+    const list = byName.get(name);
+    if (list) list.push(f);
+    else byName.set(name, [f]);
+    const lower = name.toLowerCase();
+    const lowerList = byLowerName.get(lower);
+    if (lowerList) lowerList.push(f);
+    else byLowerName.set(lower, [f]);
+  }
+  memo.filesByName = byName;
+  memo.filesByLowerName = byLowerName;
+  return { byName, byLowerName };
 }
 
 const isCFamily = (language: string): boolean => language === 'c' || language === 'cpp';
@@ -69,31 +106,72 @@ const toInclude = (n: Pick<Node, 'id' | 'name' | 'filePath' | 'language' | 'star
 });
 
 function includedFile(include: Include, context: ResolutionContext, memo: Memo): string | null {
+  const normalizedSpec = include.spec.replace(/\\/g, '/').replace(/\/+/g, '/');
   const dir = dirOf(include.file);
+
+  // Fast path 1: non-relative `#include "foo.h"` matching a sibling file in `dir`.
+  if (!normalizedSpec.startsWith('.') && !normalizedSpec.includes('..')) {
+    if (context.fileExists(dir + normalizedSpec)) {
+      return dir + normalizedSpec;
+    }
+
+    // Fast path 2: dir-independent cache + indexed file-suffix lookup.
+    // Avoids calling `context.resolveImport` (and `fs.realpathSync`) across
+    // hundreds of caller directories for `-I`-rooted specs like `share/ob_define.h`.
+    const specKey = `${include.language}\0${normalizedSpec}`;
+    const specHit = memo.specTargets.get(specKey);
+    if (specHit !== undefined) return specHit;
+
+    if (context.fileExists(normalizedSpec)) {
+      memo.specTargets.set(specKey, normalizedSpec);
+      return normalizedSpec;
+    }
+
+    const { byName, byLowerName } = ensureFileIndexes(context, memo);
+    if (byName.size > 0) {
+      const base = fileName(normalizedSpec);
+      const exactPool = byName.get(base);
+      const suffix = '/' + normalizedSpec;
+      const matches = exactPool
+        ? exactPool.filter((f) => f === normalizedSpec || f.endsWith(suffix))
+        : [];
+      if (matches.length === 1) {
+        memo.specTargets.set(specKey, matches[0]!);
+        return matches[0]!;
+      }
+      if (matches.length === 0) {
+        const lowerPool = byLowerName.get(base.toLowerCase());
+        const lowerSpec = normalizedSpec.toLowerCase();
+        const lowerSuffix = '/' + lowerSpec;
+        const lowerMatches = lowerPool
+          ? lowerPool.filter((f) => {
+              const lf = f.toLowerCase();
+              return lf === lowerSpec || lf.endsWith(lowerSuffix);
+            })
+          : [];
+        if (lowerMatches.length === 0) {
+          memo.specTargets.set(specKey, null);
+          return null;
+        }
+      }
+    }
+  }
+
   const key = `${include.language}\0${dir}\0${include.spec}`;
   const hit = memo.targets.get(key);
   if (hit !== undefined) return hit;
 
-  // Fast path: direct relative or project-root path hit avoids full import-resolver work.
-  const normalizedSpec = include.spec.replace(/\\/g, '/');
-  let file: string | null = null;
-  if (!normalizedSpec.startsWith('.') && context.fileExists(normalizedSpec)) {
-    file = normalizedSpec;
-  } else if (!normalizedSpec.includes('..') && context.fileExists(dir + normalizedSpec)) {
-    file = dir + normalizedSpec;
-  } else {
-    const resolved = context.resolveImport?.({
-      fromNodeId: include.id,
-      referenceName: include.spec,
-      referenceKind: 'imports',
-      line: include.line,
-      column: include.column,
-      filePath: include.file,
-      language: include.language,
-    });
-    const target = resolved ? context.getNodeById?.(resolved.targetNodeId) : null;
-    file = target?.kind === 'file' ? target.filePath : null;
-  }
+  const resolved = context.resolveImport?.({
+    fromNodeId: include.id,
+    referenceName: include.spec,
+    referenceKind: 'imports',
+    line: include.line,
+    column: include.column,
+    filePath: include.file,
+    language: include.language,
+  });
+  const target = resolved ? context.getNodeById?.(resolved.targetNodeId) : null;
+  const file = target?.kind === 'file' ? target.filePath : null;
   memo.targets.set(key, file);
   return file;
 }
@@ -101,16 +179,43 @@ function includedFile(include: Include, context: ResolutionContext, memo: Memo):
 function includesByName(context: ResolutionContext, memo: Memo): Map<string, Include[]> {
   if (memo.byName) return memo.byName;
   const byName = new Map<string, Include[]>();
+  const byFile = new Map<string, Include[]>();
   const nodes = context.iterateNodesByKind?.('import') ?? context.getNodesByKind('import');
   for (const n of nodes) {
     if (!isCFamily(n.language)) continue;
+    const inc = toInclude(n);
     const name = fileName(n.name);
     const list = byName.get(name);
-    if (list) list.push(toInclude(n));
-    else byName.set(name, [toInclude(n)]);
+    if (list) list.push(inc);
+    else byName.set(name, [inc]);
+    const fileList = byFile.get(n.filePath);
+    if (fileList) fileList.push(inc);
+    else byFile.set(n.filePath, [inc]);
   }
   memo.byName = byName;
+  memo.byFile = byFile;
   return byName;
+}
+
+/** Direct indexed files that `filePath` `#include`s (uses cached `import` index, zero `getNodesInFile` queries). */
+export function cppDirectIncludedFiles(filePath: string, context: ResolutionContext): readonly string[] {
+  const memo = memoFor(context);
+  const hit = memo.directIncluded.get(filePath);
+  if (hit) return hit;
+  includesByName(context, memo);
+  const incs = memo.byFile?.get(filePath);
+  if (!incs || incs.length === 0) {
+    memo.directIncluded.set(filePath, EMPTY_LIST);
+    return EMPTY_LIST;
+  }
+  const out: string[] = [];
+  for (const inc of incs) {
+    const target = includedFile(inc, context, memo);
+    if (target && target !== filePath && !out.includes(target)) out.push(target);
+  }
+  const result = out.length === 0 ? EMPTY_LIST : out;
+  memo.directIncluded.set(filePath, result);
+  return result;
 }
 
 function includesByStem(context: ResolutionContext, memo: Memo): Map<string, Include[]> {
@@ -162,6 +267,15 @@ export function cppIncluders(filePath: string, context: ResolutionContext): Read
   const queue = [filePath];
   for (let i = 0; i < queue.length; i++) {
     const target = queue[i]!;
+    if (target !== filePath) {
+      const cached = memo.includers.get(target);
+      if (cached) {
+        for (const incFile of cached) {
+          if (incFile !== filePath) found.add(incFile);
+        }
+        continue;
+      }
+    }
     const name = fileName(target);
     const dot = name.lastIndexOf('.');
     for (const spelled of dot > 0 ? [name, name.slice(0, dot)] : [name]) {

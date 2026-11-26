@@ -49,7 +49,7 @@ import { clearCppTemplateMemos } from './cpp-templates';
 import { clearCppRawStringMemos } from './cpp-raw-strings';
 import { clearCppMacroVisibility } from './cpp-macro-visibility';
 import { clearCppIncluderMemos } from './cpp-includers';
-import { clearCppTypeAliasMemos } from './cpp-type-aliases';
+import { clearCppTypeAliasMemos, cppFileMayHaveLocalAlias, hasCppTypeAliasName } from './cpp-type-aliases';
 import { clearCppNamespaceMemos } from './cpp-namespaces';
 import { measureResolution, ResolutionDiagnostics } from './diagnostics';
 import { IndexedNameLookup, syncNameLookupMode, type NameLookupMode } from './name-lookup';
@@ -1063,12 +1063,26 @@ export class ReferenceResolver {
     // C++ stack construction (`ns::T::T/<arity>`) resolves directly to the
     // matching constructor overload and never falls through to generic matchers.
     if (isCppConstructorRef(ref)) {
+      if (this.knownNames || this.indexedNames) {
+        const slash = ref.referenceName.lastIndexOf('/');
+        const lastColon = ref.referenceName.lastIndexOf('::', slash);
+        const ctorName = lastColon >= 0 ? ref.referenceName.slice(lastColon + 2, slash) : '';
+        if (
+          ctorName &&
+          !this.hasKnownName(ctorName) &&
+          !hasCppTypeAliasName(ctorName, this.context) &&
+          !cppFileMayHaveLocalAlias(ref.filePath, this.context)
+        ) {
+          return null;
+        }
+      }
       return matchCppConstructor(ref, this.context);
     }
 
     // Function-as-value references (`&fn`, `&Cls::method`, callback tables)
     // resolve strictly to callable targets via matchFunctionRef.
     if (ref.referenceKind === 'function_ref') {
+      if (!this.hasAnyPossibleMatch(ref.referenceName)) return null;
       return this.gateLanguage(matchFunctionRef(ref, this.context), ref);
     }
 

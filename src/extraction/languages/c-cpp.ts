@@ -102,7 +102,7 @@ function extractCppReceiverType(node: SyntaxNode, source: string): string | unde
   const leadingGlobal = scopes.startsWith('::');
   const parts = scopes.split('::').map(part => part.trim()).filter(Boolean);
   if (parts.length === 0) return undefined;
-  const receiver = stripCppTemplateArgs(parts.join('::'));
+  const receiver = parts.join('::');
   if (!receiver) return undefined;
   return leadingGlobal ? `::${receiver}` : receiver;
 }

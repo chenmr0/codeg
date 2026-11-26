@@ -197,6 +197,50 @@ function isAliasTemplate(alias: Node, context: ResolutionContext): boolean {
 }
 
 const LOCAL_ALIAS_LINES = new WeakMap<ResolutionContext, Map<string, number[]>>();
+const FILE_HAS_LOCAL_ALIAS = new WeakMap<ResolutionContext, Map<string, boolean>>();
+const KNOWN_ALIAS_NAMES = new WeakMap<ResolutionContext, ReadonlySet<string>>();
+const RESOLVED_ALIAS_MEMO = new WeakMap<ResolutionContext, Map<string, CppAliasedType | null | undefined>>();
+const RESOLVED_ALIAS_MEMO_CAP = 16_384;
+
+function knownAliasNames(context: ResolutionContext): ReadonlySet<string> {
+  let set = KNOWN_ALIAS_NAMES.get(context);
+  if (!set) {
+    const names = new Set<string>();
+    const iter = context.iterateNodesByKind?.('type_alias') ?? context.getNodesByKind('type_alias');
+    for (const n of iter) {
+      if (isCFamily(n)) names.add(n.name);
+    }
+    KNOWN_ALIAS_NAMES.set(context, names);
+    set = names;
+  }
+  return set;
+}
+
+/** Whether any indexed C/C++ `type_alias` node has this unqualified name. */
+export function hasCppTypeAliasName(name: string, context: ResolutionContext): boolean {
+  return knownAliasNames(context).has(name);
+}
+
+/** Fast per-file check for whether the file contains any `typedef` or `using` alias keyword. */
+export function cppFileMayHaveLocalAlias(filePath: string, context: ResolutionContext): boolean {
+  let memo = FILE_HAS_LOCAL_ALIAS.get(context);
+  if (!memo) FILE_HAS_LOCAL_ALIAS.set(context, (memo = new Map()));
+  const hit = memo.get(filePath);
+  if (hit !== undefined) return hit;
+  const lines = linesOf(filePath, context);
+  let has = false;
+  if (lines) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (line.includes('typedef') || (line.includes('using') && line.includes('='))) {
+        has = true;
+        break;
+      }
+    }
+  }
+  memo.set(filePath, has);
+  return has;
+}
 
 function localAliasLines(caller: Node, lines: readonly string[], context: ResolutionContext): number[] {
   let memo = LOCAL_ALIAS_LINES.get(context);
@@ -206,7 +250,10 @@ function localAliasLines(caller: Node, lines: readonly string[], context: Resolu
     found = [];
     const last = Math.min(caller.endLine ?? caller.startLine, lines.length);
     for (let i = last - 1; i >= caller.startLine - 1 && i >= 0; i--) {
-      if (/\b(?:typedef\b|using\s+\w+\s*=)/.test(lines[i]!)) found.push(i);
+      const line = lines[i]!;
+      if ((line.includes('typedef') || line.includes('using')) && /\b(?:typedef\b|using\s+\w+\s*=)/.test(line)) {
+        found.push(i);
+      }
     }
     memo.set(caller.id, found);
   }
@@ -221,10 +268,13 @@ export function cppDeclaresLocalAlias(written: string, ref: UnresolvedRef, conte
 
 function localAliasedType(name: string, caller: Node | null | undefined, ref: UnresolvedRef, context: ResolutionContext): string | null | undefined {
   if (!caller || (caller.kind !== 'function' && caller.kind !== 'method') || caller.filePath !== ref.filePath) return undefined;
+  if (!cppFileMayHaveLocalAlias(ref.filePath, context)) return undefined;
   const lines = linesOf(ref.filePath, context);
   if (!lines) return undefined;
+  const candidateLines = localAliasLines(caller, lines, context);
+  if (candidateLines.length === 0) return undefined;
   const declares = new RegExp(String.raw`\b(?:using\s+${escapeRegExp(name)}\s*=|typedef\b[^;]*\b${escapeRegExp(name)}\s*[;,])`);
-  for (const i of localAliasLines(caller, lines, context)) {
+  for (const i of candidateLines) {
     if (i > ref.line - 1) continue;
     const line = lines[i]!;
     if (line.includes(name) && declares.test(line)) return aliasedTypeIn(line, name);
@@ -286,6 +336,9 @@ export function clearCppTypeAliasMemos(context: ResolutionContext): void {
   BASES.delete(context);
   TEMPLATE_PARAMETERS.delete(context);
   LOCAL_ALIAS_LINES.delete(context);
+  FILE_HAS_LOCAL_ALIAS.delete(context);
+  KNOWN_ALIAS_NAMES.delete(context);
+  RESOLVED_ALIAS_MEMO.delete(context);
 }
 
 function collectTemplateHeader(lines: readonly string[], startLine: number, startColumn: number, names: Set<string>): void {
@@ -411,10 +464,40 @@ export function resolveCppAliasedType(rawType: string, ref: UnresolvedRef, conte
   const caller = context.getNodeById?.(ref.fromNodeId);
   const scope = callerScope(caller);
   const local = name.global ? undefined : localAliasedType(name.names[0]!, caller, ref, context);
-  const resolved = local !== undefined
-    ? expand(local, name.names.slice(1), name.templated.slice(1), scope, ref, context, 1,
-      caller ? templateParametersAround(caller, context) : undefined)
-    : follow(name, scope, ref, context, 0);
+  if (local === undefined) {
+    // Fast path: if none of the written type segments match ANY indexed C/C++
+    // `type_alias` name in the codebase, `follow()` cannot hit an alias node.
+    const known = knownAliasNames(context);
+    let anyAlias = false;
+    for (let i = 0; i < name.names.length; i++) {
+      if (known.has(name.names[i]!)) {
+        anyAlias = true;
+        break;
+      }
+    }
+    if (!anyAlias) return undefined;
+
+    let memo = RESOLVED_ALIAS_MEMO.get(context);
+    if (!memo) RESOLVED_ALIAS_MEMO.set(context, (memo = new Map()));
+    const memoKey = `${ref.filePath}\0${scope}\0${rawType}`;
+    if (memo.has(memoKey)) return memo.get(memoKey);
+
+    const followed = follow(name, scope, ref, context, 0);
+    const out = followed && isCppPointerType(rawType) ? { ...followed, pointer: true } : followed;
+    if (memo.size >= RESOLVED_ALIAS_MEMO_CAP) memo.clear();
+    memo.set(memoKey, out);
+    return out;
+  }
+  const resolved = expand(
+    local,
+    name.names.slice(1),
+    name.templated.slice(1),
+    scope,
+    ref,
+    context,
+    1,
+    caller ? templateParametersAround(caller, context) : undefined,
+  );
   return resolved && isCppPointerType(rawType) ? { ...resolved, pointer: true } : resolved;
 }
 

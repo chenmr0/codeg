@@ -21,6 +21,8 @@ import { stripCommentsForRegex } from './strip-comments';
 const C_CPP_EXT = /\.(c|h|cc|cpp|cxx|hpp|hh|hxx|cppm|ipp|inl|tcc)$/i;
 const FN_KINDS = new Set(['function', 'method']);
 const FANOUT_CAP = 300;
+/** Skip generated mega-files (> 2 MiB, e.g. charset/schema tables) that stall regex sweeps. */
+const MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
 
 interface FieldInfo {
   name: string;
@@ -275,7 +277,7 @@ export async function cFnPointerDispatchEdges(
     const hit = srcCache.get(file);
     if (hit !== undefined) return hit;
     const r = raw(file);
-    const s = r == null ? '' : stripCommentsForRegex(r, 'c');
+    const s = r == null || r.length > MAX_SCAN_FILE_BYTES ? '' : stripCommentsForRegex(r, 'c');
     srcCache.set(file, s);
     return r == null ? null : s;
   };
@@ -292,7 +294,8 @@ export async function cFnPointerDispatchEdges(
   const intern = (x: string): string => {
     let f = interned.get(x);
     if (f === undefined) {
-      f = Buffer.from(x, 'utf8').toString('utf8');
+      // V8 only retains parent-string SlicedStrings at length >= 13.
+      f = x.length < 13 ? x : Buffer.from(x, 'utf8').toString('utf8');
       interned.set(f, f);
     }
     return f;
@@ -300,7 +303,6 @@ export async function cFnPointerDispatchEdges(
 
   const fnPtrTypedefs = new Set<string>();
   const fnTypeTypedefs = new Set<string>();
-  const rawFieldsByNode = new Map<string, RawFieldDecl[]>();
   const factsByFile = new Map<string, FileFacts>();
   const inlineTags = new Set<string>();
   const aliasNames = new Set<string>();
@@ -390,36 +392,26 @@ export async function cFnPointerDispatchEdges(
       }
     }
 
-    const fileNodes = ctx.getNodesInFile(file);
-    let lines: string[] | null = null;
-    for (const st of fileNodes) {
-      if (st.kind !== 'struct' && st.kind !== 'class') continue;
-      lines ??= s.split('\n');
-      const body = sliceLinesPre(lines, st.startLine, st.endLine);
-      const open = body.indexOf('{');
-      const close = open >= 0 ? matchBrace(body, open) : -1;
-      if (open < 0 || close < 0) continue;
-      rawFieldsByNode.set(st.id, parseStructFieldsRaw(body.slice(open + 1, close)));
-    }
-
     const initTokens = new Set<string>();
     const arrayElems = new Set<string>();
     const inlineTypes = new Set<string>();
     let inlinePtr = false;
     if (s.includes('{')) {
-      INLINE_STRUCT_RE.lastIndex = 0;
-      let im: RegExpExecArray | null;
-      while ((im = INLINE_STRUCT_RE.exec(s))) {
-        const sOpen = im.index + im[0].length - 1;
-        const sClose = matchBrace(s, sOpen);
-        if (sClose < 0) continue;
-        const vm = s.slice(sClose + 1).match(/^\s*(\w+)\s*(\[[^\]]*\])?\s*(=\s*\{)?/);
-        if (!vm || !vm[1]) continue;
-        inlineTags.add(intern(im[1]!));
-        for (const f of parseStructFieldsRaw(s.slice(sOpen + 1, sClose))) {
-          if (!f.name) continue;
-          if (f.ptr) inlinePtr = true;
-          else if (f.type) inlineTypes.add(intern(f.type));
+      if (s.includes('struct') || s.includes('union')) {
+        INLINE_STRUCT_RE.lastIndex = 0;
+        let im: RegExpExecArray | null;
+        while ((im = INLINE_STRUCT_RE.exec(s))) {
+          const sOpen = im.index + im[0].length - 1;
+          const sClose = matchBrace(s, sOpen);
+          if (sClose < 0) continue;
+          const vm = s.slice(sClose + 1).match(/^\s*(\w+)\s*(\[[^\]]*\])?\s*(=\s*\{)?/);
+          if (!vm || !vm[1]) continue;
+          inlineTags.add(intern(im[1]!));
+          for (const f of parseStructFieldsRaw(s.slice(sOpen + 1, sClose))) {
+            if (!f.name) continue;
+            if (f.ptr) inlinePtr = true;
+            else if (f.type) inlineTypes.add(intern(f.type));
+          }
         }
       }
       if (s.includes('=')) {
@@ -439,18 +431,25 @@ export async function cFnPointerDispatchEdges(
     }
 
     const dPairs = new Set<string>();
-    if (s.includes('=')) {
+    const hasMemberOp = s.includes('->') || s.includes('.');
+    if (hasMemberOp && s.includes('=')) {
       FIELD_ASSIGN_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = FIELD_ASSIGN_RE.exec(s))) dPairs.add(intern(m[2]! + '\0' + m[4]!));
     }
     const dispatchFields = new Set<string>();
     const arrayNames = new Set<string>();
-    DISPATCH_RE.lastIndex = 0;
-    let dm: RegExpExecArray | null;
-    while ((dm = DISPATCH_RE.exec(s))) dispatchFields.add(intern(dm[2]!));
-    ARRAY_DISPATCH_RE.lastIndex = 0;
-    while ((dm = ARRAY_DISPATCH_RE.exec(s))) arrayNames.add(intern(dm[1]!));
+    if (s.includes('(')) {
+      let dm: RegExpExecArray | null;
+      if (hasMemberOp) {
+        DISPATCH_RE.lastIndex = 0;
+        while ((dm = DISPATCH_RE.exec(s))) dispatchFields.add(intern(dm[2]!));
+      }
+      if (s.includes('[')) {
+        ARRAY_DISPATCH_RE.lastIndex = 0;
+        while ((dm = ARRAY_DISPATCH_RE.exec(s))) arrayNames.add(intern(dm[1]!));
+      }
+    }
 
     const includes = scanIncludes(file);
     if (
@@ -470,7 +469,10 @@ export async function cFnPointerDispatchEdges(
     }
   }
 
-  // Stage B: struct field layouts
+  // Stage B: struct field layouts — parse ONLY structs/classes whose body can
+  // actually declare a fn-pointer field (`(*name)(` or a known fn-ptr typedef).
+  // Non-fn-ptr structs needed for chained dispatch (`a->ops->run()`) are parsed
+  // lazily on demand in `getStructFieldsForChain`.
   const structLayout = new Map<string, FieldInfo[]>();
   const allStructFields = new Map<string, FieldInfo[][]>();
   const fieldToStructs = new Map<string, Set<string>>();
@@ -487,16 +489,62 @@ export async function cFnPointerDispatchEdges(
     if (fields.some((f) => f.isFnPtr)) structLayout.set(name, fields);
   };
 
+  const fnTypedefSet = new Set<string>([...fnPtrTypedefs, ...fnTypeTypedefs]);
+  const WORD_RE = /[A-Za-z_]\w*/g;
+  const hasFnTypedefToken = (text: string): boolean => {
+    if (fnTypedefSet.size === 0) return false;
+    WORD_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = WORD_RE.exec(text))) {
+      if (fnTypedefSet.has(m[0]!)) return true;
+    }
+    return false;
+  };
+  const linesCache = new LRUCache<string, string[]>(256);
+  const linesOfFile = (file: string): string[] | null => {
+    const hit = linesCache.get(file);
+    if (hit) return hit;
+    const s = src(file);
+    if (!s) return null;
+    const lines = s.split('\n');
+    linesCache.set(file, lines);
+    return lines;
+  };
+  const fileMayHaveFnPtrFieldCache = new Map<string, boolean>();
+  const fileMayHaveFnPtrField = (file: string): boolean => {
+    const hit = fileMayHaveFnPtrFieldCache.get(file);
+    if (hit !== undefined) return hit;
+    const s = src(file);
+    const ok = !!s && s.includes('{') && (
+      (s.includes('*') && s.includes('(') && FNPTR_DECL_RE.test(s)) ||
+      hasFnTypedefToken(s)
+    );
+    fileMayHaveFnPtrFieldCache.set(file, ok);
+    return ok;
+  };
+
   for (const kind of ['struct', 'class'] as const) {
     for (const st of queries.iterateNodesByKind(kind)) {
       if ((++scannedFiles & 255) === 0) await yieldEventLoop();
       if (!C_CPP_EXT.test(st.filePath)) continue;
-      const rawFields = rawFieldsByNode.get(st.id);
-      if (!rawFields) continue;
-      registerStructLayout(st.name, classifyFields(rawFields));
+      if (!fileMayHaveFnPtrField(st.filePath)) continue;
+      const lines = linesOfFile(st.filePath);
+      if (!lines) continue;
+      const body = sliceLinesPre(lines, st.startLine, st.endLine);
+      if (
+        !(body.includes('*') && body.includes('(') && FNPTR_DECL_RE.test(body)) &&
+        !hasFnTypedefToken(body)
+      ) {
+        continue;
+      }
+      const open = body.indexOf('{');
+      const close = open >= 0 ? matchBrace(body, open) : -1;
+      if (open < 0 || close < 0) continue;
+      const fields = classifyFields(parseStructFieldsRaw(body.slice(open + 1, close)));
+      if (fields.some((f) => f.isFnPtr)) registerStructLayout(st.name, fields);
     }
   }
-  rawFieldsByNode.clear();
+  fileMayHaveFnPtrFieldCache.clear();
 
   const fnPtrFieldOf = (struct: string, field: string): boolean =>
     !!structLayout.get(struct)?.some((f) => f.name === field && f.isFnPtr);
@@ -592,19 +640,19 @@ export async function cFnPointerDispatchEdges(
     }
   };
 
-  const fnMacroCache = new LRUCache<string, Map<string, MacroDef>>(256);
+  const fnMacroCache = new LRUCache<string, Map<string, MacroDef>>(2048);
   const fileFnMacros = (file: string): Map<string, MacroDef> => {
     let m = fnMacroCache.get(file);
     if (!m) { m = parseFunctionMacros(src(file) ?? ''); fnMacroCache.set(file, m); }
     return m;
   };
-  const objMacroCache = new LRUCache<string, Map<string, string>>(256);
+  const objMacroCache = new LRUCache<string, Map<string, string>>(2048);
   const fileObjMacros = (file: string): Map<string, string> => {
     let m = objMacroCache.get(file);
     if (!m) { m = parseObjectMacros(src(file) ?? ''); objMacroCache.set(file, m); }
     return m;
   };
-  const definedCache = new LRUCache<string, Set<string>>(256);
+  const definedCache = new LRUCache<string, Set<string>>(2048);
   const fileDefinedNames = (file: string): Set<string> => {
     let d = definedCache.get(file);
     if (!d) { d = parseDefinedNames(src(file) ?? ''); definedCache.set(file, d); }
@@ -726,12 +774,39 @@ export async function cFnPointerDispatchEdges(
       e.charCodeAt(0) === 42 ? typedefHit(e.slice(1)) : fnPtrTypedefs.has(e)
     ) ?? false);
 
+  const targetCanRegisterCache = new Map<string, boolean>();
+  const targetCanRegister = (target: string): boolean => {
+    const hit = targetCanRegisterCache.get(target);
+    if (hit !== undefined) return hit;
+    // Unindexed `.def`/`.inc`/`.tbl` files were not swept in Stage A, so always
+    // inspect them. Indexed headers only need conditional re-evaluation if
+    // Stage A saw a candidate struct/array/inline registration in their full text
+    // (`evalConditionals` only removes lines, never adds new candidates).
+    const ok = !indexedSet.has(target)
+      ? true
+      : (() => {
+          const tf = factsByFile.get(target);
+          return !!tf && regSurvives(tf);
+        })();
+    targetCanRegisterCache.set(target, ok);
+    return ok;
+  };
+
   for (const file of files) {
     await tick();
     const facts = factsByFile.get(file);
     if (!facts) continue;
     const survives = regSurvives(facts);
-    if (!survives && facts.includes.length === 0) continue;
+    let relevantIncludes: string[] | null = null;
+    if (facts.includes.length > 0) {
+      for (const target of facts.includes) {
+        if (targetCanRegister(target)) {
+          relevantIncludes ??= [];
+          relevantIncludes.push(target);
+        }
+      }
+    }
+    if (!survives && !relevantIncludes) continue;
     const env = new Map<string, MacroDef>();
     const objEnv = new Map<string, string>();
     const defined = new Set<string>();
@@ -740,22 +815,24 @@ export async function cFnPointerDispatchEdges(
       const s = src(file);
       if (s) processUnit({ text: s, file, env, objEnv });
     }
-    for (const target of facts.includes) {
-      if (seenInclude.has(`${file}>${target}`)) continue;
-      const incSrc = src(target);
-      if (!incSrc) continue;
-      if (indexedSet.has(target)) {
-        const ownDef = fileDefinedNames(target);
-        const adds = [...defined].some((n) => !ownDef.has(n));
-        if (!adds || !/#\s*if/.test(incSrc)) continue;
+    if (relevantIncludes) {
+      for (const target of relevantIncludes) {
+        if (seenInclude.has(`${file}>${target}`)) continue;
+        const incSrc = src(target);
+        if (!incSrc) continue;
+        if (indexedSet.has(target)) {
+          const ownDef = fileDefinedNames(target);
+          const adds = [...defined].some((n) => !ownDef.has(n));
+          if (!adds || !/#\s*if/.test(incSrc)) continue;
+        }
+        seenInclude.add(`${file}>${target}`);
+        const text = evalConditionals(incSrc, defined);
+        const addedFn = parseFunctionMacros(text);
+        const incEnv = addedFn.size > 0 ? new Map([...env, ...addedFn]) : env;
+        const addedObj = parseObjectMacros(text);
+        const incObjEnv = addedObj.size > 0 ? new Map([...objEnv, ...addedObj]) : objEnv;
+        processUnit({ text, file: target, env: incEnv, objEnv: incObjEnv });
       }
-      seenInclude.add(`${file}>${target}`);
-      const text = evalConditionals(incSrc, defined);
-      const incEnv = new Map(env);
-      for (const [k, v] of parseFunctionMacros(text)) incEnv.set(k, v);
-      const incObjEnv = new Map(objEnv);
-      for (const [k, v] of parseObjectMacros(text)) incObjEnv.set(k, v);
-      processUnit({ text, file: target, env: incEnv, objEnv: incObjEnv });
     }
   }
 
@@ -791,13 +868,31 @@ export async function cFnPointerDispatchEdges(
     return globalVarType.get(v) ?? null;
   };
 
+  const getStructFieldsForChain = (typeName: string): FieldInfo[][] => {
+    const hit = allStructFields.get(typeName);
+    if (hit) return hit;
+    const list: FieldInfo[][] = [];
+    for (const st of ctx.getNodesByName(typeName)) {
+      if ((st.kind !== 'struct' && st.kind !== 'class') || !C_CPP_EXT.test(st.filePath)) continue;
+      const lines = linesOfFile(st.filePath);
+      if (!lines) continue;
+      const body = sliceLinesPre(lines, st.startLine, st.endLine);
+      const open = body.indexOf('{');
+      const close = open >= 0 ? matchBrace(body, open) : -1;
+      if (open < 0 || close < 0) continue;
+      list.push(classifyFields(parseStructFieldsRaw(body.slice(open + 1, close))));
+    }
+    allStructFields.set(typeName, list);
+    return list;
+  };
+
   const resolveChainType = (fnSrc: string, chain: string): string | null => {
     const segs = chain.replace(/\s*\[[^\]]*\]/g, '').split(/\s*(?:->|\.)\s*/).filter(Boolean);
     if (segs.length === 0) return null;
     let t = varTypeIn(fnSrc, segs[0]!);
     for (let i = 1; t && i < segs.length; i++) {
       let next: string | null = null;
-      for (const fields of allStructFields.get(t) ?? []) {
+      for (const fields of getStructFieldsForChain(t)) {
         const f = fields.find((fl) => fl.name === segs[i] && fl.type);
         if (f) { next = f.type; break; }
       }
@@ -806,56 +901,64 @@ export async function cFnPointerDispatchEdges(
     return t;
   };
 
-  const propagations: { to: string; from: string }[] = [];
-  for (const file of files) {
-    await tick();
-    const facts = factsByFile.get(file);
-    if (
-      !facts?.dPairs?.some((p) => {
-        const i = p.indexOf('\0');
-        return fieldToStructs.has(p.slice(0, i)) && fieldToStructs.has(p.slice(i + 1));
-      })
-    ) continue;
-    const s = src(file);
-    if (!s || !s.includes('=')) continue;
-    const fnsD = ctx.getNodesInFile(file);
-    const dLines = s.split('\n');
-    for (const fn of fnsD) {
-      if (!FN_KINDS.has(fn.kind)) continue;
-      const body = sliceLinesPre(dLines, fn.startLine, fn.endLine);
-      if (!body.includes('=')) continue;
-      FIELD_ASSIGN_RE.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = FIELD_ASSIGN_RE.exec(body))) {
-        const [, lrecv, lfield, rrecv, rfield] = m;
-        if (!fieldToStructs.has(lfield!) || !fieldToStructs.has(rfield!)) continue;
-        const lt = recvTypeIn(body, lrecv!);
-        const rt = recvTypeIn(body, rrecv!);
-        if (lt && rt && fnPtrFieldOf(lt, lfield!) && fnPtrFieldOf(rt, rfield!)) {
-          propagations.push({ to: `${lt}.${lfield}`, from: `${rt}.${rfield}` });
-        }
-      }
-    }
-  }
-  for (let pass = 0; pass < 3 && propagations.length; pass++) {
-    let changed = false;
-    for (const { to, from } of propagations) {
-      const fromSet = reg.get(from);
-      if (!fromSet) continue;
-      if (!reg.has(to)) reg.set(to, new Set());
-      const toSet = reg.get(to)!;
-      for (const id of fromSet) {
-        if (!toSet.has(id)) {
-          toSet.add(id);
-          changed = true;
-        }
-      }
-    }
-    if (!changed) break;
-  }
   if (reg.size === 0 && arrayReg.size === 0) return [];
 
+  const propagations: { to: string; from: string }[] = [];
+  if (reg.size > 0) {
+    for (const file of files) {
+      await tick();
+      const facts = factsByFile.get(file);
+      if (
+        !facts?.dPairs?.some((p) => {
+          const i = p.indexOf('\0');
+          return fieldToStructs.has(p.slice(0, i)) && fieldToStructs.has(p.slice(i + 1));
+        })
+      ) continue;
+      const s = src(file);
+      if (!s || !s.includes('=')) continue;
+      const fnsD = ctx.getNodesInFile(file);
+      const dLines = s.split('\n');
+      for (const fn of fnsD) {
+        if (!FN_KINDS.has(fn.kind)) continue;
+        const body = sliceLinesPre(dLines, fn.startLine, fn.endLine);
+        if (!body.includes('=')) continue;
+        FIELD_ASSIGN_RE.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = FIELD_ASSIGN_RE.exec(body))) {
+          const [, lrecv, lfield, rrecv, rfield] = m;
+          if (!fieldToStructs.has(lfield!) || !fieldToStructs.has(rfield!)) continue;
+          const lt = recvTypeIn(body, lrecv!);
+          const rt = recvTypeIn(body, rrecv!);
+          if (lt && rt && fnPtrFieldOf(lt, lfield!) && fnPtrFieldOf(rt, rfield!)) {
+            propagations.push({ to: `${lt}.${lfield}`, from: `${rt}.${rfield}` });
+          }
+        }
+      }
+    }
+    for (let pass = 0; pass < 3 && propagations.length; pass++) {
+      let changed = false;
+      for (const { to, from } of propagations) {
+        const fromSet = reg.get(from);
+        if (!fromSet) continue;
+        if (!reg.has(to)) reg.set(to, new Set());
+        const toSet = reg.get(to)!;
+        for (const id of fromSet) {
+          if (!toSet.has(id)) {
+            toSet.add(id);
+            changed = true;
+          }
+        }
+      }
+      if (!changed) break;
+    }
+  }
+
   // Stage E: dispatch sites → edges
+  const registeredFields = new Set<string>();
+  for (const key of reg.keys()) {
+    const dot = key.indexOf('.');
+    if (dot >= 0) registeredFields.add(key.slice(dot + 1));
+  }
   const edges: Edge[] = [];
   const seen = new Set<string>();
   for (const file of files) {
@@ -863,7 +966,7 @@ export async function cFnPointerDispatchEdges(
     const facts = factsByFile.get(file);
     if (!facts) continue;
     const eSurvives =
-      (facts.dispatchFields?.some((f) => fieldToStructs.has(f)) ?? false) ||
+      (registeredFields.size > 0 && (facts.dispatchFields?.some((f) => registeredFields.has(f)) ?? false)) ||
       (arrayReg.size > 0 && (facts.arrayDispatchNames?.some((n) => arrayReg.has(n)) ?? false));
     if (!eSurvives) continue;
     const s = src(file);
@@ -883,40 +986,43 @@ export async function cFnPointerDispatchEdges(
         lcIdx = idx;
         return lcLine;
       };
-      while ((m = DISPATCH_RE.exec(body)) && added < FANOUT_CAP) {
-        const baseChain = m[1]!.replace(/\s*(?:->|\.)\s*$/, '').trim();
-        const field = m[2]!;
-        const owners = fieldToStructs.get(field);
-        if (!owners || owners.size === 0) continue;
-        let struct = resolveChainType(body, baseChain);
-        if (!struct || !owners.has(struct)) {
-          const lastSeg = baseChain.replace(/\s*\[[^\]]*\]/g, '').split(/\s*(?:->|\.)\s*/).pop()!;
-          const t = recvTypeIn(body, lastSeg);
-          struct = t && owners.has(t) ? t : null;
-        }
-        if (!struct || !owners.has(struct)) struct = owners.size === 1 ? [...owners][0]! : null;
-        if (!struct) continue;
-        const targets = reg.get(`${struct}.${field}`);
-        if (!targets) continue;
-        const line = lineAt(m.index);
-        for (const tid of targets) {
-          if (tid === fn.id) continue;
-          const key = `${fn.id}>${tid}`;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          edges.push({
-            source: fn.id,
-            target: tid,
-            kind: 'calls',
-            line,
-            provenance: 'heuristic',
-            metadata: {
-              synthesizedBy: 'fn-pointer-dispatch',
-              via: `${struct}.${field}`,
-              registeredAt: `${fn.filePath}:${line}`,
-            },
-          });
-          if (++added >= FANOUT_CAP) break;
+      if (registeredFields.size > 0) {
+        while ((m = DISPATCH_RE.exec(body)) && added < FANOUT_CAP) {
+          const field = m[2]!;
+          if (!registeredFields.has(field)) continue;
+          const baseChain = m[1]!.replace(/\s*(?:->|\.)\s*$/, '').trim();
+          const owners = fieldToStructs.get(field);
+          if (!owners || owners.size === 0) continue;
+          let struct = resolveChainType(body, baseChain);
+          if (!struct || !owners.has(struct)) {
+            const lastSeg = baseChain.replace(/\s*\[[^\]]*\]/g, '').split(/\s*(?:->|\.)\s*/).pop()!;
+            const t = recvTypeIn(body, lastSeg);
+            struct = t && owners.has(t) ? t : null;
+          }
+          if (!struct || !owners.has(struct)) struct = owners.size === 1 ? [...owners][0]! : null;
+          if (!struct) continue;
+          const targets = reg.get(`${struct}.${field}`);
+          if (!targets) continue;
+          const line = lineAt(m.index);
+          for (const tid of targets) {
+            if (tid === fn.id) continue;
+            const key = `${fn.id}>${tid}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            edges.push({
+              source: fn.id,
+              target: tid,
+              kind: 'calls',
+              line,
+              provenance: 'heuristic',
+              metadata: {
+                synthesizedBy: 'fn-pointer-dispatch',
+                via: `${struct}.${field}`,
+                registeredAt: `${fn.filePath}:${line}`,
+              },
+            });
+            if (++added >= FANOUT_CAP) break;
+          }
         }
       }
 

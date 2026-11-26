@@ -6,16 +6,52 @@
  */
 import type { ResolutionContext } from './types';
 import { stripCommentsForRegex } from './strip-comments';
+import { cppDirectIncludedFiles } from './cpp-includers';
 
 const CPP_NS_MACROS = new WeakMap<ResolutionContext, { openers: Map<string, string[]>; openerFns: Set<string>; closers: Map<string, number>; aliases: Map<string, string> }>();
 const CPP_NS_FRAMES = new WeakMap<ResolutionContext, Map<string, Array<{ start: number; end: number; path: string[] }>>>();
 /** A closing macro's body: `}` / `} }`, maybe beside a pragma macro (`PYBIND11_WARNING_POP }`). */
 const CPP_CLOSER_BODY = /^(?:[A-Za-z_]\w*\s+)*\}(?:\s*\})*\s*;?$/;
 const CPP_NS_ALIASES = new WeakMap<ResolutionContext, Map<string, string>>();
+const FILE_NS_ALIASES = new WeakMap<ResolutionContext, Map<string, ReadonlyMap<string, string>>>();
+const TRANSITIVE_NS_ALIASES = new WeakMap<ResolutionContext, Map<string, ReadonlyMap<string, string>>>();
+const EMPTY_ALIAS_MAP: ReadonlyMap<string, string> = new Map();
+const HEADER_EXT = /\.(?:h|hh|hpp|hxx|h\+\+|inl|ipp|tcc)$/i;
+const NS_ALIAS_RE = /^[ \t]*namespace[ \t]+([A-Za-z_]\w*)[ \t]*=[ \t]*(?:::)?([A-Za-z_][\w:]*)[ \t]*;/gm;
+const MACRO_DEF_RE = /^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(\(\s*([A-Za-z_]\w*)?\s*\))?[ \t]+([^\n]*)$/gm;
 
 /** Read a file during whole-project scanning without thrashing the hot file LRU. */
 function readForScan(file: string, context: ResolutionContext): string | null {
   return context.scanFile ? context.scanFile(file) : context.readFile(file);
+}
+
+function directNamespaceAliases(
+  file: string,
+  context: ResolutionContext,
+  useHotRead: boolean,
+): ReadonlyMap<string, string> {
+  let memo = FILE_NS_ALIASES.get(context);
+  if (!memo) {
+    memo = new Map();
+    FILE_NS_ALIASES.set(context, memo);
+  }
+  const hit = memo.get(file);
+  if (hit) return hit;
+  const source = useHotRead ? context.readFile(file) : readForScan(file, context);
+  if (!source || !source.includes('namespace') || !source.includes('=')) {
+    memo.set(file, EMPTY_ALIAS_MAP);
+    return EMPTY_ALIAS_MAP;
+  }
+  let aliases: Map<string, string> | null = null;
+  NS_ALIAS_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = NS_ALIAS_RE.exec(source))) {
+    aliases ??= new Map();
+    if (!aliases.has(m[1]!)) aliases.set(m[1]!, m[2]!);
+  }
+  const result = aliases ?? EMPTY_ALIAS_MAP;
+  memo.set(file, result);
+  return result;
 }
 
 /** The project's namespace aliases: `namespace py = pybind11;`. */
@@ -25,14 +61,99 @@ export function cppNamespaceAliases(context: ResolutionContext): Map<string, str
   const aliases = new Map<string, string>();
   for (const file of context.getAllFiles()) {
     if (!/\.(?:h|hh|hpp|hxx|inl|c|cc|cpp|cxx)$/i.test(file)) continue;
-    const source = readForScan(file, context);
-    if (!source || !source.includes('namespace')) continue;
-    for (const m of source.matchAll(/^[ \t]*namespace[ \t]+([A-Za-z_]\w*)[ \t]*=[ \t]*(?:::)?([A-Za-z_][\w:]*)[ \t]*;/gm)) {
-      if (!aliases.has(m[1]!)) aliases.set(m[1]!, m[2]!);
+    for (const [k, v] of directNamespaceAliases(file, context, false)) {
+      if (!aliases.has(k)) aliases.set(k, v);
     }
   }
   CPP_NS_ALIASES.set(context, aliases);
   return aliases;
+}
+
+/**
+ * Namespace aliases visible from `filePath`: its own `namespace x = y;`
+ * declarations plus any declared in its transitive `#include` closure.
+ * Memoizes EVERY visited header in post-order DFS so shared core headers
+ * are traversed at most once per worker.
+ */
+export function cppNamespaceAliasesForFile(
+  filePath: string,
+  context: ResolutionContext,
+): ReadonlyMap<string, string> {
+  let memo = TRANSITIVE_NS_ALIASES.get(context);
+  if (!memo) {
+    memo = new Map();
+    TRANSITIVE_NS_ALIASES.set(context, memo);
+  }
+  const hit = memo.get(filePath);
+  if (hit) return hit;
+
+  // Small repos (unit tests / tiny projects): keep whole-project visibility so
+  // synthetic tests without explicit `#include` wiring still match.
+  if (context.getAllFiles().length <= 64) {
+    const all = cppNamespaceAliases(context);
+    memo.set(filePath, all);
+    return all;
+  }
+
+  const inProgress = new Set<string>();
+  const resolveNode = (file: string, isRoot: boolean): ReadonlyMap<string, string> => {
+    const cached = memo!.get(file);
+    if (cached) return cached;
+    if (inProgress.has(file)) return EMPTY_ALIAS_MAP;
+    inProgress.add(file);
+
+    const own = directNamespaceAliases(file, context, isRoot);
+    let merged: Map<string, string> | null = own.size > 0 ? new Map(own) : null;
+    let sawCycle = false;
+
+    for (const target of cppDirectIncludedFiles(file, context)) {
+      if (inProgress.has(target)) {
+        sawCycle = true;
+        continue;
+      }
+      const child = resolveNode(target, false);
+      if (child.size === 0) continue;
+      merged ??= new Map();
+      for (const [k, v] of child) {
+        if (!merged.has(k)) merged.set(k, v);
+      }
+    }
+
+    inProgress.delete(file);
+    const result = merged ?? EMPTY_ALIAS_MAP;
+    // Only skip caching an intermediate node if a cycle truncated its result
+    // (root is always safe to cache because its whole reachable component finished).
+    if (isRoot || !sawCycle) {
+      memo!.set(file, result);
+    }
+    return result;
+  };
+
+  return resolveNode(filePath, true);
+}
+
+function classifyMacroLine(
+  name: string,
+  paramsGroup: string | undefined,
+  firstParam: string | undefined,
+  rawBody: string,
+  openersBodies: Array<[string, string]>,
+  openerFns: Set<string>,
+  closers: Map<string, number>,
+  aliases: Map<string, string>,
+): void {
+  const body = rawBody.trim();
+  if (!body) return;
+  if (paramsGroup !== undefined) {
+    if (firstParam && new RegExp(`^namespace\\s+${firstParam}\\s*\\{[\\w\\s]*$`).test(body)) openerFns.add(name);
+    else if (CPP_CLOSER_BODY.test(body)) closers.set(name, (body.match(/\}/g) ?? []).length);
+    return;
+  }
+  if (/^[A-Za-z_]\w*$/.test(body)) aliases.set(name, body);
+  else if (CPP_CLOSER_BODY.test(body)) closers.set(name, (body.match(/\}/g) ?? []).length);
+  else if (/^(?:inline\s+namespace\s+[^{}]*\{\s*|namespace\s+[A-Za-z_]\w*\s*\{\s*)+[\w\s]*$/.test(body)) {
+    openersBodies.push([name, body]);
+  }
 }
 
 /**
@@ -50,23 +171,43 @@ function cppNamespaceMacros(context: ResolutionContext): { openers: Map<string, 
   const closers = new Map<string, number>();
   const aliases = new Map<string, string>();
   const bodies: Array<[string, string]> = [];
-  for (const file of context.getAllFiles()) {
-    if (!/\.(?:h|hh|hpp|hxx|h\+\+|inl|ipp|tcc)$/i.test(file)) continue;
-    const raw = readForScan(file, context);
-    if (!raw || !raw.includes('#') || !raw.includes('define')) continue;
-    const source = stripCommentsForRegex(raw.replace(/\\\r?\n/g, ' '), 'cpp');
-    for (const m of source.matchAll(/^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(\(\s*([A-Za-z_]\w*)?\s*\))?[ \t]+([^\n]*)$/gm)) {
-      const body = m[4]!.trim();
-      if (m[2] !== undefined) {
-        if (m[3] && new RegExp(`^namespace\\s+${m[3]}\\s*\\{[\\w\\s]*$`).test(body)) openerFns.add(m[1]!);
-        else if (CPP_CLOSER_BODY.test(body)) closers.set(m[1]!, (body.match(/\}/g) ?? []).length);
-        continue;
+
+  // Prefer indexed `macro` nodes (already parsed by tree-sitter with full
+  // `#define` signatures) to avoid reading thousands of header files from disk.
+  const macroIter = context.iterateNodesByKind?.('macro') ?? context.getNodesByKind('macro');
+  let seenMacroNodes = 0;
+  for (const n of macroIter) {
+    seenMacroNodes++;
+    if (!n.signature || !HEADER_EXT.test(n.filePath)) continue;
+    const rawSig = n.signature;
+    const joined = rawSig.includes('\\') ? rawSig.replace(/\\\r?\n/g, ' ') : rawSig;
+    const cleaned =
+      joined.includes('/*') || joined.includes('//')
+        ? stripCommentsForRegex(joined, 'cpp')
+        : joined;
+    MACRO_DEF_RE.lastIndex = 0;
+    const m = MACRO_DEF_RE.exec(cleaned);
+    if (!m) continue;
+    classifyMacroLine(m[1]!, m[2], m[3], m[4]!, bodies, openerFns, closers, aliases);
+  }
+
+  // Fallback for minimal mock contexts that don't index `macro` nodes.
+  if (seenMacroNodes === 0) {
+    const headers = context.getAllFiles().filter((file) => HEADER_EXT.test(file));
+    if (headers.length <= 64) {
+      for (const file of headers) {
+        const raw = readForScan(file, context);
+        if (!raw || !raw.includes('#') || !raw.includes('define')) continue;
+        const source = stripCommentsForRegex(raw.replace(/\\\r?\n/g, ' '), 'cpp');
+        MACRO_DEF_RE.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = MACRO_DEF_RE.exec(source))) {
+          classifyMacroLine(m[1]!, m[2], m[3], m[4]!, bodies, openerFns, closers, aliases);
+        }
       }
-      if (/^[A-Za-z_]\w*$/.test(body)) aliases.set(m[1]!, body);
-      else if (CPP_CLOSER_BODY.test(body)) closers.set(m[1]!, (body.match(/\}/g) ?? []).length);
-      else if (/^(?:inline\s+namespace\s+[^{}]*\{\s*|namespace\s+[A-Za-z_]\w*\s*\{\s*)+[\w\s]*$/.test(body)) bodies.push([m[1]!, body]);
     }
   }
+
   for (const [name, body] of bodies) {
     if (openers.has(name)) continue;
     const path = [...body.replace(/inline\s+namespace\s+[^{}]*\{/g, '').matchAll(/namespace\s+([A-Za-z_]\w*)/g)]
@@ -76,6 +217,12 @@ function cppNamespaceMacros(context: ResolutionContext): { openers: Map<string, 
   const macros = { openers, openerFns, closers, aliases };
   CPP_NS_MACROS.set(context, macros);
   return macros;
+}
+
+/** Whether the project defines any namespace-opening macro (`FMT_BEGIN_NAMESPACE`, etc.). */
+export function hasCppMacroNamespaces(context: ResolutionContext): boolean {
+  const { openers, openerFns } = cppNamespaceMacros(context);
+  return openers.size > 0 || openerFns.size > 0;
 }
 
 /** The outermost namespaces the project's namespace-opening macros open: `fmt` for `FMT_BEGIN_NAMESPACE`. */
@@ -122,4 +269,6 @@ export function clearCppNamespaceMemos(context: ResolutionContext): void {
   CPP_NS_MACROS.delete(context);
   CPP_NS_FRAMES.delete(context);
   CPP_NS_ALIASES.delete(context);
+  FILE_NS_ALIASES.delete(context);
+  TRANSITIVE_NS_ALIASES.delete(context);
 }

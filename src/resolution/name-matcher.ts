@@ -17,7 +17,7 @@ import {
   resolveCppAliasedType,
   stripCppTemplateArguments,
 } from './cpp-type-aliases';
-import { cppMacroNamespaceFrames, cppNamespaceAliases } from './cpp-namespaces';
+import { cppMacroNamespaceFrames, cppNamespaceAliasesForFile, hasCppMacroNamespaces } from './cpp-namespaces';
 import {
   cppQualifierArguments,
   cppQualifierSpecializationPool,
@@ -603,7 +603,9 @@ function matchCppMacroNamespaced(
 ): ResolvedRef | null {
   let target = lookupName;
   const head = target.slice(0, target.indexOf('::'));
-  const alias = cppNamespaceAliases(context).get(head);
+  const alias = cppNamespaceAliasesForFile(ref.filePath, context).get(head);
+  const hasMacros = hasCppMacroNamespaces(context);
+  if (!alias && !hasMacros) return null;
   if (alias) target = alias + target.slice(head.length);
   const name = target.slice(target.lastIndexOf('::') + 2);
   if (!/^[A-Za-z_~]\w*$/.test(name)) return null;
@@ -616,10 +618,12 @@ function matchCppMacroNamespaced(
     if (n.language !== 'cpp' && n.language !== 'c') continue;
     if (!allowedKinds.has(n.kind)) continue;
     if (ref.referenceKind === 'instantiates' && !isValidInstantiationTarget(n, ref)) continue;
-    const prefix = cppMacroNamespaceFrames(n.filePath, context)
-      .filter((f) => f.start <= n.startLine && f.end >= n.startLine)
-      .sort((a, b) => a.start - b.start)
-      .flatMap((f) => f.path);
+    const prefix = hasMacros
+      ? cppMacroNamespaceFrames(n.filePath, context)
+          .filter((f) => f.start <= n.startLine && f.end >= n.startLine)
+          .sort((a, b) => a.start - b.start)
+          .flatMap((f) => f.path)
+      : [];
     const effective = prefix.length > 0 ? `${prefix.join('::')}::${n.qualifiedName}` : alias ? n.qualifiedName : '';
     if (effective === target) matches.push(n);
   }
@@ -1076,10 +1080,11 @@ function resolveCppOperatorArrowRawType(
   ref: UnresolvedRef,
   context: ResolutionContext,
   hops = 0,
+  knownOwner?: string,
 ): string | null {
   if (hops > 2) return null;
   const unwrapped = unwrapCppHolderType(rawType);
-  const owner = resolveCppTypeFromRaw(unwrapped, ref, context);
+  const owner = knownOwner ?? resolveCppTypeFromRaw(unwrapped, ref, context);
   if (!owner) return null;
 
   const arrowOps = context.getMethodMatches
@@ -1539,7 +1544,7 @@ export function matchMethodCall(
       }
       // Project smart pointers / iterators implementing `operator->` / `operator*` (#2735).
       if (rawInferredType) {
-        const arrowRaw = resolveCppOperatorArrowRawType(rawInferredType, ref, context, 0);
+        const arrowRaw = resolveCppOperatorArrowRawType(rawInferredType, ref, context, 0, inferredType);
         const arrowType = arrowRaw ? resolveCppTypeFromRaw(arrowRaw, ref, context) : null;
         if (arrowType) {
           const arrowMatch = resolveMethodOnType(
@@ -1790,6 +1795,23 @@ function findBestMatch(
     candidates.length > 1 &&
     candidates.length <= 32;
 
+  // When a caller `#include`s a header that declares a candidate (`api.h`),
+  // any definition `.cpp` that ALSO `#include`s that same header (even with a
+  // different stem like `middle.cpp` implementing `api.h`) is reachable through
+  // that shared declaration header and should beat the header prototype.
+  let sharedDeclIncluders: ReadonlySet<string>[] | null = null;
+  if (checkCppInclude && ref.referenceKind === 'calls') {
+    for (const c of candidates) {
+      if (c.isDeclaration === true && c.filePath !== ref.filePath) {
+        const inc = cppIncluders(c.filePath, context);
+        if (inc.has(ref.filePath)) {
+          sharedDeclIncluders ??= [];
+          sharedDeclIncluders.push(inc);
+        }
+      }
+    }
+  }
+
   for (const candidate of candidates) {
     let score = 0;
 
@@ -1799,7 +1821,10 @@ function findBestMatch(
     } else if (
       checkCppInclude &&
       (cppIncluders(candidate.filePath, context).has(ref.filePath) ||
-        (candidates.length <= 16 && isCppReachableViaInclude(candidate.filePath, ref.filePath, context)))
+        (candidates.length <= 16 && isCppReachableViaInclude(candidate.filePath, ref.filePath, context)) ||
+        (candidate.isDeclaration !== true &&
+          sharedDeclIncluders !== null &&
+          sharedDeclIncluders.some((inc) => inc.has(candidate.filePath))))
     ) {
       score += 60;
     }
@@ -1817,10 +1842,14 @@ function findBestMatch(
       score -= 80;
     }
 
-    // For call references, prefer functions/methods
+    // For call references, prefer functions/methods, and in C/C++ break ties
+    // in favor of definitions over forward declarations.
     if (ref.referenceKind === 'calls') {
       if (candidate.kind === 'function' || candidate.kind === 'method') {
         score += 25;
+      }
+      if ((ref.language === 'c' || ref.language === 'cpp') && candidate.isDeclaration !== true) {
+        score += 15;
       }
     }
 

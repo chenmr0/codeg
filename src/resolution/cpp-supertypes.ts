@@ -26,7 +26,7 @@ import {
   stripCppTemplateArguments,
   type CppNamedClass,
 } from './cpp-type-aliases';
-import { cppMacroNamespaceFrames, cppNamespaceAliases } from './cpp-namespaces';
+import { cppMacroNamespaceFrames, cppNamespaceAliasesForFile, hasCppMacroNamespaces } from './cpp-namespaces';
 import { stripCommentsForRegex } from './strip-comments';
 
 const CLASS_KINDS: ReadonlySet<string> = new Set(['class', 'struct', 'union']);
@@ -124,7 +124,7 @@ export function cppClassWritten(written: string, site: CppNameSite, ref: Unresol
   };
   if (segments.length > 1) {
     const local = usings.find((u) => u.kind === 'alias' && u.name === segments[0]);
-    const target = local?.path ?? cppNamespaceAliases(context).get(segments[0]!);
+    const target = local?.path ?? cppNamespaceAliasesForFile(site.file, context).get(segments[0]!);
     const hit = target ? lookUp(target + after) : undefined;
     if (hit) return resolved(hit);
   }
@@ -142,7 +142,7 @@ export function cppClassWritten(written: string, site: CppNameSite, ref: Unresol
     const outermost = classNode(cppClassNamed(written, [''], ref, context, visible), site, context);
     if (outermost !== undefined) return outermost && resolved(outermost);
   }
-  if (segments.length > 1) {
+  if (segments.length > 1 && hasCppMacroNamespaces(context)) {
     const hit = pick(namedClasses(segments, site, context, visible)
       .filter((n) => macroQualifiedName(n, context) === path), site.file);
     if (hit) return resolved(hit);

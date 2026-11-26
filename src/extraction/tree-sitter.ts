@@ -550,11 +550,16 @@ function normalizeCppConversionType(type: string): string {
     .replace(/\s+/g, ' ');
 }
 
-function normalizeCppCallableName(name: string, _receiverType?: string): string {
+function normalizeCppCallableName(name: string, receiverType?: string, stripTemplateSpec = false): string {
   const trimmedName = name.trim();
   const templateId = trimmedName.match(/^(~?[A-Za-z_]\w*)\s*<[\s\S]+>$/);
-  if (templateId && templateId[1] !== 'operator') {
-    return templateId[1]!;
+  if (templateId) {
+    if (stripTemplateSpec && templateId[1] !== 'operator') return templateId[1]!;
+    if (receiverType) {
+      const receiverTail = receiverType.split('::').pop()?.trim() ?? '';
+      const receiverBase = receiverTail.replace(/<[^<>]*>\s*$/, '');
+      if (receiverBase === templateId[1]!.replace(/^~/, '')) return templateId[1]!;
+    }
   }
   const conversionOperator = trimmedName.match(/^operator\s+([A-Za-z_:][\s\S]*)$/);
   if (conversionOperator) {
@@ -3910,7 +3915,7 @@ export class TreeSitterExtractor {
         }
       }
     }
-    if (this.language === 'cpp') name = normalizeCppCallableName(name);
+    if (this.language === 'cpp') name = normalizeCppCallableName(name, undefined, true);
     if (name === '<anonymous>') {
       // Don't emit a node for the anonymous wrapper itself, but still visit its
       // body: AMD/RequireJS and CommonJS module wrappers (`define([], function(){…})`,
@@ -4274,7 +4279,11 @@ export class TreeSitterExtractor {
       const enclosingNode = this.nodeStack.length > 0
         ? this.nodes.find(candidate => candidate.id === this.nodeStack[this.nodeStack.length - 1])
         : undefined;
-      name = normalizeCppCallableName(name, receiverType ?? enclosingNode?.name);
+      name = normalizeCppCallableName(
+        name,
+        receiverType ?? enclosingNode?.name,
+        node.type === 'function_definition',
+      );
     }
 
     // Check for misparse artifacts (e.g. C++ "switch" inside macro-confused class body)
