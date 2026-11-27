@@ -406,4 +406,97 @@ public:
     expect(fuzzy.map((r) => r.node.name)).toContain('OrderDispatcher');
     expect(spy).toHaveBeenCalledTimes(1);
   });
+
+  it('MCP default tools: avoids downward virtual explosion in callers, ignores C++ forward decls in refs, strips C param comments, and uses getFileCount in getTools', async () => {
+    vi.stubEnv('CODEGRAPH_MCP_TOOLS', '');
+    const derivedDecls = Array.from({ length: 10 }, (_, i) => `
+class DerivedDev${i} : public BaseDev {
+public:
+  void dev_start() override {}
+};
+`).join('\n');
+    writeFiles({
+      'include/fwd.h': `
+namespace demo {
+class ServiceCore;
+}
+`,
+      'include/service.h': `
+namespace demo {
+class ServiceCore {
+public:
+  ServiceCore() {}
+  int ping() { return 1; }
+};
+}
+`,
+      'src/use_service.cpp': `
+#include "../include/service.h"
+int call_service() {
+  demo::ServiceCore *svc = new demo::ServiceCore();
+  return svc->ping();
+}
+`,
+      'include/dev.h': `
+class BaseDev {
+public:
+  virtual void dev_start() {}
+};
+${derivedDecls}
+inline void boot_dev(BaseDev *d) { d->dev_start(); }
+inline void direct_sub(DerivedDev0 *d) { d->dev_start(); }
+`,
+      'src/engine.c': `
+typedef struct EngineCtx EngineCtx;
+static int step_impl(EngineCtx*);
+int step_entry(EngineCtx *ctx) {
+  return step_impl(ctx);
+}
+static int step_impl( EngineCtx *p /* runtime ctx */ ) {
+  return p ? 1 : 0;
+}
+`,
+    });
+
+    cg = await CodeGraph.init(root, { index: true });
+    const tools = new ToolHandler(cg);
+
+    // 1. getTools() uses lightweight getFileCount() instead of full getStats().
+    const statsSpy = vi.spyOn(cg, 'getStats');
+    const fileCountSpy = vi.spyOn(cg, 'getFileCount');
+    const listed = tools.getTools();
+    expect(listed.map((t) => t.name)).toContain('explore');
+    expect(fileCountSpy).toHaveBeenCalledTimes(1);
+    expect(statsSpy).not.toHaveBeenCalled();
+
+    // 2. callers on a base virtual method does NOT expand downward into derived overrides,
+    //    while callers on a derived override DOES expand upward to include base virtual callers.
+    const baseCallers = await tools.execute('callers', { symbol: 'BaseDev::dev_start' });
+    const baseText = (baseCallers.content || []).map((c) => c.text || '').join('\n');
+    expect(baseText).toContain('boot_dev');
+    expect(baseText).not.toMatch(/Virtual dispatch family expanded/i);
+
+    const derivedCallers = await tools.execute('callers', { symbol: 'DerivedDev0::dev_start' });
+    const derivedText = (derivedCallers.content || []).map((c) => c.text || '').join('\n');
+    expect(derivedText).toContain('boot_dev');
+    expect(derivedText).toContain('direct_sub');
+    expect(derivedText).toMatch(/Virtual dispatch family expanded/i);
+
+    // 3. refs on a C++ class ignores forward declarations (`include/fwd.h`) instead of reporting ambiguity.
+    const refsRes = await tools.execute('refs', { symbol: 'ServiceCore' });
+    const refsText = (refsRes.content || []).map((c) => c.text || '').join('\n');
+    expect(refsText).not.toContain('Ambiguous relationship target');
+    expect(refsText).toContain('use_service.cpp');
+
+    // 4. call_path pairs a C forward declaration (`step_impl(EngineCtx*)`) with its
+    //    comment-annotated definition (`step_impl( EngineCtx *p /* runtime ctx */ )`).
+    const pathRes = await tools.execute('call_path', {
+      from: { symbol: 'step_entry' },
+      to: { symbol: 'step_impl' },
+    });
+    const pathText = (pathRes.content || []).map((c) => c.text || '').join('\n');
+    expect(pathText).not.toContain('Ambiguous relationship target');
+    expect(pathText).toContain('step_entry');
+    expect(pathText).toContain('step_impl');
+  });
 });

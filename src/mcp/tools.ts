@@ -1158,14 +1158,16 @@ export class ToolHandler {
     if (!this.cg) return visible;
 
     try {
-      const stats = this.cg.getStats();
-      const budget = getExploreBudget(stats.fileCount);
+      const fileCount = typeof this.cg.getFileCount === 'function'
+        ? this.cg.getFileCount()
+        : this.cg.getStats().fileCount;
+      const budget = getExploreBudget(fileCount);
 
       return visible.map(tool => {
         if (tool.name === 'explore') {
           return {
             ...tool,
-            description: `${tool.description} Exploration guidance — advisory only, NOT a quota: ~${budget} focused calls usually cover this project (${stats.fileCount.toLocaleString()} files indexed), and extra calls are never rejected or rate-limited.`,
+            description: `${tool.description} Exploration guidance — advisory only, NOT a quota: ~${budget} focused calls usually cover this project (${fileCount.toLocaleString()} files indexed), and extra calls are never rejected or rate-limited.`,
           };
         }
         return tool;
@@ -4430,7 +4432,33 @@ export class ToolHandler {
       });
     };
     const withoutConstructors = matches.filter((node) => !isConstructorOfContainer(node));
-    return withoutConstructors.length > 0 ? withoutConstructors : matches;
+    const filtered = withoutConstructors.length > 0 ? withoutConstructors : matches;
+    // Drop C/C++ forward declarations (`class Foo;`, `isDeclaration === true`)
+    // when a concrete container definition with the same canonical qualified
+    // name is already present, so `refs`/`node`/`search` resolve the real type
+    // without false ambiguity.
+    const concreteContainers = new Set<string>();
+    for (const node of filtered) {
+      if (
+        CONTAINER_NODE_KINDS.has(node.kind) &&
+        (node.language === 'cpp' || node.language === 'c') &&
+        node.isDeclaration !== true
+      ) {
+        concreteContainers.add(normalizedQn(node.qualifiedName).join('::'));
+      }
+    }
+    if (concreteContainers.size === 0) return filtered;
+    const withoutForwardDecls = filtered.filter((node) => {
+      if (
+        !CONTAINER_NODE_KINDS.has(node.kind) ||
+        (node.language !== 'cpp' && node.language !== 'c') ||
+        node.isDeclaration !== true
+      ) {
+        return true;
+      }
+      return !concreteContainers.has(normalizedQn(node.qualifiedName).join('::'));
+    });
+    return withoutForwardDecls.length > 0 ? withoutForwardDecls : filtered;
   }
 
   /**
@@ -4675,18 +4703,22 @@ export class ToolHandler {
   }
 
   /**
-   * Expand one precise callable through authoritative virtual-dispatch links.
-   * C++ and nominal interface synthesis store these as heuristic `calls`
-   * edges; native `overrides` edges are also accepted. Same-name + compatible
-   * parameter checks keep overloaded methods out of the family.
+   * Expand one precise override upward to its base virtual declaration(s)
+   * through authoritative virtual-dispatch links so `callers` on a derived
+   * implementation includes call sites attached to the base virtual method.
+   *
+   * Direction matters: synthesized `cpp-override` / `interface-impl` edges
+   * point base -> override (follow incoming edges to the base); native
+   * `overrides` edges point override -> base (follow outgoing edges to the
+   * base). Walking downward from a base virtual method (e.g. `device_t::device_start`
+   * with 4,148 overrides) is both semantically wrong and O(N^2).
    */
   private relationshipDispatchFamily(cg: CodeGraph, selected: Node[]): Node[] {
     const family = new Map(selected.map((node) => [node.id, node]));
     const queue = [...selected];
-    const isDispatchEdge = (edge: Edge): boolean => edge.kind === 'overrides' || (
+    const isSynthDispatchEdge = (edge: Edge): boolean =>
       edge.kind === 'calls' && edge.provenance === 'heuristic' &&
-      (edge.metadata?.synthesizedBy === 'cpp-override' || edge.metadata?.synthesizedBy === 'interface-impl')
-    );
+      (edge.metadata?.synthesizedBy === 'cpp-override' || edge.metadata?.synthesizedBy === 'interface-impl');
     const compatible = (left: Node, right: Node): boolean => {
       if (left.name !== right.name) return false;
       const leftKey = cppOverloadKey(left);
@@ -4698,25 +4730,36 @@ export class ToolHandler {
       return !leftSignature || !rightSignature || leftSignature === rightSignature;
     };
 
+    const addBaseEndpoint = (node: Node, otherId: string): boolean => {
+      if (family.size >= 64) return false;
+      if (family.has(otherId)) return true;
+      const other = cg.getNode(otherId);
+      if (!other || !compatible(node, other)) return true;
+      family.set(other.id, other);
+      queue.push(other);
+      // A base dispatch endpoint may itself be a C++ declaration. Pull its
+      // exact definition/declaration partner via O(1) `defines` edges instead
+      // of rescanning all same-named nodes across the repository.
+      const partners = this.expandDeclarationDefinitionEndpoints(cg, [other]);
+      for (const partner of partners) {
+        if (family.size >= 64) break;
+        if (family.has(partner.id)) continue;
+        family.set(partner.id, partner);
+        queue.push(partner);
+      }
+      return family.size < 64;
+    };
+
     for (let index = 0; index < queue.length && family.size < 64; index++) {
       const node = queue[index]!;
-      const edges = [...cg.getIncomingEdges(node.id), ...cg.getOutgoingEdges(node.id)];
-      for (const edge of edges) {
-        if (!isDispatchEdge(edge)) continue;
-        const otherId = edge.source === node.id ? edge.target : edge.source;
-        const other = cg.getNode(otherId);
-        if (!other || family.has(other.id) || !compatible(node, other)) continue;
-        family.set(other.id, other);
-        queue.push(other);
-        // A dispatch endpoint may itself be a C++ declaration. Pull its exact
-        // definition/declaration partner into the same family before traversal.
-        const allSameName = this.findSymbolMatches(cg, other.name);
-        const group = this.relationshipOverloadGroups(cg, [other], allSameName)[0] ?? [other];
-        for (const partner of group) {
-          if (family.has(partner.id)) continue;
-          family.set(partner.id, partner);
-          queue.push(partner);
-        }
+      for (const edge of cg.getIncomingEdges(node.id, ['calls'])) {
+        if (!isSynthDispatchEdge(edge)) continue;
+        if (!addBaseEndpoint(node, edge.source)) break;
+      }
+      if (family.size >= 64) break;
+      for (const edge of cg.getOutgoingEdges(node.id, ['overrides'])) {
+        if (edge.kind !== 'overrides') continue;
+        if (!addBaseEndpoint(node, edge.target)) break;
       }
     }
     return this.rankExactSymbolNodes([...family.values()]);

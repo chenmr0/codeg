@@ -3514,6 +3514,14 @@ WHERE e.kind = 'imports'
   }
 
   /**
+   * Lightweight indexed file count (avoids full-table GROUP BY in getStats).
+   */
+  getFileCount(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS count FROM files').get() as { count: number } | undefined;
+    return row?.count ?? 0;
+  }
+
+  /**
    * Get graph statistics
    */
   getStats(): GraphStats {

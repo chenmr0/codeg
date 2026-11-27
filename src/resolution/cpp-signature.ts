@@ -90,7 +90,10 @@ function callableKey(node: Pick<Node, 'name' | 'signature'>, includeMemberQualif
   }
   if (close < 0) return null;
 
-  const raw = signature.slice(open + 1, close);
+  const raw = signature
+    .slice(open + 1, close)
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/\/\/[^\n]*/g, ' ');
   const params: string[] = [];
   let start = 0;
   let nested = 0;

@@ -2673,6 +2673,16 @@ export class CodeGraph {
   // ===========================================================================
 
   /**
+   * Fast indexed file count for lightweight callers like MCP `tools/list`.
+   */
+  getFileCount(): number {
+    return this.withReadView(view => {
+      if (view !== this) return view.getFileCount();
+      return this.queries.getFileCount();
+    });
+  }
+
+  /**
    * Get statistics about the knowledge graph
    */
   getStats(): GraphStats {
