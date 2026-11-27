@@ -84,4 +84,27 @@ describe('explore input and evidence contract', () => {
       expect((text.match(/^```/gm)?.length ?? 0) % 2).toBe(0);
     }
   });
+
+  it('supports lightweight locate mode (includeCode=false) returning locations and flow without source bodies', async () => {
+    const multi = await handler.execute('explore', { query: 'apply calculate receive', includeCode: false });
+    expect(multi.isError).not.toBe(true);
+    const multiText = multi.content?.[0]?.text ?? '';
+    expect(multiText).toContain('locate mode');
+    expect(multiText).toContain('Located Files & Symbols');
+    expect(multiText).toContain('engine.cpp');
+    expect(multiText).toContain('client.ts');
+    expect(multiText).toMatch(/calculate.*:\d+/);
+    expect(multiText).not.toContain('return value + 11;');
+    expect(multiText).not.toContain('return value * 7;');
+    expect(multiText).not.toContain('```');
+    expect(multiText.length).toBeLessThanOrEqual(4_800);
+
+    const single = await handler.execute('explore', { query: 'calculate', includeCode: false });
+    expect(single.isError).not.toBe(true);
+    const singleText = single.content?.[0]?.text ?? '';
+    expect(singleText).toContain('locate mode');
+    expect(singleText).toContain('engine.cpp');
+    expect(singleText).not.toContain('return value + 11;');
+    expect(singleText).not.toContain('```');
+  });
 });

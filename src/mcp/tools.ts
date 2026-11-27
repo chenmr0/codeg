@@ -662,6 +662,7 @@ export const tools: ToolDefinition[] = [
   {
     name: 'callers',
     annotations: { readOnlyHint: true },
+    _meta: { 'anthropic/alwaysLoad': true },
     description: 'List callers of one exact symbol/overload, with up to five sites per caller. Each source site shows its 1-based position, qualified caller name and enclosing line range. Use file and line or signature to select an overload. Ordinary C++ calls may link to a different overload. Ambiguous lookups return candidates with no graph traversal. For an exact override, callers include call sites attached to the base virtual declaration.',
     inputSchema: {
       type: 'object',
@@ -706,6 +707,7 @@ export const tools: ToolDefinition[] = [
   {
     name: 'refs',
     annotations: { readOnlyHint: true },
+    _meta: { 'anthropic/alwaysLoad': true },
     description: 'List source sites linked directly to one definition: calls, identifier references, imports, instantiations and decorators. Use file/line or signature to select an overload, and path to filter where it is used. Ordinary C++ calls may link to a different overload. Positions are 1-based; a column, when available, marks the indexed expression start. Pass nextOffset as offset with the same filters for the next page.',
     inputSchema: {
       type: 'object',
@@ -905,7 +907,7 @@ export const tools: ToolDefinition[] = [
   },
   {
     name: 'explore',
-    description: 'Explore related code using symbol names, source file names or paths, and short code terms. Combine clues from the question in one space-separated query. Returns relevant source grouped by file and can show a call path among the named symbols. Use the source shown here directly.',
+    description: 'Explore related code using symbol names, source file names or paths, and short code terms. Combine clues from the question in one space-separated query. Returns relevant source grouped by file and can show a call path among the named symbols. Set includeCode=false for lightweight locate mode (~2–4KB): returns Flow, Blast radius (including test files), Relationships, and ranked files with exact symbol:start-end line ranges without source bodies.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -913,9 +915,14 @@ export const tools: ToolDefinition[] = [
           type: 'string',
           description: 'One or more symbol names, source files, or short code terms separated by spaces. Use "ObSqlTransControl::end_trans ob_sql_trans_control.cpp" to combine a symbol and file, or "mutateElement renderScene" to explore a call flow.',
         },
+        includeCode: {
+          type: 'boolean',
+          default: true,
+          description: 'When true (default), return relevant verbatim source code. When false (lightweight locate mode, ~2–4KB), omit source bodies and return only Flow, Blast radius, Relationships, and ranked file/symbol :start-end locations — ideal for broad multi-file discovery on large repos before parallel Read and callers/refs.',
+        },
         maxFiles: {
           type: 'number',
-          description: 'Maximum number of source files, 1–20. Omit for an adaptive default: 4 below 150 indexed files, 5 below 500, otherwise 8. Output also has a character budget.',
+          description: 'Maximum number of files, 1–20. Omit for an adaptive default (4 below 150 indexed files, 5 below 500, 6 otherwise; 12 in includeCode=false locate mode). Output also has a character budget.',
         },
         projectPath: projectPathProperty,
       },

@@ -1885,7 +1885,12 @@ export class ToolHandler {
     } catch {
       budget = getExploreOutputBudget(Infinity);
     }
-    const maxFiles = clamp((args.maxFiles as number) || budget.defaultMaxFiles, 1, 20);
+    const locateOnly = args.includeCode === false;
+    const maxFiles = clamp(
+      (args.maxFiles as number) || (locateOnly ? 12 : budget.defaultMaxFiles),
+      1,
+      20,
+    );
     const diag = ExploreDiagnostics.start(query, projectRoot, budget, maxFiles, indexedFileCount);
     diag?.attachQueryIntent(queryIntent);
 
@@ -1946,7 +1951,7 @@ export class ToolHandler {
     // if X changes" — gets its definition and every line that depends on it,
     // sized to the symbol rather than to the budget (#3407). A query that pins
     // a file, a line or a copybook keeps the general path, which owns those.
-    if (pinnedFiles.length === 0 && unresolvedPathSpans.length === 0 && lineAnchors.length === 0) {
+    if (!locateOnly && pinnedFiles.length === 0 && unresolvedPathSpans.length === 0 && lineAnchors.length === 0) {
       const oneSymbol = this.exploreOneSymbol(cg, matchQuery, query, projectRoot, budget, maxFiles, indexedFileCount);
       if (oneSymbol) return oneSymbol;
     }
@@ -3147,6 +3152,94 @@ export class ToolHandler {
           kinds: kindMix(group.nodes),
         });
       });
+    }
+
+    if (locateOnly) {
+      const LOCATE_MAX_CHARS = 4_800;
+      const LOCATE_SYMBOLS_PER_FILE = 10;
+      const LOCATE_EXTRA_FILES = 8;
+      const locatedSlice = sortedFiles.slice(0, maxFiles);
+      const locateLines: string[] = ['**Located Files & Symbols (locate mode — source omitted)**', ''];
+      let locatedSymbolCount = 0;
+
+      for (const [fp, group] of locatedSlice) {
+        const nsPrefixes = group.nodes
+          .filter((n) => n.kind === 'namespace')
+          .map((n) => `${n.qualifiedName || n.name}::`)
+          .sort((a, b) => b.length - a.length);
+        const shortLabel = (n: Node): string => {
+          const full = n.qualifiedName || n.name;
+          for (const prefix of nsPrefixes) {
+            if (full.startsWith(prefix) && full.length > prefix.length) return full.slice(prefix.length);
+          }
+          // Trim deep namespace chains like `a::b::c::Class::method` to `Class::method`
+          const parts = full.split('::');
+          if (parts.length > 2) return parts.slice(-2).join('::');
+          return full;
+        };
+
+        const seen = new Set<string>();
+        const candidates = group.nodes
+          .filter((n) => isListedSymbol(n) && n.kind !== 'file' && n.kind !== 'namespace' && n.startLine > 0)
+          .filter((n) => {
+            const key = `${n.name}\0${n.startLine}\0${n.endLine}`;
+            if (seen.has(key)) return false;
+            seen.add(key);
+            return true;
+          })
+          .sort((a, b) => {
+            const qa = questionIds.has(a.id) ? 0 : 1;
+            const qb = questionIds.has(b.id) ? 0 : 1;
+            if (qa !== qb) return qa - qb;
+            const da = a.isDeclaration ? 1 : 0;
+            const db = b.isDeclaration ? 1 : 0;
+            if (da !== db) return da - db;
+            return a.startLine - b.startLine;
+          });
+
+        const tags: string[] = [];
+        if (pinnedSet.has(fp)) tags.push('pinned');
+        if (group.nodes.some((n) => flow.pathNodeIds.has(n.id))) tags.push('flow');
+        const tagSuffix = tags.length > 0 ? ` [${tags.join(', ')}]` : '';
+
+        const shown = candidates.slice(0, LOCATE_SYMBOLS_PER_FILE);
+        locatedSymbolCount += shown.length;
+        const symList = shown
+          .map((n) => {
+            const range = n.endLine && n.endLine > n.startLine ? `${n.startLine}-${n.endLine}` : `${n.startLine}`;
+            return `\`${shortLabel(n)}\` (${n.kind} :${range})`;
+          })
+          .join(', ');
+        const more = candidates.length > shown.length ? `, +${candidates.length - shown.length} more` : '';
+        locateLines.push(`- **\`${fp}\`**${tagSuffix}${symList ? ` — ${symList}${more}` : ''}`);
+      }
+
+      if (sortedFiles.length > locatedSlice.length) {
+        const extra = sortedFiles.slice(locatedSlice.length, locatedSlice.length + LOCATE_EXTRA_FILES).map(([fp]) => `\`${fp}\``);
+        const rem = sortedFiles.length - locatedSlice.length - extra.length;
+        locateLines.push('', `**Other relevant files (+${sortedFiles.length - locatedSlice.length}):** ${extra.join(', ')}${rem > 0 ? `, +${rem} more` : ''}`);
+      }
+
+      const footer = '> Locate mode: use parallel native Read on the exact :start-end ranges above, or `callers`/`refs` to trace call sites.';
+      lines.push(...locateLines, '', footer);
+
+      let summaryLine = `Located ${locatedSymbolCount} symbol${locatedSymbolCount === 1 ? '' : 's'} across ${locatedSlice.length} file${locatedSlice.length === 1 ? '' : 's'} (locate mode — source omitted).`;
+      const pinnedShown = pinnedFiles.filter((fp) => locatedSlice.some(([p]) => p === fp)).length;
+      if (pinnedShown > 0) summaryLine += ` ${pinnedShown} file${pinnedShown === 1 ? '' : 's'} pinned from the query.`;
+      if (unresolvedPathSpans.length > 0) {
+        summaryLine += ` No indexed file uniquely matches ${unresolvedPathSpans.map((s) => `\`${s}\``).join(', ')}.`;
+      }
+      summaryLine += setAsideNote;
+
+      let finalLocate = (flow.text + lines.join('\n')).replace(SUMMARY_SENTINEL, summaryLine);
+      if (finalLocate.length > LOCATE_MAX_CHARS) {
+        const reserve = footer.length + 32;
+        const cut = finalLocate.slice(0, Math.max(400, LOCATE_MAX_CHARS - reserve));
+        const nl = cut.lastIndexOf('\n');
+        finalLocate = (nl > 200 ? cut.slice(0, nl) : cut) + `\n\n... (locate output capped at ${LOCATE_MAX_CHARS} chars)\n\n${footer}`;
+      }
+      diag?.finish(finalLocate, finalLocate.length, LOCATE_MAX_CHARS, locatedSlice.length);
+      return this.textResult(finalLocate);
     }
 
     // Score-proportional byte allocation (CG-12). Every file's share of the
