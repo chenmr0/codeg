@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS files (
     modified_at INTEGER NOT NULL,
     indexed_at INTEGER NOT NULL,
     node_count INTEGER DEFAULT 0,
-    errors TEXT -- JSON array
+    errors TEXT, -- JSON array
+    generated INTEGER DEFAULT NULL -- 1 if tool-generated, 0 if hand-written, NULL if unknown (legacy)
 );
 
 -- Unresolved References: References that need resolution after full indexing
@@ -182,4 +183,16 @@ END;
 CREATE TRIGGER IF NOT EXISTS nodes_macro_evidence_au AFTER UPDATE OF kind, name, signature ON nodes
 WHEN OLD.kind IS NOT NEW.kind OR OLD.name IS NOT NEW.name OR OLD.signature IS NOT NEW.signature BEGIN
     DELETE FROM project_metadata WHERE key = 'resolution:cpp-macro-evidence-clean-v1';
+END;
+
+-- Invalidate persisted Explore summary caches (dominant file + graph stats) on
+-- any direct write to nodes so external or raw-SQL mutations never read stale data.
+CREATE TRIGGER IF NOT EXISTS nodes_explore_cache_ai AFTER INSERT ON nodes BEGIN
+    DELETE FROM project_metadata WHERE key = 'explore:cache-valid-v1';
+END;
+CREATE TRIGGER IF NOT EXISTS nodes_explore_cache_ad AFTER DELETE ON nodes BEGIN
+    DELETE FROM project_metadata WHERE key = 'explore:cache-valid-v1';
+END;
+CREATE TRIGGER IF NOT EXISTS nodes_explore_cache_au AFTER UPDATE ON nodes BEGIN
+    DELETE FROM project_metadata WHERE key = 'explore:cache-valid-v1';
 END;

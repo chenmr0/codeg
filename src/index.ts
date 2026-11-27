@@ -1116,6 +1116,9 @@ export class CodeGraph {
           if (result.success && (result.filesIndexed > 0 || scopeChanged || extractionChanged || semanticChanged || this.queries.isNameSegmentVocabEmpty())) {
             this.queries.rebuildNameSegmentVocab();
           }
+          if (result.success && (result.filesIndexed > 0 || scopeChanged || extractionChanged || semanticChanged || !this.queries.hasValidExploreCaches())) {
+            this.queries.refreshExploreCaches();
+          }
 
           if (walValve) await walValve.foldNow();
           if (result.success && resolutionDiagnostics.length === 0 &&
@@ -1296,6 +1299,7 @@ export class CodeGraph {
         if (result.success) {
           if (this.queries.isNameSegmentVocabEmpty()) this.queries.rebuildNameSegmentVocab();
           else if (filePaths.length > 0) this.queries.insertNameSegmentsForFiles(filePaths);
+          this.queries.refreshExploreCaches();
         }
         if (result.success && this.queries.getMetadata('indexed_language_scope') !== getLanguageScopeKey()) {
           this.queries.setMetadata('indexed_language_scope', getLanguageScopeKey());
@@ -1606,6 +1610,8 @@ export class CodeGraph {
       this.queries.getMetadata('repair:cpp-include-targets-v1') === 'done' &&
       this.queries.getMetadata('indexed_with_version') === CodeGraphPackageVersion &&
       this.queries.getMetadata('indexed_with_extraction_version') === String(EXTRACTION_VERSION) &&
+      this.queries.hasValidExploreCaches() &&
+      !this.queries.hasNullGeneratedFiles() &&
       this.db.getWalSizeBytes() < resolveWalValveMb(process.env.CODEGRAPH_WAL_VALVE_MB) * 1024 * 1024 &&
       this.hasPortableCompletionProof();
   }
@@ -2138,6 +2144,16 @@ export class CodeGraph {
             this.queries.getNodeAndEdgeCount().nodes < 20_000;
           if (shouldFullRebuild) this.queries.rebuildNameSegmentVocab();
           else if (changed.length > 0) this.queries.insertNameSegmentsForFiles(changed);
+          if (this.queries.hasNullGeneratedFiles()) this.queries.backfillGeneratedFlags(this.projectRoot);
+          this.queries.refreshExploreCaches();
+        } else {
+          // Even if a few unparseable files made sync incomplete, the graph is
+          // still queried by Explore — keep files.generated and persisted Explore
+          // caches populated so cold-start latency stays low.
+          if (this.queries.hasNullGeneratedFiles()) this.queries.backfillGeneratedFlags(this.projectRoot);
+          if (hasSuccessfulChangedFiles || result.filesRemoved > 0 || !this.queries.hasValidExploreCaches()) {
+            this.queries.refreshExploreCaches();
+          }
         }
 
         // Synthesis/conformance may append more edges after the final reference

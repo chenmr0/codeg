@@ -68,6 +68,7 @@ class NativeExploreQueries extends QueryBuilder {
     if (this.schemaVersion !== undefined && this.schemaVersion !== schemaVersion) {
       // DDL/rebuild invalidates connection-derived statements, not just data.
       super.rebind(this.connection);
+      this.hasGeneratedColumnFlag = undefined;
       this.readStamp = undefined;
     }
     this.schemaVersion = schemaVersion;
@@ -77,6 +78,19 @@ class NativeExploreQueries extends QueryBuilder {
     this.readStamp = this.connection.inTransaction === false ? stamp : undefined;
   }
 
+  private hasGeneratedColumnFlag: boolean | undefined;
+
+  private hasGeneratedColumn(): boolean {
+    if (this.hasGeneratedColumnFlag !== undefined) return this.hasGeneratedColumnFlag;
+    try {
+      const cols = this.connection.prepare('PRAGMA table_info(files)').all() as Array<{ name: string }>;
+      this.hasGeneratedColumnFlag = cols.some((c) => c.name === 'generated');
+    } catch {
+      this.hasGeneratedColumnFlag = false;
+    }
+    return this.hasGeneratedColumnFlag;
+  }
+
   override getFileByPath(file: string) {
     const record = super.getFileByPath(file);
     return record ? { ...record, generated: this.getGeneratedPathsAmong([file]).has(file) } : null;
@@ -84,24 +98,65 @@ class NativeExploreQueries extends QueryBuilder {
 
   override getAllFiles() {
     const snapshots = this.currentSources();
-    return super.getAllFiles().map(record => ({
-      ...record,
-      // Delay absent legacy metadata until a caller asks for the flag.
-      get generated() {
-        const source = snapshots.get(record.path).content;
-        return source !== undefined && detectGeneratedFile(record.path, source);
-      },
-    }));
+    const persisted = this.hasGeneratedColumn() ? this.readGeneratedFlagsAll() : null;
+    return super.getAllFiles().map(record => {
+      const stored = persisted?.get(record.path);
+      if (stored === 0 || stored === 1) return { ...record, generated: stored === 1 };
+      return {
+        ...record,
+        // Delay absent legacy metadata until a caller asks for the flag.
+        get generated() {
+          const source = snapshots.get(record.path).content;
+          return source !== undefined && detectGeneratedFile(record.path, source);
+        },
+      };
+    });
   }
 
-  // The native files table predates upstream's generated column. Reconstruct
-  // that index-time fact with the SAME detector, only from hash-verified bytes.
+  private readGeneratedFlagsAll(): Map<string, number | null> {
+    const map = new Map<string, number | null>();
+    try {
+      const rows = this.connection.prepare('SELECT path, generated FROM files').all() as Array<{
+        path: string;
+        generated: number | null;
+      }>;
+      for (const r of rows) map.set(r.path, r.generated);
+    } catch { /* ignore */ }
+    return map;
+  }
+
+  // Use the persisted files.generated column when populated (v11+), falling
+  // back to hash-verified disk detection only for NULL/legacy rows.
   override getGeneratedPathsAmong(paths: Iterable<string>): Set<string> {
     const result = new Set<string>();
-    const snapshots = this.currentSources();
-    for (const file of new Set(paths)) {
-      const snapshot = snapshots.get(file);
-      if (snapshot.content !== undefined && detectGeneratedFile(file, snapshot.content)) result.add(file);
+    const unique = [...new Set(paths)];
+    if (unique.length === 0) return result;
+    const unknown: string[] = [];
+    if (this.hasGeneratedColumn()) {
+      const CHUNK = 500;
+      const seen = new Set<string>();
+      for (let i = 0; i < unique.length; i += CHUNK) {
+        const chunk = unique.slice(i, i + CHUNK);
+        const placeholders = chunk.map(() => '?').join(',');
+        const rows = this.connection
+          .prepare(`SELECT path, generated FROM files WHERE path IN (${placeholders})`)
+          .all(...chunk) as Array<{ path: string; generated: number | null }>;
+        for (const r of rows) {
+          seen.add(r.path);
+          if (r.generated === 1) result.add(r.path);
+          else if (r.generated === null || r.generated === undefined) unknown.push(r.path);
+        }
+      }
+      for (const p of unique) if (!seen.has(p)) unknown.push(p);
+    } else {
+      unknown.push(...unique);
+    }
+    if (unknown.length > 0) {
+      const snapshots = this.currentSources();
+      for (const file of unknown) {
+        const snapshot = snapshots.get(file);
+        if (snapshot.content !== undefined && detectGeneratedFile(file, snapshot.content)) result.add(file);
+      }
     }
     return result;
   }

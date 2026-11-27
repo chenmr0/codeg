@@ -38,6 +38,7 @@ import { memoryBudgetBytes } from '../resolution/memory-budget';
 import type { CppMacroDefinition } from './declaration-macros';
 import { buildMacroContext, formatMacroScanMetrics, isMacroSource, type ParserMacroContext } from './macro-scan';
 import { isRetryableParseWorkerError } from './wasm-errors';
+import { detectGeneratedFile } from '../upstream-explore/extraction/generated-detection';
 import {
   StoreWriter,
   type StoreBundle,
@@ -2712,6 +2713,7 @@ export class ExtractionOrchestrator {
       indexedAt: Date.now(),
       nodeCount: result.nodes.length,
       errors: result.errors.length > 0 ? result.errors : undefined,
+      generated: detectGeneratedFile(filePath, content),
     };
     return finalizeStoreBundle(result, filePath, language, file);
   }
@@ -2869,6 +2871,7 @@ export class ExtractionOrchestrator {
       indexedAt: Date.now(),
       nodeCount: result.nodes.length,
       errors: result.errors.length > 0 ? result.errors : undefined,
+      generated: detectGeneratedFile(filePath, content),
     };
     measureStore(detail, 'fileMs', () => this.queries.upsertFile(fileRecord));
     if (detail) detail.files++;

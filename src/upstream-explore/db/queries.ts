@@ -1,5 +1,10 @@
 import { subgraphEdgeSql } from './subgraph-edge-plan';
-import { NAME_SUBSTRING_KINDS, buildNameSubstringIndex, searchNameSubstring, type NameSubstringIndex, type ScanOrder } from './name-substring-index';
+import {
+  buildDistinctNameSubstringIndex,
+  matchDistinctNamesBySubstring,
+  type DistinctNameSubstringIndex,
+  type ScanOrder,
+} from './name-substring-index';
 /**
  * Database Queries
  *
@@ -1330,9 +1335,64 @@ export class QueryBuilder {
     }
     const stamp = this.getChangeStamp();
     if (this.dominantFileMemo?.stamp === stamp) return this.dominantFileMemo.value;
+    const persisted = this.readPersistedExploreCache<{
+      candidates?: Array<{ file_path: string; edge_count: number }>;
+    }>('explore:dominant-candidates-v1');
+    if (persisted && Array.isArray(persisted.candidates)) {
+      this.dominantFileMemo = { stamp, value: persisted.candidates };
+      return persisted.candidates;
+    }
     const value = this.computeDominantFileCandidates();
     this.dominantFileMemo = { stamp, value };
     return value;
+  }
+
+  /**
+   * Read an index-time persisted Explore summary from `project_metadata` iff
+   * outside a transaction, `explore:cache-valid-v1 = '1'`, and the live
+   * `(nodeCount, edgeCount, maxEdgeId)` fingerprint matches. Returns null on
+   * legacy DBs, raw test DBs without `project_metadata`, or after any mutation.
+   */
+  private readPersistedExploreCache<T extends Record<string, unknown>>(metaKey: string): T | null {
+    if (this.db.inTransaction !== false) return null;
+    const check = this.memoizedRead('persistedExploreCheck', () => {
+      try {
+        const validRow = this.db
+          .prepare("SELECT value FROM project_metadata WHERE key = 'explore:cache-valid-v1'")
+          .get() as { value: string } | undefined;
+        if (validRow?.value !== '1') return null;
+        return this.db
+          .prepare(
+            `SELECT
+              (SELECT COUNT(*) FROM nodes) AS nodeCount,
+              (SELECT COUNT(*) FROM edges) AS edgeCount,
+              (SELECT IFNULL(MAX(id), 0) FROM edges) AS maxEdgeId`
+          )
+          .get() as { nodeCount: number; edgeCount: number; maxEdgeId: number };
+      } catch {
+        return null;
+      }
+    });
+    if (!check) return null;
+    try {
+      const row = this.db
+        .prepare('SELECT value FROM project_metadata WHERE key = ?')
+        .get(metaKey) as { value: string } | undefined;
+      if (!row?.value) return null;
+      const parsed = JSON.parse(row.value) as T & {
+        nodeCount?: number;
+        edgeCount?: number;
+        maxEdgeId?: number;
+      };
+      if (
+        parsed.nodeCount === check.nodeCount &&
+        parsed.edgeCount === check.edgeCount &&
+        parsed.maxEdgeId === check.maxEdgeId
+      ) {
+        return parsed;
+      }
+    } catch { /* fallback to live query */ }
+    return null;
   }
 
   /**
@@ -2188,8 +2248,27 @@ export class QueryBuilder {
     if (this.shouldUseLikePrefilter() && !query.includes('\0')) {
       const required = likeLiteralRuns(query);
       if (required.length) {
-        const runs = this.memoizedRead('likeLiteralRuns', () => this.readLikeLiteralRuns());
-        if (runs !== null && required.some(part => !runs.includes(part))) return [];
+        // On very large graphs (>= 50k nodes), scanning all distinct names +
+        // qualified_names to build the LIKE prefilter takes 2.5-4.2s — far more
+        // than a handful of direct SQL LIKE fallbacks (~100-200ms each). Defer
+        // building it until call #12 on the same DB revision so normal queries
+        // never pay the cold-start scan while long pasted-prose queries still
+        // skip dozens of repeated scans.
+        let usePrefilter = true;
+        if (this.db.inTransaction === false) {
+          const tracker = this.memoizedRead('likeFallbackHits', () => ({ count: 0 }));
+          if (tracker) {
+            tracker.count++;
+            if (tracker.count < 12 && !this.readMemos.has('likeLiteralRuns')) {
+              const approxNodes = this.getStats().nodeCount;
+              if (approxNodes >= 50_000) usePrefilter = false;
+            }
+          }
+        }
+        if (usePrefilter) {
+          const runs = this.memoizedRead('likeLiteralRuns', () => this.readLikeLiteralRuns());
+          if (runs !== null && required.some(part => !runs.includes(part))) return [];
+        }
       }
     }
 
@@ -2392,17 +2471,26 @@ export class QueryBuilder {
 
     // Explore asks this four times for every word of its query, and the
     // leading `%` makes each one a scan of every node of those kinds (#2620).
-    // The in-memory index answers with the same rows in the same order: ties
-    // in length come out in the order SQLite's plan for this very statement
-    // reads rows, the kind index's or the table's. Anything it can't answer
-    // exactly (no kind filter, a language filter, a `%` in the word, another
-    // plan, a transaction) is asked of SQLite.
-    if (kinds && kinds.length > 0 && !(languages && languages.length > 0)) {
-      const index = this.memoizedRead('nameSubstringIndex', () => this.readNameSubstringIndex());
-      const order = index ? this.substringScanOrder(index, sql, params, excludePrefix ? 2 : 1) : null;
-      const rowids = order ? searchNameSubstring(index!.index, substring, kinds, excludePrefix === true, limit, order) : null;
-      if (rowids) {
-        return this.getNodeRowsByRowid(rowids).map((row) => ({ node: rowToNode(row), score: 1.0 }));
+    // Matching against the shared distinct-name haystack (from the covering
+    // `idx_nodes_name` index) avoids both repeated LIKE scans AND a cold-start
+    // full-table scan of all node rows, while returning the exact same rows in
+    // SQLite's exact length + scan-order tie-break order.
+    if (kinds && kinds.length > 0 && !(languages && languages.length > 0) && limit >= 0) {
+      const memo = this.memoizedRead('nameSubstringIndex', () => this.readNameSubstringIndex());
+      const order = memo ? this.substringScanOrder(memo, sql, params, excludePrefix ? 2 : 1) : null;
+      if (memo && order) {
+        const matched = this.searchNodesByDistinctNameIndex(
+          memo.index,
+          memo.idxShape,
+          substring,
+          kinds,
+          excludePrefix === true,
+          limit,
+          order,
+        );
+        if (matched !== null) {
+          return matched;
+        }
       }
     }
 
@@ -2421,7 +2509,7 @@ export class QueryBuilder {
    * asked of SQLite once per statement shape. Null for any other plan.
    */
   private substringScanOrder(
-    memo: { index: NameSubstringIndex; plans: Map<string, ScanOrder | null> },
+    memo: { index: DistinctNameSubstringIndex; idxShape: 'kind' | 'kind4'; plans: Map<string, ScanOrder | null> },
     sql: string,
     params: readonly (string | number)[],
     patternCount: number,
@@ -2449,11 +2537,15 @@ export class QueryBuilder {
   }
 
   /**
-   * Every node of the kinds the name-substring index holds, read in
-   * idx_nodes_kind order (kind, file_path, start_line, id): the order its
-   * results break length ties by.
+   * Build the distinct-name substring haystack from the covering `idx_nodes_name`
+   * index (shared with fuzzyNames via `allNodeNames`) and validate `idx_nodes_kind`
+   * shape so equal-length ties match SQLite's exact scan order.
    */
-  private readNameSubstringIndex(): { index: NameSubstringIndex; plans: Map<string, ScanOrder | null> } | null {
+  private readNameSubstringIndex(): {
+    index: DistinctNameSubstringIndex;
+    idxShape: 'kind' | 'kind4';
+    plans: Map<string, ScanOrder | null>;
+  } | null {
     // Native indexes use (kind), upstream uses (kind,file_path,start_line,id).
     // An index NAME is not its ordering contract: inspect all key columns,
     // directions and collations before reproducing SQLite's stable length ties.
@@ -2461,40 +2553,133 @@ export class QueryBuilder {
       .filter((row: { key: number }) => row.key === 1) as Array<{ name: string; desc: number; coll: string }>;
     if (columns.some(row => row.desc !== 0 || row.coll !== 'BINARY')) return null;
     const shape = columns.map(row => row.name).join(',');
-    const order = shape === 'kind' ? 'kind, rowid'
-      : shape === 'kind,file_path,start_line,id' ? 'kind, file_path, start_line, id, rowid' : null;
-    if (!order) return null;
-    const rows = this.db
-      .prepare(
-        `SELECT rowid AS rowid, kind, CAST(name AS BLOB) AS name_blob FROM nodes WHERE kind IN (${NAME_SUBSTRING_KINDS.map(() => '?').join(',')})`
-        + ` ORDER BY ${order}`
-      )
-      .all(...NAME_SUBSTRING_KINDS) as Array<{ rowid: number; kind: string; name_blob: Uint8Array }>;
-    // BLOB transport preserves NUL on bindings whose TEXT read truncates it;
-    // the substring index deliberately rejects NUL rather than mis-matching.
-    const index = buildNameSubstringIndex(rows.map(row => ({
-      rowid: row.rowid, kind: row.kind, name: Buffer.from(row.name_blob).toString('utf8'),
-    })));
-    return index ? { index, plans: new Map() } : null;
+    const idxShape = shape === 'kind' ? 'kind'
+      : shape === 'kind,file_path,start_line,id' ? 'kind4' : null;
+    if (!idxShape) return null;
+    const distinctNames = this.memoizedRead('allNodeNames', () => this.getAllNodeNames()) ?? this.getAllNodeNames();
+    const index = buildDistinctNameSubstringIndex(distinctNames);
+    return index ? { index, idxShape, plans: new Map() } : null;
   }
 
-  /** Whole node rows for `rowids`, in that order; a rowid no longer present is skipped. */
-  private getNodeRowsByRowid(rowids: readonly number[]): NodeRow[] {
-    if (rowids.length === 0) return [];
-    const byRowid = new Map<number, NodeRow>();
-    for (let i = 0; i < rowids.length; i += SQLITE_PARAM_CHUNK_SIZE) {
-      const chunk = rowids.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
-      const rows = this.db
-        .prepare(`SELECT rowid AS rowid_, nodes.* FROM nodes WHERE rowid IN (${chunk.map(() => '?').join(',')})`)
-        .all(...chunk) as Array<NodeRow & { rowid_: number }>;
-      for (const row of rows) byRowid.set(row.rowid_, row);
+  /** UTF-8 BINARY string comparison matching SQLite's BINARY collation. */
+  private static binaryCompare(a: string, b: string): number {
+    if (a === b) return 0;
+    // Fast path: UTF-16 code-unit order matches UTF-8 byte order for all BMP
+    // characters (U+0000..U+FFFF); only surrogate pairs differ.
+    let hasSurrogate = false;
+    for (let i = 0; i < a.length; i++) {
+      const c = a.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdfff) { hasSurrogate = true; break; }
     }
-    const out: NodeRow[] = [];
-    for (const rowid of rowids) {
-      const row = byRowid.get(rowid);
-      if (row) out.push(row);
+    if (!hasSurrogate) {
+      for (let i = 0; i < b.length; i++) {
+        const c = b.charCodeAt(i);
+        if (c >= 0xd800 && c <= 0xdfff) { hasSurrogate = true; break; }
+      }
     }
-    return out;
+    if (!hasSurrogate) return a < b ? -1 : 1;
+    return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  }
+
+  /**
+   * Resolve substring matches by fetching complete ascending `length(name)`
+   * buckets via `idx_nodes_name` (`+kind` prevents switching to `idx_nodes_kind`)
+   * and stopping as soon as `limit` rows have been collected at a length-bucket
+   * boundary. Ties within each equal-length bucket are ordered identically to
+   * SQLite's chosen plan (`rowid` or `idx_nodes_kind`).
+   */
+  private searchNodesByDistinctNameIndex(
+    index: DistinctNameSubstringIndex,
+    idxShape: 'kind' | 'kind4',
+    substring: string,
+    kinds: readonly string[],
+    excludePrefix: boolean,
+    limit: number,
+    order: ScanOrder,
+  ): SearchResult[] | null {
+    const matched = matchDistinctNamesBySubstring(index, substring, excludePrefix);
+    if (matched === null) return null;
+    if (matched.length === 0 || limit === 0) return [];
+
+    const { names, charLengths } = index;
+    const kindPlaceholders = kinds.map(() => '?').join(',');
+    const maxNamesPerQuery = Math.max(1, SQLITE_PARAM_CHUNK_SIZE - kinds.length - 16);
+    const collected: Array<NodeRow & { rowid_: number; charLen_: number }> = [];
+    const nameLenMap = new Map<string, number>();
+
+    const compareRows = (
+      a: NodeRow & { rowid_: number; charLen_: number },
+      b: NodeRow & { rowid_: number; charLen_: number },
+    ): number => {
+      const lenDiff = a.charLen_ - b.charLen_;
+      if (lenDiff !== 0) return lenDiff;
+      if (order === 'rowid') return a.rowid_ - b.rowid_;
+      const kindDiff = QueryBuilder.binaryCompare(a.kind, b.kind);
+      if (kindDiff !== 0) return kindDiff;
+      if (idxShape === 'kind4') {
+        const fpDiff = QueryBuilder.binaryCompare(a.file_path, b.file_path);
+        if (fpDiff !== 0) return fpDiff;
+        if (a.start_line !== b.start_line) return a.start_line - b.start_line;
+        const idDiff = QueryBuilder.binaryCompare(a.id, b.id);
+        if (idDiff !== 0) return idDiff;
+      }
+      return a.rowid_ - b.rowid_;
+    };
+
+    let pos = 0;
+    let batchTarget = 128;
+    let sqlQueries = 0;
+
+    while (pos < matched.length) {
+      // Gather one or more COMPLETE charLength buckets up to batchTarget names.
+      const batchNames: string[] = [];
+      while (pos < matched.length) {
+        const bucketLen = charLengths[matched[pos]!]!;
+        // Include every matching name with this exact charLength so tie-breaking
+        // at the bucket boundary is exact.
+        while (pos < matched.length && charLengths[matched[pos]!] === bucketLen) {
+          const name = names[matched[pos]!]!;
+          batchNames.push(name);
+          nameLenMap.set(name, bucketLen);
+          pos++;
+        }
+        if (batchNames.length >= batchTarget) break;
+      }
+
+      const batchRows: Array<NodeRow & { rowid_: number; charLen_: number }> = [];
+      for (let i = 0; i < batchNames.length; i += maxNamesPerQuery) {
+        const chunk = batchNames.slice(i, i + maxNamesPerQuery);
+        const namePlaceholders = chunk.map(() => '?').join(',');
+        const rows = this.db
+          .prepare(
+            `SELECT rowid AS rowid_, nodes.* FROM nodes WHERE name IN (${namePlaceholders}) AND +kind IN (${kindPlaceholders})`
+          )
+          .all(...chunk, ...kinds) as Array<NodeRow & { rowid_: number }>;
+        sqlQueries++;
+        for (const row of rows) {
+          batchRows.push(Object.assign(row, { charLen_: nameLenMap.get(row.name) ?? row.name.length }));
+        }
+      }
+
+      if (batchRows.length > 0) {
+        batchRows.sort(compareRows);
+        for (const row of batchRows) collected.push(row);
+      }
+
+      if (collected.length >= limit) {
+        return collected.slice(0, limit).map((row) => ({ node: rowToNode(row), score: 1.0 }));
+      }
+
+      // Safety valve: if many short distinct names had non-matching kinds and
+      // thousands remain, let SQLite's LIKE scan finish instead of issuing
+      // dozens of IN chunks.
+      if (sqlQueries >= 12 && matched.length - pos > 4000) {
+        return null;
+      }
+      if (batchTarget < 512) batchTarget = Math.min(512, batchTarget * 2);
+    }
+
+    return collected.map((row) => ({ node: rowToNode(row), score: 1.0 }));
   }
 
   // ===========================================================================
@@ -4052,10 +4237,25 @@ export class QueryBuilder {
    */
   getAllNodeNames(): string[] {
     if (!this.stmts.getAllNodeNames) {
-      this.stmts.getAllNodeNames = this.db.prepare('SELECT CAST(name AS BLOB) AS name_blob FROM (SELECT DISTINCT name FROM nodes)');
+      // Fast NUL-safe scan via covering `idx_nodes_name`: avoid allocating a
+      // Uint8Array + Buffer decode for normal identifiers while still reading
+      // full raw bytes whenever a name contains an embedded NUL byte.
+      this.stmts.getAllNodeNames = this.db.prepare(
+        "SELECT name, CASE WHEN instr(CAST(name AS BLOB), X'00') > 0 THEN CAST(name AS BLOB) ELSE NULL END AS nul_blob FROM (SELECT DISTINCT name FROM nodes)"
+      );
     }
-    const rows = this.stmts.getAllNodeNames.all() as Array<{ name_blob: Uint8Array }>;
-    return rows.map((r) => Buffer.from(r.name_blob).toString('utf8'));
+    const rows = this.stmts.getAllNodeNames.all() as Array<{ name: string; nul_blob: Uint8Array | null }>;
+    const out = new Array<string>(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i]!;
+      if (r.nul_blob !== null) {
+        const b = r.nul_blob;
+        out[i] = Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString('utf8');
+      } else {
+        out[i] = r.name;
+      }
+    }
+    return out;
   }
 
   /**
@@ -4470,49 +4670,57 @@ export class QueryBuilder {
    * Get graph statistics
    */
   getStats(): GraphStats {
-    // Single query for all three aggregate counts
-    const counts = this.db.prepare(`
-      SELECT
-        (SELECT COUNT(*) FROM nodes) AS node_count,
-        (SELECT COUNT(*) FROM edges) AS edge_count,
-        (SELECT COUNT(*) FROM files) AS file_count
-    `).get() as { node_count: number; edge_count: number; file_count: number };
+    const compute = (): GraphStats => {
+      const persisted = this.readPersistedExploreCache<{ stats?: GraphStats }>('explore:graph-stats-v1');
+      if (persisted?.stats) {
+        return { ...persisted.stats, lastUpdated: Date.now() };
+      }
 
-    const nodesByKind = {} as Record<NodeKind, number>;
-    const nodeKindRows = this.db
-      .prepare('SELECT kind, COUNT(*) as count FROM nodes GROUP BY kind')
-      .all() as Array<{ kind: string; count: number }>;
-    for (const row of nodeKindRows) {
-      nodesByKind[row.kind as NodeKind] = row.count;
-    }
+      // Single query for all three aggregate counts
+      const counts = this.db.prepare(`
+        SELECT
+          (SELECT COUNT(*) FROM nodes) AS node_count,
+          (SELECT COUNT(*) FROM edges) AS edge_count,
+          (SELECT COUNT(*) FROM files) AS file_count
+      `).get() as { node_count: number; edge_count: number; file_count: number };
 
-    const edgesByKind = {} as Record<EdgeKind, number>;
-    const edgeKindRows = this.db
-      .prepare('SELECT kind, COUNT(*) as count FROM edges GROUP BY kind')
-      .all() as Array<{ kind: string; count: number }>;
-    for (const row of edgeKindRows) {
-      edgesByKind[row.kind as EdgeKind] = row.count;
-    }
+      const nodesByKind = {} as Record<NodeKind, number>;
+      const nodeKindRows = this.db
+        .prepare('SELECT kind, COUNT(*) as count FROM nodes GROUP BY kind')
+        .all() as Array<{ kind: string; count: number }>;
+      for (const row of nodeKindRows) {
+        nodesByKind[row.kind as NodeKind] = row.count;
+      }
 
-    const filesByLanguage = {} as Record<Language, number>;
-    const languageRows = this.db
-      .prepare('SELECT language, COUNT(*) as count FROM files GROUP BY language')
-      .all() as Array<{ language: string; count: number }>;
-    for (const row of languageRows) {
-      filesByLanguage[row.language as Language] = row.count;
-    }
+      const edgesByKind = {} as Record<EdgeKind, number>;
+      const edgeKindRows = this.db
+        .prepare('SELECT kind, COUNT(*) as count FROM edges GROUP BY kind')
+        .all() as Array<{ kind: string; count: number }>;
+      for (const row of edgeKindRows) {
+        edgesByKind[row.kind as EdgeKind] = row.count;
+      }
 
-    return {
-      nodeCount: counts.node_count,
-      edgeCount: counts.edge_count,
-      fileCount: counts.file_count,
-      nodesByKind,
-      edgesByKind,
-      filesByLanguage,
-      dbSizeBytes: 0, // Set by caller using DatabaseConnection.getSize()
-      walSizeBytes: 0, // Set by caller using DatabaseConnection.getWalSizeBytes()
-      lastUpdated: Date.now(),
+      const filesByLanguage = {} as Record<Language, number>;
+      const languageRows = this.db
+        .prepare('SELECT language, COUNT(*) as count FROM files GROUP BY language')
+        .all() as Array<{ language: string; count: number }>;
+      for (const row of languageRows) {
+        filesByLanguage[row.language as Language] = row.count;
+      }
+
+      return {
+        nodeCount: counts.node_count,
+        edgeCount: counts.edge_count,
+        fileCount: counts.file_count,
+        nodesByKind,
+        edgesByKind,
+        filesByLanguage,
+        dbSizeBytes: 0, // Set by caller using DatabaseConnection.getSize()
+        walSizeBytes: 0, // Set by caller using DatabaseConnection.getWalSizeBytes()
+        lastUpdated: Date.now(),
+      };
     };
+    return this.memoizedRead('graphStats', compute) ?? compute();
   }
 
   // ===========================================================================
@@ -4575,7 +4783,7 @@ export class QueryBuilder {
 
   private fuzzyNames(): { names: string[]; lowered: string; starts: Int32Array } {
     const read = (): { names: string[]; lowered: string; starts: Int32Array } => {
-      const names = this.getAllNodeNames();
+      const names = this.memoizedRead('allNodeNames', () => this.getAllNodeNames()) ?? this.getAllNodeNames();
       const lowered = names.map((name) => name.toLowerCase());
       const starts = new Int32Array(names.length + 1);
       for (let i = 0; i < lowered.length; i++) starts[i + 1] = starts[i]! + lowered[i]!.length + 1;

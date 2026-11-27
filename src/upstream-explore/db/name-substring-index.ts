@@ -48,13 +48,82 @@ export interface NameSubstringIndex {
   readonly entryLength: Int32Array;
 }
 
+export interface DistinctNameSubstringIndex {
+  /** Every distinct node name (exact original string). */
+  readonly names: readonly string[];
+  /** Every distinct ASCII-lowercased name, each followed by {@link SEPARATOR}. */
+  readonly hay: string;
+  /** Where each distinct name starts in `hay`, plus one past the end. */
+  readonly starts: Int32Array;
+  /** SQLite `length(name)` (Unicode code point count) for each distinct name. */
+  readonly charLengths: Int32Array;
+}
+
+/**
+ * Build a lightweight substring index over distinct node names only (typically
+ * 3-5x fewer entries than all node rows and readable via the covering
+ * `idx_nodes_name` index). Returns null if any name contains the separator.
+ */
+export function buildDistinctNameSubstringIndex(
+  distinctNames: readonly string[],
+): DistinctNameSubstringIndex | null {
+  const count = distinctNames.length;
+  const loweredNames = new Array<string>(count);
+  const starts = new Int32Array(count + 1);
+  const charLengths = new Int32Array(count);
+  let offset = 0;
+  for (let i = 0; i < count; i++) {
+    const name = distinctNames[i]!;
+    const lowered = asciiLower(name);
+    if (lowered.includes(SEPARATOR)) return null;
+    loweredNames[i] = lowered;
+    starts[i] = offset;
+    offset += lowered.length + SEPARATOR.length;
+    charLengths[i] = sqliteLength(name);
+  }
+  starts[count] = offset;
+  return {
+    names: distinctNames,
+    hay: loweredNames.join(SEPARATOR) + SEPARATOR,
+    starts,
+    charLengths,
+  };
+}
+
+/**
+ * Return indices into `index.names` for every distinct name matching
+ * `name LIKE '%substring%'` (and optionally `NOT LIKE 'substring%'`), sorted by
+ * ascending SQLite character length. Returns null when the pattern cannot be
+ * answered here (empty, contains `%`, or contains the separator).
+ */
+export function matchDistinctNamesBySubstring(
+  index: DistinctNameSubstringIndex,
+  substring: string,
+  excludePrefix: boolean,
+): number[] | null {
+  const needle = asciiLower(substring);
+  if (needle.length === 0 || needle.includes('%') || needle.includes(SEPARATOR)) return null;
+  const { hay, starts, charLengths } = index;
+  const matcher = patternMatcher(needle);
+  const matched: number[] = [];
+  for (let at = matcher.next(hay, 0); at >= 0; ) {
+    const nameIdx = nameAt(starts, at);
+    if (!(excludePrefix && matcher.startsAt(hay, starts[nameIdx]!))) {
+      matched.push(nameIdx);
+    }
+    at = matcher.next(hay, starts[nameIdx + 1]!);
+  }
+  matched.sort((a, b) => charLengths[a]! - charLengths[b]!);
+  return matched;
+}
+
 /** Lowercase ASCII letters only, as SQLite's LIKE compares them. */
 function asciiLower(text: string): string {
   return /[A-Z]/.test(text) ? text.replace(/[A-Z]+/g, (run) => run.toLowerCase()) : text;
 }
 
 /** `length(text)` as SQLite counts it: characters, so a surrogate pair is one. */
-function sqliteLength(text: string): number {
+export function sqliteLength(text: string): number {
   let length = text.length;
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);

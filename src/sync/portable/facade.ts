@@ -5,7 +5,7 @@ import { appendAdaptiveLog, formatAdaptiveDecision } from "../adaptive-log";
 import { resolveSyncPolicy, resolvedSyncPolicy } from "../sync-policy";
 import { randomUUID } from "node:crypto";
 import type { CodeGraph, SyncOptions, IndexDataReadiness } from "../../index";
-import { DatabaseOpenError } from "../../db";
+import { DatabaseOpenError, SchemaMigrationRequiredError } from "../../db";
 import {
   PortableCoordinator,
   PortableBusyError,
@@ -132,8 +132,20 @@ class PortableFacade {
     try {
       this.getReader();
     } catch (error) {
-      this.close();
-      throw error;
+      if (!this.readOnly && error instanceof SchemaMigrationRequiredError) {
+        try {
+          // Run schema migrations under the writer lease so upgrading CodeGraph
+          // seamlessly upgrades existing portable databases on first writable open.
+          this.writeSync(() => {});
+          this.getReader();
+        } catch (upgradeError) {
+          this.close();
+          throw upgradeError;
+        }
+      } else {
+        this.close();
+        throw error;
+      }
     }
   }
   private track<T>(work: Promise<T>): Promise<T> {

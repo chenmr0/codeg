@@ -9,7 +9,7 @@ import { SqliteDatabase } from './sqlite-adapter';
 /**
  * Current schema version
  */
-export const CURRENT_SCHEMA_VERSION = 10;
+export const CURRENT_SCHEMA_VERSION = 11;
 
 /**
  * Migration definition
@@ -158,6 +158,28 @@ const migrations: Migration[] = [
           name TEXT NOT NULL,
           PRIMARY KEY (segment, name)
         ) WITHOUT ROWID;
+      `);
+    },
+  },
+  {
+    version: 11,
+    description: 'Persist files.generated and Explore summary cache invalidation triggers for fast cold-start Explore',
+    up: (db) => {
+      const columns = db.prepare('PRAGMA table_info(files)').all() as Array<{ name: string }>;
+      if (!columns.some((col) => col.name === 'generated')) {
+        db.exec('ALTER TABLE files ADD COLUMN generated INTEGER DEFAULT NULL');
+      }
+      db.exec(`
+        DELETE FROM project_metadata WHERE key = 'explore:cache-valid-v1';
+        CREATE TRIGGER IF NOT EXISTS nodes_explore_cache_ai AFTER INSERT ON nodes BEGIN
+          DELETE FROM project_metadata WHERE key = 'explore:cache-valid-v1';
+        END;
+        CREATE TRIGGER IF NOT EXISTS nodes_explore_cache_ad AFTER DELETE ON nodes BEGIN
+          DELETE FROM project_metadata WHERE key = 'explore:cache-valid-v1';
+        END;
+        CREATE TRIGGER IF NOT EXISTS nodes_explore_cache_au AFTER UPDATE ON nodes BEGIN
+          DELETE FROM project_metadata WHERE key = 'explore:cache-valid-v1';
+        END;
       `);
     },
   },

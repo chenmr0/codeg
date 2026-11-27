@@ -7,6 +7,8 @@
 import { SqliteDatabase, SqliteStatement } from './sqlite-adapter';
 import picomatch from 'picomatch';
 import { createHash, randomUUID } from 'crypto';
+import * as fs from 'fs';
+import * as path from 'path';
 import {
   Node,
   Edge,
@@ -40,6 +42,7 @@ import {
   matchesSymbol,
 } from '../search/symbol-match';
 import { isGeneratedFile } from '../extraction/generated-detection';
+import { detectGeneratedFile } from '../upstream-explore/extraction/generated-detection';
 import { splitIdentifierSegments } from '../upstream-explore/search/identifier-segments';
 
 /**
@@ -2481,8 +2484,8 @@ export class QueryBuilder {
   upsertFile(file: FileRecord): void {
     if (!this.stmts.upsertFile) {
       this.stmts.upsertFile = this.db.prepare(`
-        INSERT INTO files (path, content_hash, language, size, modified_at, indexed_at, node_count, errors)
-        VALUES (@path, @contentHash, @language, @size, @modifiedAt, @indexedAt, @nodeCount, @errors)
+        INSERT INTO files (path, content_hash, language, size, modified_at, indexed_at, node_count, errors, generated)
+        VALUES (@path, @contentHash, @language, @size, @modifiedAt, @indexedAt, @nodeCount, @errors, @generated)
         ON CONFLICT(path) DO UPDATE SET
           content_hash = @contentHash,
           language = @language,
@@ -2490,7 +2493,8 @@ export class QueryBuilder {
           modified_at = @modifiedAt,
           indexed_at = @indexedAt,
           node_count = @nodeCount,
-          errors = @errors
+          errors = @errors,
+          generated = @generated
       `);
     }
 
@@ -2503,6 +2507,7 @@ export class QueryBuilder {
       indexedAt: file.indexedAt,
       nodeCount: file.nodeCount,
       errors: file.errors ? JSON.stringify(file.errors) : null,
+      generated: file.generated === undefined ? null : (file.generated ? 1 : 0),
     });
   }
 
@@ -3774,6 +3779,121 @@ WHERE e.kind = 'imports'
       added = this.insertPersistentNameSegments(names);
     })();
     return added;
+  }
+
+  /**
+   * Compute and persist cold-start Explore summaries (`explore:dominant-candidates-v1`
+   * and `explore:graph-stats-v1`) alongside a validity marker (`explore:cache-valid-v1`)
+   * that `nodes_explore_cache_*` triggers automatically revoke on direct node writes.
+   */
+  refreshExploreCaches(): void {
+    const fingerprint = this.db
+      .prepare(
+        `SELECT
+          (SELECT COUNT(*) FROM nodes) AS nodeCount,
+          (SELECT COUNT(*) FROM edges) AS edgeCount,
+          (SELECT IFNULL(MAX(id), 0) FROM edges) AS maxEdgeId`
+      )
+      .get() as { nodeCount: number; edgeCount: number; maxEdgeId: number };
+
+    const stats = this.getStats();
+
+    // Compute top-20 dominant-file candidates using the fast per-file index plan
+    // (falling back to the exact SQL join only on ties or sparse graphs).
+    let candidates: Array<{ file_path: string; edge_count: number }> = [];
+    if (fingerprint.edgeCount > 0) {
+      if (fingerprint.edgeCount >= fingerprint.nodeCount) {
+        const countStmt = this.db.prepare(`
+          WITH members(id) AS (SELECT id FROM nodes WHERE file_path = CAST(@fileKey AS TEXT))
+          SELECT COUNT(*) AS edge_count
+          FROM members n CROSS JOIN edges e ON e.source = n.id
+          WHERE (e.target IN (SELECT id FROM members)) IS TRUE
+        `);
+        const fileRows = this.db
+          .prepare('SELECT file_path, CAST(file_path AS BLOB) AS path_key FROM nodes WHERE file_path IS NOT NULL GROUP BY file_path')
+          .all() as Array<{ file_path: string; path_key: Uint8Array }>;
+        const scored: Array<{ file_path: string; edge_count: number }> = [];
+        for (const { file_path, path_key } of fileRows) {
+          const { edge_count } = countStmt.get({ fileKey: path_key }) as { edge_count: number };
+          if (edge_count > 0) scored.push({ file_path, edge_count });
+        }
+        scored.sort((a, b) => b.edge_count - a.edge_count || (a.file_path < b.file_path ? -1 : a.file_path > b.file_path ? 1 : 0));
+        candidates = scored.slice(0, 20);
+      } else {
+        candidates = this.db
+          .prepare(`
+            SELECT n.file_path AS file_path, COUNT(*) AS edge_count
+            FROM edges e
+            JOIN nodes n ON e.source = n.id
+            JOIN nodes m ON e.target = m.id
+            WHERE n.file_path = m.file_path
+            GROUP BY n.file_path
+            ORDER BY edge_count DESC, n.file_path ASC
+            LIMIT 20
+          `)
+          .all() as Array<{ file_path: string; edge_count: number }>;
+      }
+    }
+
+    this.applyMetadataChanges({
+      'explore:dominant-candidates-v1': JSON.stringify({ ...fingerprint, candidates }),
+      'explore:graph-stats-v1': JSON.stringify({ ...fingerprint, stats }),
+      'explore:cache-valid-v1': '1',
+    });
+  }
+
+  hasValidExploreCaches(): boolean {
+    return this.getMetadata('explore:cache-valid-v1') === '1';
+  }
+
+  hasNullGeneratedFiles(): boolean {
+    try {
+      return this.db.prepare('SELECT 1 FROM files WHERE generated IS NULL LIMIT 1').get() !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * One-time upgrade backfill for pre-v11 rows whose `files.generated` is NULL.
+   * Reads at most the first 4 KiB of each file (matching detectGeneratedFile's
+   * header scan window) so upgrading a 23k-file repo completes in ~1-2 seconds.
+   */
+  backfillGeneratedFlags(projectRoot: string): number {
+    let rows: Array<{ path: string }>;
+    try {
+      rows = this.db.prepare('SELECT path FROM files WHERE generated IS NULL').all() as Array<{ path: string }>;
+    } catch {
+      return 0;
+    }
+    if (rows.length === 0) return 0;
+    const buf = Buffer.alloc(4096);
+    const updates: Array<[number, string]> = [];
+    for (const { path: relPath } of rows) {
+      let generated = false;
+      if (isGeneratedFile(relPath)) {
+        generated = true;
+      } else {
+        try {
+          const abs = path.resolve(projectRoot, relPath);
+          const fd = fs.openSync(abs, 'r');
+          try {
+            const bytes = fs.readSync(fd, buf, 0, buf.length, 0);
+            generated = detectGeneratedFile(relPath, buf.toString('utf8', 0, bytes));
+          } finally {
+            fs.closeSync(fd);
+          }
+        } catch {
+          generated = detectGeneratedFile(relPath, '');
+        }
+      }
+      updates.push([generated ? 1 : 0, relPath]);
+    }
+    const stmt = this.db.prepare('UPDATE files SET generated = ? WHERE path = ?');
+    this.db.transaction(() => {
+      for (const [flag, relPath] of updates) stmt.run(flag, relPath);
+    })();
+    return updates.length;
   }
 
   /**

@@ -62,6 +62,14 @@ export class DatabaseOpenError extends Error {
   }
 }
 
+/** Thrown by openReadOnly when a persisted database predates CURRENT_SCHEMA_VERSION. */
+export class SchemaMigrationRequiredError extends Error {
+  constructor(readonly foundVersion: number, readonly expectedVersion: number) {
+    super('Read-only generation requires the current schema version');
+    this.name = 'SchemaMigrationRequiredError';
+  }
+}
+
 /** Public low-level SDK readers participate too; custom/flat databases are untouched. */
 function acquireDatabaseLease(databasePath: string): GenerationLease | undefined {
   let resolved = path.resolve(databasePath);
@@ -209,7 +217,11 @@ export class DatabaseConnection {
       // query_only would also forbid connection-local TEMP vocabulary used
       // by Explore, even though it cannot modify the published index.
       configureReadConnection(db, backend);
-      if (getCurrentVersion(db) !== CURRENT_SCHEMA_VERSION) {
+      const version = getCurrentVersion(db);
+      if (version < CURRENT_SCHEMA_VERSION) {
+        throw new SchemaMigrationRequiredError(version, CURRENT_SCHEMA_VERSION);
+      }
+      if (version !== CURRENT_SCHEMA_VERSION) {
         throw new Error('Read-only generation requires the current schema version');
       }
       return connection;

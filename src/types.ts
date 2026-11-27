@@ -279,6 +279,9 @@ export interface FileRecord {
 
   /** Any extraction errors */
   errors?: ExtractionError[];
+
+  /** Whether the file was detected as tool-generated at index time */
+  generated?: boolean;
 }
 
 // =============================================================================
