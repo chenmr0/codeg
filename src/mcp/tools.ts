@@ -767,6 +767,7 @@ export const tools: ToolDefinition[] = [
   {
     name: 'node',
     annotations: { readOnlyHint: true },
+    _meta: { 'anthropic/alwaysLoad': true },
     description: 'Structured indexed source extraction. Prefer SYMBOL MODE for one named implementation (paired decl/def; oversized source is safely truncated with the remaining line range for native Read; relations omitted by default). Native BATCH MODE accepts 1–8 symbol, container-member, file-manifest, text-anchor, or file-outline targets and deduplicates ranges and decl/def partners. FILE OUTLINE MODE (`{ file, symbolsOnly: true }`) returns a name-filtered symbol map. Plain line-range and bare/full-file reads are rejected; use native Read for raw line ranges.',
     inputSchema: {
       type: 'object',
@@ -922,7 +923,7 @@ export const tools: ToolDefinition[] = [
         },
         maxFiles: {
           type: 'number',
-          description: 'Maximum number of files, 1–20. Omit for an adaptive default (4 below 150 indexed files, 5 below 500, 6 otherwise; 12 in includeCode=false locate mode). Output also has a character budget.',
+          description: 'Maximum number of files, 1–20. Omit for an adaptive default (4 below 150 indexed files, 5 below 500, 6 otherwise; 6 core files in includeCode=false locate mode). Output also has a character budget.',
         },
         projectPath: projectPathProperty,
       },

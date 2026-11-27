@@ -89,8 +89,11 @@ describe('explore input and evidence contract', () => {
     const multi = await handler.execute('explore', { query: 'apply calculate receive', includeCode: false });
     expect(multi.isError).not.toBe(true);
     const multiText = multi.content?.[0]?.text ?? '';
+    expect(multiText).toContain('Located ');
     expect(multiText).toContain('locate mode');
     expect(multiText).toContain('Located Files & Symbols');
+    expect(multiText).not.toContain('**Relationships**');
+    expect(multiText).not.toContain('no tests found within 3 caller hops');
     expect(multiText).toContain('engine.cpp');
     expect(multiText).toContain('client.ts');
     expect(multiText).toMatch(/calculate.*:\d+/);
@@ -102,6 +105,7 @@ describe('explore input and evidence contract', () => {
     const single = await handler.execute('explore', { query: 'calculate', includeCode: false });
     expect(single.isError).not.toBe(true);
     const singleText = single.content?.[0]?.text ?? '';
+    expect(singleText).toContain('Located ');
     expect(singleText).toContain('locate mode');
     expect(singleText).toContain('engine.cpp');
     expect(singleText).not.toContain('return value + 11;');

@@ -1887,7 +1887,7 @@ export class ToolHandler {
     }
     const locateOnly = args.includeCode === false;
     const maxFiles = clamp(
-      (args.maxFiles as number) || (locateOnly ? 12 : budget.defaultMaxFiles),
+      (args.maxFiles as number) || (locateOnly ? 6 : budget.defaultMaxFiles),
       1,
       20,
     );
@@ -3156,10 +3156,10 @@ export class ToolHandler {
 
     if (locateOnly) {
       const LOCATE_MAX_CHARS = 4_800;
-      const LOCATE_SYMBOLS_PER_FILE = 10;
-      const LOCATE_EXTRA_FILES = 8;
+      const LOCATE_SYMBOLS_PER_FILE = 15;
+      const LOCATE_EXTRA_FILES = 4;
       const locatedSlice = sortedFiles.slice(0, maxFiles);
-      const locateLines: string[] = ['**Located Files & Symbols (locate mode — source omitted)**', ''];
+      const locatedFileLines: string[] = [];
       let locatedSymbolCount = 0;
 
       for (const [fp, group] of locatedSlice) {
@@ -3172,7 +3172,6 @@ export class ToolHandler {
           for (const prefix of nsPrefixes) {
             if (full.startsWith(prefix) && full.length > prefix.length) return full.slice(prefix.length);
           }
-          // Trim deep namespace chains like `a::b::c::Class::method` to `Class::method`
           const parts = full.split('::');
           if (parts.length > 2) return parts.slice(-2).join('::');
           return full;
@@ -3211,19 +3210,13 @@ export class ToolHandler {
           })
           .join(', ');
         const more = candidates.length > shown.length ? `, +${candidates.length - shown.length} more` : '';
-        locateLines.push(`- **\`${fp}\`**${tagSuffix}${symList ? ` — ${symList}${more}` : ''}`);
+        locatedFileLines.push(`- **\`${fp}\`**${tagSuffix}${symList ? ` — ${symList}${more}` : ''}`);
       }
 
-      if (sortedFiles.length > locatedSlice.length) {
-        const extra = sortedFiles.slice(locatedSlice.length, locatedSlice.length + LOCATE_EXTRA_FILES).map(([fp]) => `\`${fp}\``);
-        const rem = sortedFiles.length - locatedSlice.length - extra.length;
-        locateLines.push('', `**Other relevant files (+${sortedFiles.length - locatedSlice.length}):** ${extra.join(', ')}${rem > 0 ? `, +${rem} more` : ''}`);
-      }
-
-      const footer = '> Locate mode: use parallel native Read on the exact :start-end ranges above, or `callers`/`refs` to trace call sites.';
-      lines.push(...locateLines, '', footer);
-
-      let summaryLine = `Located ${locatedSymbolCount} symbol${locatedSymbolCount === 1 ? '' : 's'} across ${locatedSlice.length} file${locatedSlice.length === 1 ? '' : 's'} (locate mode — source omitted).`;
+      // Build clean, high-SNR locate output: Flow -> Header/Summary ->
+      // Located Files & Symbols FIRST (never crowded out by Blast radius or
+      // verbose Relationships) -> Subtypes -> Compact Callers/Tests -> Footer.
+      let summaryLine = `Located ${locatedSymbolCount} symbol${locatedSymbolCount === 1 ? '' : 's'} across ${locatedSlice.length} core file${locatedSlice.length === 1 ? '' : 's'} (locate mode — source omitted).`;
       const pinnedShown = pinnedFiles.filter((fp) => locatedSlice.some(([p]) => p === fp)).length;
       if (pinnedShown > 0) summaryLine += ` ${pinnedShown} file${pinnedShown === 1 ? '' : 's'} pinned from the query.`;
       if (unresolvedPathSpans.length > 0) {
@@ -3231,7 +3224,70 @@ export class ToolHandler {
       }
       summaryLine += setAsideNote;
 
-      let finalLocate = (flow.text + lines.join('\n')).replace(SUMMARY_SENTINEL, summaryLine);
+      const locateOut: string[] = [
+        `**Exploration: ${query}**`,
+        '',
+        summaryLine,
+        '',
+      ];
+      if (unseenNames.length > 0) {
+        locateOut.push(`> Not in index: ${unseenNames.map((n) => `\`${n}\``).join(', ')}.`, '');
+      }
+      if (copybookSection) locateOut.push(copybookSection);
+
+      locateOut.push('**Located Files & Symbols (locate mode — source omitted)**', '', ...locatedFileLines);
+
+      // Polymorphic subtypes for queried base classes/interfaces (e.g. ObIDag,
+      // ObTxCycleTwoPhaseCommitter) so agents spot concrete subclasses & Mocks
+      // without extra Grep turns.
+      const subtypeMap = new Map<string, Array<{ name: string; file: string }>>();
+      for (const edge of significantEdges) {
+        if (edge.kind !== 'extends' && edge.kind !== 'implements') continue;
+        if (!questionIds.has(edge.target) && !namedSeedIds.has(edge.target)) continue;
+        const baseNode = subgraph.nodes.get(edge.target);
+        const subNode = subgraph.nodes.get(edge.source);
+        if (!baseNode || !subNode || baseNode.name === subNode.name) continue;
+        const list = subtypeMap.get(baseNode.name) ?? [];
+        if (!list.some((item) => item.name === subNode.name)) {
+          list.push({ name: subNode.name, file: subNode.filePath });
+          subtypeMap.set(baseNode.name, list);
+        }
+      }
+      if (subtypeMap.size > 0) {
+        const subLines: string[] = [];
+        for (const [baseName, subs] of [...subtypeMap.entries()].slice(0, 3)) {
+          const shownSubs = subs.slice(0, 6).map((s) => `\`${s.name}\` (${s.file})`).join(', ');
+          const remSubs = subs.length > 6 ? `, +${subs.length - 6} more` : '';
+          subLines.push(`- \`${baseName}\` ← ${shownSubs}${remSubs}`);
+        }
+        locateOut.push('', '**Subtypes**', '', ...subLines);
+      }
+
+      // Compact callers & test pointers from blastRadius: drop filler text and
+      // prioritize entries that surface actual test files.
+      if (blastRadius) {
+        const blastBullets = blastRadius
+          .split('\n')
+          .filter((l) => l.startsWith('- '))
+          .map((l) => l.replace(/;\s*no tests found within \d+ caller hops/g, '').trim())
+          .filter(Boolean)
+          .sort((a, b) => Number(b.includes('tests:')) - Number(a.includes('tests:')))
+          .slice(0, 3);
+        if (blastBullets.length > 0) {
+          locateOut.push('', '**Callers & Tests**', '', ...blastBullets);
+        }
+      }
+
+      if (sortedFiles.length > locatedSlice.length) {
+        const extra = sortedFiles.slice(locatedSlice.length, locatedSlice.length + LOCATE_EXTRA_FILES).map(([fp]) => `\`${fp}\``);
+        const rem = sortedFiles.length - locatedSlice.length - extra.length;
+        locateOut.push('', `**Other relevant files (+${sortedFiles.length - locatedSlice.length}):** ${extra.join(', ')}${rem > 0 ? `, +${rem} more` : ''}`);
+      }
+
+      const footer = '> Locate mode: use parallel native Read on :start-end ranges, `node(file, symbolsOnly=true, outlineQuery=...)` for more methods in a large file, or `callers`/`refs` for call sites.';
+      locateOut.push('', footer);
+
+      let finalLocate = flow.text + locateOut.join('\n');
       if (finalLocate.length > LOCATE_MAX_CHARS) {
         const reserve = footer.length + 32;
         const cut = finalLocate.slice(0, Math.max(400, LOCATE_MAX_CHARS - reserve));
