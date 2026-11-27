@@ -53,14 +53,25 @@ function formatNumber(n: number): string {
   return n.toLocaleString();
 }
 
-function getVersion(): string {
+function readPackageMeta(): { name: string; version: string } {
   try {
     const packageJsonPath = path.join(__dirname, '..', '..', 'package.json');
     const packageJson = JSON.parse(fs.readFileSync(packageJsonPath, 'utf-8'));
-    return packageJson.version;
+    return {
+      name: typeof packageJson.name === 'string' && packageJson.name.trim() ? packageJson.name.trim() : '@sdd/codegraph-wx',
+      version: typeof packageJson.version === 'string' ? packageJson.version : '0.0.0',
+    };
   } catch {
-    return '0.0.0';
+    return { name: '@sdd/codegraph-wx', version: '0.0.0' };
   }
+}
+
+function getVersion(): string {
+  return readPackageMeta().version;
+}
+
+function getPackageName(): string {
+  return readPackageMeta().name;
 }
 
 export interface RunInstallerOptions {
@@ -124,14 +135,15 @@ export async function runInstallerWithOptions(opts: RunInstallerOptions): Promis
         process.exit(0);
       }
       if (shouldInstallGlobally) {
+        const pkgName = getPackageName();
         const s = clack.spinner();
         s.start('Installing codegraph CLI...');
         try {
-          execSync('npm install -g @colbymchenry/codegraph', { stdio: 'pipe', windowsHide: true });
+          execSync(`npm install -g ${pkgName}`, { stdio: 'pipe', windowsHide: true });
           s.stop('Installed codegraph CLI on PATH');
         } catch {
           s.stop('Could not install (permission denied)');
-          clack.log.warn('Try: sudo npm install -g @colbymchenry/codegraph');
+          clack.log.warn(`Try: sudo npm install -g ${pkgName}`);
         }
       } else {
         clack.log.info('Skipped CLI install — agents will not be able to launch the MCP server without it');

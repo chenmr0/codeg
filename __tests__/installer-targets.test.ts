@@ -1122,11 +1122,11 @@ describe('Installer targets — partial-state idempotency', () => {
     expect(after.permissions?.allow).not.toContain('mcp__codegraph__codegraph_search');
   });
 
-  it('claude: install migrates double-prefixed MCP permissions to short raw tool permissions', () => {
+  it('claude: install migrates double-prefixed MCP permissions and prunes retired text_search', () => {
     const claude = getTarget('claude')!;
     const file = seedSettings('global', {
       permissions: {
-        allow: ['mcp__codegraph__codegraph_node', 'mcp__other__keep'],
+        allow: ['mcp__codegraph__codegraph_node', 'mcp__codegraph__text_search', 'mcp__other__keep'],
       },
     });
 
@@ -1135,6 +1135,7 @@ describe('Installer targets — partial-state idempotency', () => {
     const after = JSON.parse(fs.readFileSync(file, 'utf-8'));
     expect(after.permissions.allow).toContain('mcp__codegraph__node');
     expect(after.permissions.allow).not.toContain('mcp__codegraph__codegraph_node');
+    expect(after.permissions.allow).not.toContain('mcp__codegraph__text_search');
     expect(after.permissions.allow).toContain('mcp__other__keep');
   });
 

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -37,7 +37,31 @@ describe('CodeAgent CodeGraph native-tool reminder extension', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['.codegraph-wx', '0', true],
+    ['.codegraph', '0', false],
+    ['.codegraph', '1', true],
+  ])('respects compatibility for %s with CODEGRAPH_LEGACY_COMPAT=%s', async (directory, compat, expected) => {
+    vi.stubEnv('CODEGRAPH_DIR', '');
+    vi.stubEnv('CODEGRAPH_LEGACY_COMPAT', compat as string);
+    fs.mkdirSync(path.join(dir, directory as string));
+    await afterHook({ tool: 'read', sessionID: 's1', args: { file_path: 'main.cpp' } }, toolOutput('source'));
+    const messages = [userMsg('hello')];
+    await messagesHook({}, { messages });
+    expect(String(messages[0].message.content).includes('[CODEGRAPH_DYNAMIC_SYSTEM_REMINDER]')).toBe(expected);
+  });
+
+  it('honors explicit CODEGRAPH_DIR override for index detection', async () => {
+    vi.stubEnv('CODEGRAPH_DIR', '.codegraph-custom');
+    fs.mkdirSync(path.join(dir, '.codegraph-custom'));
+    await afterHook({ tool: 'read', sessionID: 's1', args: { file_path: 'main.cpp' } }, toolOutput('source'));
+    const messages = [userMsg('hello')];
+    await messagesHook({}, { messages });
+    expect(String(messages[0].message.content)).toContain('[CODEGRAPH_DYNAMIC_SYSTEM_REMINDER]');
   });
 
   it('does nothing when the current repository is not indexed', async () => {

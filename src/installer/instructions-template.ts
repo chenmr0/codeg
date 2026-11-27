@@ -12,7 +12,9 @@ export const CODEGRAPH_INSTRUCTIONS_BLOCK = `${CODEGRAPH_SECTION_START}
 ## codegraph 源码探索协议
 优先使用 codegraph 获取完成任务所需的**最小充分上下文**，不要把 \`Read\` 原样替换成整文件或连续文件窗口。本节为仓库专用规则，下面的示例使用默认 MCP 工具的短名。客户端可能加上服务前缀；自定义配置下，只使用本次会话实际列出的工具，并遵循初始化时给出的路由指引。
 ### 1. 按已知信息直接选择入口
-需要跨符号跟踪功能或调用路径时，可用 MCP 工具 \`explore\`，在 query 中带上已知的模块、路径或符号。
+需要理解陌生模块、查看单个核心符号全貌（定义源码 + 关键调用点 + 调用链），或跨符号跟踪功能与调用路径时，优先用 MCP 工具 \`explore\`：
+- 单符号全貌：\`explore(query="<符号或 Class::method>")\`（一次返回定义源码与周边关系卡片）。
+- 跨符号/跨文件流程：\`explore(query="<符号A> <符号B> <可选文件或关键词>")\`（一次返回按文件分组的源码、调用路径及 2 符号直接调用聚焦行）。
 不要执行固定的“目录 → 大纲 → 符号”流水线：
 - 已知文件、不知道符号：\`node(file=<文件>, symbolsOnly=true, outlineQuery=<可选名称片段>, outlineLimit<=30)\`。
 - 已知名称/复制来的函数签名，但不确定位置或重载：一个目标用 \`search(query=<名称或完整签名>, includeCode="if_unique")\`；2–8 个名称用一次 \`search(queries=[...])\`，禁止循环单查询。
@@ -118,6 +120,29 @@ node(
 不存在固定的 codegraph 调用次数、首个 Edit 时点或“每文件一个窗口”限制。开始修改前应拿到任务实际需要的充分信息：待修改源码/结构、相关直接关系、精确编辑位置和必要测试/注册点。
 信息充分后停止重复探索。不得为了“更完整”而预防性读取无关文件、全部调用方/被调用方或相邻实现；codegraph 已返回的源码视为已读。
 ### 8. 正反例
+#### 陌生流程 / 跨符号调用链 / 单符号全貌：先用 \`explore\`
+正确：
+\`\`\`text
+# 一次拿齐单符号定义与周边调用点
+explore(query="ObDtlBasicChannel::flush")
+# 一次拿齐跨符号调用路径、聚焦调用行与相关源码
+explore(query="ObDtlBasicChannel::send ObDtlBasicChannel::flush")
+\`\`\`
+错误：先反复 \`grep\`、逐个 \`search\` 再逐文件 \`Read\` 拼接调用链。
+#### 明确起止点的有向调用路径 / 按定义分页查引用：用 \`call_path\` / \`refs\`
+\`\`\`text
+call_path(
+  from={symbol: "ObDtlBasicChannel::send"},
+  to={symbol: "ObDtlBasicChannel::flush"}
+)
+refs(
+  symbol="ObDtlBasicChannel::flush",
+  file="src/sql/dtl/ob_dtl_basic_channel.cpp",
+  line=726,
+  path="src/sql/dtl",
+  limit=20
+)
+\`\`\`
 #### 唯一符号：合并 \`search → node\`
 正确：
 \`\`\`text

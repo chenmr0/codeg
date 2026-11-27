@@ -68,7 +68,7 @@ describe('CAC migration from the wx installer', () => {
       codegraph_other: { command: 'keep' }, other: { command: 'other', env: { KEEP: 'yes' } },
     } }));
     put(p.settings, JSON.stringify({ custom: true, permissions: {
-      allow: ['mcp__codegraph_wx__explore', 'mcp__codegraph_wx__search', 'mcp__other__search',
+      allow: ['mcp__codegraph_wx__explore', 'mcp__codegraph_wx__search', 'mcp__codegraph__text_search', 'mcp__other__search',
         'Bash(git status)', ...(dual ? ['mcp__codegraph__explore', 'mcp__codegraph__search'] : [])],
       deny: ['Bash(rm *)'], ask: ['Bash(git push *)'],
     } }));
