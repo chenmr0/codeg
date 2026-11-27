@@ -163,24 +163,13 @@ const migrations: Migration[] = [
   },
   {
     version: 11,
-    description: 'Persist files.generated and Explore summary cache invalidation triggers for fast cold-start Explore',
+    description: 'Persist files.generated and partial idx_files_generated index for fast Explore ranking',
     up: (db) => {
       const columns = db.prepare('PRAGMA table_info(files)').all() as Array<{ name: string }>;
       if (!columns.some((col) => col.name === 'generated')) {
         db.exec('ALTER TABLE files ADD COLUMN generated INTEGER DEFAULT NULL');
       }
-      db.exec(`
-        DELETE FROM project_metadata WHERE key = 'explore:cache-valid-v1';
-        CREATE TRIGGER IF NOT EXISTS nodes_explore_cache_ai AFTER INSERT ON nodes BEGIN
-          DELETE FROM project_metadata WHERE key = 'explore:cache-valid-v1';
-        END;
-        CREATE TRIGGER IF NOT EXISTS nodes_explore_cache_ad AFTER DELETE ON nodes BEGIN
-          DELETE FROM project_metadata WHERE key = 'explore:cache-valid-v1';
-        END;
-        CREATE TRIGGER IF NOT EXISTS nodes_explore_cache_au AFTER UPDATE ON nodes BEGIN
-          DELETE FROM project_metadata WHERE key = 'explore:cache-valid-v1';
-        END;
-      `);
+      db.exec('CREATE INDEX IF NOT EXISTS idx_files_generated ON files(path) WHERE generated = 1');
     },
   },
 ];

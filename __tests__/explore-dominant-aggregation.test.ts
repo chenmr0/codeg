@@ -7,8 +7,8 @@ import { QueryBuilder } from '../src/upstream-explore/db/queries';
 
 type Candidate = { file_path: string; edge_count: number };
 const ORIGINAL = `SELECT n.file_path AS file_path, COUNT(*) AS edge_count
-  FROM edges e JOIN nodes n ON e.source = n.id JOIN nodes m ON e.target = m.id
-  WHERE n.file_path = m.file_path GROUP BY n.file_path ORDER BY edge_count DESC LIMIT 20`;
+  FROM edges e CROSS JOIN nodes n ON e.source = n.id CROSS JOIN nodes m ON e.target = m.id
+  WHERE n.file_path = m.file_path GROUP BY n.file_path ORDER BY edge_count DESC, n.file_path`;
 const connections: SqliteDatabase[] = [];
 const roots: string[] = [];
 afterEach(() => {
@@ -64,10 +64,10 @@ describe('dominant file aggregation preserves the original edge-count contract',
     ]);
   });
 
-  it.each([false, true])('keeps the exact top-20 boundary and tie order of the original SQL (analyzed=%s)', analyzed => {
+  it.each([false, true])('keeps full ranked list and deterministic file_path tie order (#2571/#2578, analyzed=%s)', analyzed => {
     const f = fixture();
     // Deliberately reverse node insertion and shuffle edge insertion. Equal
-    // counts must not pick different files at LIMIT 20 after a plan change.
+    // counts must break deterministically by file_path (BINARY / UTF-8 order).
     const paths = Array.from({ length: 28 }, (_, i) => `src/${i.toString().padStart(2, '0')}.cpp`);
     for (let i = paths.length - 1; i >= 0; i--) {
       f.addNode(`a${i}`, paths[i]!); f.addNode(`b${i}`, paths[i]!);
@@ -77,7 +77,7 @@ describe('dominant file aggregation preserves the original edge-count contract',
       if (row < (i < 3 ? 27 : 22)) f.addEdge(`a${i}`, `b${i}`);
     }
     if (analyzed) f.db.exec('ANALYZE');
-    expect(f.original()).toHaveLength(20);
+    expect(f.original()).toHaveLength(28);
     expect(f.raw()).toEqual(f.original());
     f.db.exec('PRAGMA reverse_unordered_selects = ON');
     expect(f.raw()).toEqual(f.original());
@@ -168,7 +168,7 @@ describe('dominant file aggregation preserves the original edge-count contract',
     expect(f.raw()[0]!.edge_count).toBe(1);
   });
 
-  it.each(['inside', 'boundary', 'after'] as const)('only falls back for ties that can affect the top 20 (%s)', location => {
+  it.each(['inside', 'boundary', 'after'] as const)('never needs a second tie-break aggregation scan once ties break by file_path (%s)', location => {
     const f = fixture();
     const counts = Array.from({ length: 25 }, (_, i) => 70 - i);
     const second = location === 'inside' ? 3 : location === 'boundary' ? 20 : 22;
@@ -181,10 +181,9 @@ describe('dominant file aggregation preserves the original edge-count contract',
     const prepare = vi.spyOn(f.db, 'prepare');
     expect(f.raw()).toEqual(expected);
     const aggregateSql = prepare.mock.calls.map(([sql]) => sql).filter(sql => !sql.startsWith('EXPLAIN') && /COUNT\(\*\) AS edge_count/.test(sql));
-    expect(aggregateSql).toHaveLength(location === 'after' ? 1 : 2);
+    expect(aggregateSql).toHaveLength(1);
     expect(aggregateSql[0]).toMatch(/CROSS JOIN/);
     expect(aggregateSql[0]).toContain('WITH members');
-    if (location !== 'after') expect(aggregateSql[1]!.replace(/\s+/g, ' ').trim()).toBe(ORIGINAL.replace(/\s+/g, ' ').trim());
   });
 
   it('caches the legacy tie result and refreshes both statements after rebind', () => {
@@ -222,18 +221,22 @@ describe('dominant file aggregation preserves the original edge-count contract',
     expect(compute).toHaveBeenCalledTimes(1);
   });
 
-  it('does not move low-value filtering before LIMIT 20', () => {
+  it('finds the dominant file and runner-up past >20 test/generated files in batches (#2578)', () => {
     const f = fixture();
-    for (let i = 0; i < 21; i++) {
-      f.addNode(`n${i}`, i === 20 ? 'src/answer.ts' : `test/${i}.test.ts`);
-      for (let j = 0; j < 50 - i; j++) f.addEdge(`n${i}`, `n${i}`);
+    for (let i = 0; i < 23; i++) {
+      const filePath = i === 20 ? 'src/answer.ts' : i === 21 ? 'src/runner-up.ts' : `test/${i}.test.ts`;
+      f.addNode(`n${i}`, filePath);
+      for (let j = 0; j < 60 - i; j++) f.addEdge(`n${i}`, `n${i}`);
     }
     expect(f.raw()).toEqual(f.original());
-    expect(f.raw().some(row => row.file_path === 'src/answer.ts')).toBe(false);
-    expect(f.queries.getDominantFile()).toBeNull();
+    expect(f.raw().some(row => row.file_path === 'src/answer.ts')).toBe(true);
+    const genSpy = vi.spyOn(f.queries, 'getGeneratedPathsAmong');
+    expect(f.queries.getDominantFile()).toEqual({ filePath: 'src/answer.ts', edgeCount: 40, nextEdgeCount: 39 });
+    // Batched in chunks of 20: first batch (0..19) all tests, second batch (20..22) yields both winners.
+    expect(genSpy).toHaveBeenCalledTimes(2);
   });
 
-  it('uses the real WASM backend for distinct-count and tied top-20 SQL equivalence', async () => {
+  it('uses the real WASM backend for distinct-count and tied full-list SQL equivalence', async () => {
     // Source tests do not invoke copy-assets. Load the packaged WASM without
     // creating a generated binary in the candidate's source directory.
     const fsModule = require('fs') as typeof fs;
@@ -262,6 +265,6 @@ describe('dominant file aggregation preserves the original edge-count contract',
     // Introduce both an internal tie and a tie across the 20/21 boundary.
     f.addEdge('n3', 'n3'); f.addEdge('n20', 'n20');
     expect(f.raw()).toEqual(f.original());
-    expect(f.raw()).toHaveLength(20);
+    expect(f.raw()).toHaveLength(25);
   });
 });

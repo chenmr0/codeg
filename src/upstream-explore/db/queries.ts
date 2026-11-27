@@ -1312,15 +1312,34 @@ export class QueryBuilder {
    * by every generic explore (#1864). So it is memoized per database change
    * stamp: recomputed only after something wrote to the database.
    */
+  /**
+   * Ranked candidates the low-value filter is asked about at a time, in
+   * `getDominantFile`: the generated flag is a database lookup, so it is made
+   * per batch rather than for every file with an in-file edge (#2578).
+   */
+  private static readonly DOMINANT_FILE_BATCH = 20;
+
   getDominantFile(): { filePath: string; edgeCount: number; nextEdgeCount: number } | null {
     const rows = this.dominantFileCandidates();
-    const generated = this.getGeneratedPathsAmong(rows.map(r => r.file_path));
-    const filtered = rows.filter(r => !isLowValueFile(r.file_path, generated));
-    if (filtered.length === 0 || filtered[0]!.edge_count < 20) return null;
+    // The first two files the filter keeps, in rank order: the dominant file
+    // and its runner-up. Filtering a 20-row window instead returned null once
+    // 20 test/generated files outranked the real code, and an understated
+    // runner-up (0) once 19 did (#2578).
+    const kept: Array<{ file_path: string; edge_count: number }> = [];
+    for (let i = 0; i < rows.length && kept.length < 2; i += QueryBuilder.DOMINANT_FILE_BATCH) {
+      const batch = rows.slice(i, i + QueryBuilder.DOMINANT_FILE_BATCH);
+      const generated = this.getGeneratedPathsAmong(batch.map(r => r.file_path));
+      for (const r of batch) {
+        if (isLowValueFile(r.file_path, generated)) continue;
+        kept.push(r);
+        if (kept.length === 2) break;
+      }
+    }
+    if (kept.length === 0 || kept[0]!.edge_count < 20) return null;
     return {
-      filePath: filtered[0]!.file_path,
-      edgeCount: filtered[0]!.edge_count,
-      nextEdgeCount: filtered[1]?.edge_count ?? 0,
+      filePath: kept[0]!.file_path,
+      edgeCount: kept[0]!.edge_count,
+      nextEdgeCount: kept[1]?.edge_count ?? 0,
     };
   }
 
@@ -1335,64 +1354,9 @@ export class QueryBuilder {
     }
     const stamp = this.getChangeStamp();
     if (this.dominantFileMemo?.stamp === stamp) return this.dominantFileMemo.value;
-    const persisted = this.readPersistedExploreCache<{
-      candidates?: Array<{ file_path: string; edge_count: number }>;
-    }>('explore:dominant-candidates-v1');
-    if (persisted && Array.isArray(persisted.candidates)) {
-      this.dominantFileMemo = { stamp, value: persisted.candidates };
-      return persisted.candidates;
-    }
     const value = this.computeDominantFileCandidates();
     this.dominantFileMemo = { stamp, value };
     return value;
-  }
-
-  /**
-   * Read an index-time persisted Explore summary from `project_metadata` iff
-   * outside a transaction, `explore:cache-valid-v1 = '1'`, and the live
-   * `(nodeCount, edgeCount, maxEdgeId)` fingerprint matches. Returns null on
-   * legacy DBs, raw test DBs without `project_metadata`, or after any mutation.
-   */
-  private readPersistedExploreCache<T extends Record<string, unknown>>(metaKey: string): T | null {
-    if (this.db.inTransaction !== false) return null;
-    const check = this.memoizedRead('persistedExploreCheck', () => {
-      try {
-        const validRow = this.db
-          .prepare("SELECT value FROM project_metadata WHERE key = 'explore:cache-valid-v1'")
-          .get() as { value: string } | undefined;
-        if (validRow?.value !== '1') return null;
-        return this.db
-          .prepare(
-            `SELECT
-              (SELECT COUNT(*) FROM nodes) AS nodeCount,
-              (SELECT COUNT(*) FROM edges) AS edgeCount,
-              (SELECT IFNULL(MAX(id), 0) FROM edges) AS maxEdgeId`
-          )
-          .get() as { nodeCount: number; edgeCount: number; maxEdgeId: number };
-      } catch {
-        return null;
-      }
-    });
-    if (!check) return null;
-    try {
-      const row = this.db
-        .prepare('SELECT value FROM project_metadata WHERE key = ?')
-        .get(metaKey) as { value: string } | undefined;
-      if (!row?.value) return null;
-      const parsed = JSON.parse(row.value) as T & {
-        nodeCount?: number;
-        edgeCount?: number;
-        maxEdgeId?: number;
-      };
-      if (
-        parsed.nodeCount === check.nodeCount &&
-        parsed.edgeCount === check.edgeCount &&
-        parsed.maxEdgeId === check.maxEdgeId
-      ) {
-        return parsed;
-      }
-    } catch { /* fallback to live query */ }
-    return null;
   }
 
   /**
@@ -1416,26 +1380,14 @@ export class QueryBuilder {
   }
 
   private computeDominantFileCandidates(): Array<{ file_path: string; edge_count: number }> {
-    // The per-file counts and any tie-break query must see one graph, even
-    // when an external sync commits between files. A read-only savepoint also
-    // composes with a caller's BEGIN or SAVEPOINT.
+    // The per-file counts must see one graph snapshot even when an external
+    // sync commits between files. A read-only savepoint also composes with a
+    // caller's BEGIN or SAVEPOINT. Ties break deterministically by file_path
+    // (BINARY / UTF-8 byte order) matching upstream #2571/#2578, so no second
+    // full-graph tie-break query is ever needed.
     this.db.exec('SAVEPOINT explore_dominant_counts');
     try {
-      const rows = this.fileLocalDominantCounts() ?? this.sourceFirstDominantCounts();
-      if (!rows.some((row, i) => i > 0 && row.edge_count === rows[i - 1]!.edge_count)) return rows.slice(0, 20);
-      // The original ORDER BY has no secondary key. Only it can reproduce its
-      // observed tie order, including a tie across the 20/21 boundary.
-      this.stmts.getDominantFile ??= this.db.prepare(`
-        SELECT n.file_path AS file_path, COUNT(*) AS edge_count
-        FROM edges e
-        JOIN nodes n ON e.source = n.id
-        JOIN nodes m ON e.target = m.id
-        WHERE n.file_path = m.file_path
-        GROUP BY n.file_path
-        ORDER BY edge_count DESC
-        LIMIT 20
-      `);
-      return this.stmts.getDominantFile.all() as Array<{ file_path: string; edge_count: number }>;
+      return this.fileLocalDominantCounts() ?? this.sourceFirstDominantCounts();
     } finally {
       this.db.exec('RELEASE explore_dominant_counts');
     }
@@ -1464,44 +1416,33 @@ export class QueryBuilder {
     if (!indexedMembers || !indexedEdges) return undefined;
 
     const count = this.stmts.dominantFileCount ??= this.db.prepare(sql);
-    // Return the same TEXT value as the old query, but bind the original
-    // bytes for the lookup (some drivers truncate TEXT reads at NUL).
+    // Return the same TEXT value as the SQL query, but bind and tie-break by
+    // the original UTF-8 bytes (some drivers truncate TEXT reads at NUL).
     const files = this.stmts.dominantFilePaths ??= this.db.prepare(`SELECT file_path, CAST(file_path AS BLOB) AS path_key
       FROM nodes WHERE file_path IS NOT NULL GROUP BY file_path`);
-    const rows: Array<{ file_path: string; edge_count: number }> = [];
-    for (const { file_path, path_key } of files.all()) {
-      const { edge_count } = count.get({ fileKey: path_key });
-      if (edge_count > 0) rows.push({ file_path, edge_count });
+    const rows: Array<{ file_path: string; edge_count: number; path_key: Uint8Array }> = [];
+    for (const { file_path, path_key } of files.all() as Array<{ file_path: string; path_key: Uint8Array }>) {
+      const { edge_count } = count.get({ fileKey: path_key }) as { edge_count: number };
+      if (edge_count > 0) rows.push({ file_path, edge_count, path_key });
     }
-    return rows.sort((a, b) => b.edge_count - a.edge_count).slice(0, 21);
+    rows.sort((a, b) => b.edge_count - a.edge_count || Buffer.compare(a.path_key, b.path_key));
+    return rows.map(({ file_path, edge_count }) => ({ file_path, edge_count }));
   }
 
   private sourceFirstDominantCounts(): Array<{ file_path: string; edge_count: number }> {
     if (!this.stmts.getDominantFileSourceFirst) {
-      // Pull top 20 candidates; we then filter out test/generated files
-      // in code (regex-grade matching that SQL LIKE can't express). The
-      // generated-file filter is critical — without it, etcd's
-      // `api/etcdserverpb/rpc.pb.go` (1916 in-file edges, generated
-      // protobuf stub) outranks the real `server/etcdserver/server.go`
-      // (470 edges) by 4×, and the boost would push the agent toward
-      // generated code.
-      // Keep source nodes outermost: their file-path index can stream the
-      // GROUP BY, and the edge identity index can supply both endpoints from
-      // a source lookup. Letting SQLite start from target nodes instead can
-      // choose target/kind probes that fetch every wide edge row. CROSS JOIN
-      // fixes only join order; its ON clauses retain the same inner joins,
-      // raw edge multiplicity and orphan exclusion. No index name is required
-      // so legacy schemas remain valid. Read one extra candidate to detect a
-      // tie at the LIMIT boundary, in addition to ties within the top 20.
+      // Aligned with upstream #2571/#2578: CROSS JOIN pins the loop order to
+      // edges first (one pass over edges, never quadratic in nodes per file),
+      // ties break deterministically by file_path, and every non-zero file is
+      // returned so >20 test/generated files cannot hide the dominant file.
       this.stmts.getDominantFileSourceFirst = this.db.prepare(`
         SELECT n.file_path AS file_path, COUNT(*) AS edge_count
-        FROM nodes n
-        CROSS JOIN edges e ON e.source = n.id
+        FROM edges e
+        CROSS JOIN nodes n ON e.source = n.id
         CROSS JOIN nodes m ON e.target = m.id
         WHERE n.file_path = m.file_path
         GROUP BY n.file_path
-        ORDER BY edge_count DESC
-        LIMIT 21
+        ORDER BY edge_count DESC, n.file_path
       `);
     }
     return this.stmts.getDominantFileSourceFirst.all() as Array<{ file_path: string; edge_count: number }>;
@@ -4671,11 +4612,6 @@ export class QueryBuilder {
    */
   getStats(): GraphStats {
     const compute = (): GraphStats => {
-      const persisted = this.readPersistedExploreCache<{ stats?: GraphStats }>('explore:graph-stats-v1');
-      if (persisted?.stats) {
-        return { ...persisted.stats, lastUpdated: Date.now() };
-      }
-
       // Single query for all three aggregate counts
       const counts = this.db.prepare(`
         SELECT

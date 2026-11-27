@@ -40,11 +40,7 @@ async function fixture(body = 'export function loadOrder() { return saveOrder();
   // portable public facade exposes a read-only request connection instead.
   const cg = CodeGraph.openPortableRaw(root, path.join(root, '.codegraph-wx', 'codegraph.db'), false);
   graphs.push(cg);
-  // Clear persisted index-time Explore summaries so these unit tests exercise
-  // connection-local live aggregation caching and rollback invalidation.
-  const db = cg.getExploreQueryConnection();
-  db.exec("DELETE FROM project_metadata WHERE key = 'explore:cache-valid-v1'");
-  return { cg, root, db };
+  return { cg, root, db: cg.getExploreQueryConnection() };
 }
 
 function observe(db: SqliteDatabase) {

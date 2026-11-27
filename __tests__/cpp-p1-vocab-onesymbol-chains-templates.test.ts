@@ -321,7 +321,7 @@ void run_pool() {
     expect(meta.registeredAt).toContain('use_pool.cpp:');
   });
 
-  it('P2 cold-start: persists files.generated, dominant candidates, and graph stats, and invalidates on node writes', async () => {
+  it('P2 zero-sync-cost cold-start: persists files.generated with partial index and avoids write-side explore triggers', async () => {
     writeFiles({
       'src/hand.cpp': `
 class EngineCore {
@@ -346,42 +346,19 @@ public:
       { path: 'src/hand.cpp', generated: 0 },
     ]);
 
-    // 2. Persisted dominant candidates and graph stats exist and are marked valid.
-    expect(db.prepare("SELECT value FROM project_metadata WHERE key='explore:cache-valid-v1'").get()).toEqual({
-      value: '1',
-    });
-    expect(db.prepare("SELECT value FROM project_metadata WHERE key='explore:dominant-candidates-v1'").get()).toBeTruthy();
-    expect(db.prepare("SELECT value FROM project_metadata WHERE key='explore:graph-stats-v1'").get()).toBeTruthy();
+    // 2. Partial index idx_files_generated exists and no write-side explore cache triggers exist.
+    const idx = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_files_generated'").get();
+    expect(idx).toEqual({ name: 'idx_files_generated' });
+    const triggers = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'nodes_explore_cache_%'")
+      .all();
+    expect(triggers).toEqual([]);
+    expect(db.prepare("SELECT value FROM project_metadata WHERE key='explore:cache-valid-v1'").get()).toBeUndefined();
 
-    // 3. Cold Explore uses persisted dominant candidates without running SAVEPOINT explore_dominant_counts,
-    //    and uses persisted files.generated without touching disk for non-returned files.
-    let dominantScans = 0;
-    const origExec = db.exec.bind(db);
-    vi.spyOn(db, 'exec').mockImplementation((sql: string) => {
-      if (sql === 'SAVEPOINT explore_dominant_counts') dominantScans++;
-      return origExec(sql);
-    });
+    // 3. generatedFilePredicate reads persisted files.generated without disk hashing.
     const api = createUpstreamExploreGraph(cg);
     expect(api.generatedFilePredicate(['src/auto.pb.cc', 'src/hand.cpp'])('src/auto.pb.cc')).toBe(true);
     expect(api.generatedFilePredicate(['src/auto.pb.cc', 'src/hand.cpp'])('src/hand.cpp')).toBe(false);
-    await api.findRelevantContext('EngineCore step_a');
-    expect(dominantScans).toBe(0);
-
-    // 4. Direct node write triggers invalidate explore:cache-valid-v1 automatically.
-    await cg.whenIdle();
-    cg.close();
-    await cg.whenIdle();
-    cg = null;
-    const rawCg = CodeGraph.openPortableRaw(root, path.join(root, '.codegraph-wx', 'codegraph.db'), false);
-    try {
-      const rawDb = rawCg.getExploreQueryConnection();
-      rawDb.prepare("UPDATE nodes SET docstring = 'mutated' WHERE name = 'EngineCore'").run();
-      expect(
-        rawDb.prepare("SELECT value FROM project_metadata WHERE key='explore:cache-valid-v1'").get(),
-      ).toBeUndefined();
-    } finally {
-      rawCg.close();
-    }
   });
 
   it('P2 cold-start: auto-migrates portable v10 databases on writable open and shares getAllNodeNames across substring + fuzzy search', async () => {

@@ -145,6 +145,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_identity
 -- File indexes
 CREATE INDEX IF NOT EXISTS idx_files_language ON files(language);
 CREATE INDEX IF NOT EXISTS idx_files_modified_at ON files(modified_at);
+CREATE INDEX IF NOT EXISTS idx_files_generated ON files(path) WHERE generated = 1;
 
 -- Unresolved refs indexes
 CREATE INDEX IF NOT EXISTS idx_unresolved_from_node ON unresolved_refs(from_node_id);
@@ -183,16 +184,4 @@ END;
 CREATE TRIGGER IF NOT EXISTS nodes_macro_evidence_au AFTER UPDATE OF kind, name, signature ON nodes
 WHEN OLD.kind IS NOT NEW.kind OR OLD.name IS NOT NEW.name OR OLD.signature IS NOT NEW.signature BEGIN
     DELETE FROM project_metadata WHERE key = 'resolution:cpp-macro-evidence-clean-v1';
-END;
-
--- Invalidate persisted Explore summary caches (dominant file + graph stats) on
--- any direct write to nodes so external or raw-SQL mutations never read stale data.
-CREATE TRIGGER IF NOT EXISTS nodes_explore_cache_ai AFTER INSERT ON nodes BEGIN
-    DELETE FROM project_metadata WHERE key = 'explore:cache-valid-v1';
-END;
-CREATE TRIGGER IF NOT EXISTS nodes_explore_cache_ad AFTER DELETE ON nodes BEGIN
-    DELETE FROM project_metadata WHERE key = 'explore:cache-valid-v1';
-END;
-CREATE TRIGGER IF NOT EXISTS nodes_explore_cache_au AFTER UPDATE ON nodes BEGIN
-    DELETE FROM project_metadata WHERE key = 'explore:cache-valid-v1';
 END;
