@@ -6,8 +6,11 @@ import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import CodeGraph from '../src/index';
+import { openQueryFacade, openQueryGraph } from '../src/cli/query-graph';
+import { CURRENT_SCHEMA_VERSION } from '../src/db/migrations';
 import { getCodeGraphDir } from '../src/directory';
 import { EXTRACTION_VERSION } from '../src/extraction/extraction-version';
+import { ToolHandler } from '../src/mcp/tools';
 const { DatabaseSync } = require('node:sqlite');
 const fixture = path.join(__dirname, 'fixtures/published-1765271f');
 const roots: string[] = [], graphs: CodeGraph[] = [];
@@ -76,4 +79,49 @@ it('keeps a legacy SQLite read snapshot usable during upgrade, incremental write
   const reopened = CodeGraph.openReadOnlySync(root); graphs.push(reopened);
   expect(reopened.searchNodes('published_value').length).toBeGreaterThan(0);
   expect(reopened.searchNodes('upgraded_symbol').length).toBeGreaterThan(0);
+}, 30000);
+
+it('auto-migrates an untouched published database on first read-only CLI query (openQueryGraph & openQueryFacade)', async () => {
+  // 1) openQueryGraph (status / query / explore / callers / callees / files)
+  const first = restore();
+  const queryGraph = await openQueryGraph(CodeGraph, first.root); graphs.push(queryGraph);
+  expect(queryGraph.getIndexBuildInfo().extractionVersion).toBe(36);
+  expect(queryGraph.getStats()).toMatchObject({ nodeCount: 3, edgeCount: 3, fileCount: 1 });
+  expect(queryGraph.searchNodes('published_caller').length).toBeGreaterThan(0);
+  checkWal(first.file);
+  const db1 = new DatabaseSync(first.file, { readOnly: true });
+  try {
+    expect(db1.prepare('SELECT MAX(version) AS v FROM schema_versions').get().v).toBe(CURRENT_SCHEMA_VERSION);
+  } finally { db1.close(); }
+
+  // 2) openQueryFacade (call-path / callers --file --line --signature via ToolHandler)
+  const second = restore();
+  const facade = await openQueryFacade(CodeGraph, second.root); graphs.push(facade);
+  const handler = new ToolHandler(facade);
+  try {
+    const res = await handler.execute('call_path', {
+      projectPath: facade.getProjectRoot(),
+      from: { symbol: 'published_caller' },
+      to: { symbol: 'published_value' },
+    }, { transport: 'cli' });
+    expect(res.isError).not.toBe(true);
+    expect(res.content.map(c => c.text).join('\n')).toContain('published_value');
+  } finally {
+    handler.closeAll();
+  }
+  checkWal(second.file);
+}, 30000);
+
+it('reports an actionable sync hint when automatic schema upgrade fails on a read-only checkout', async () => {
+  const { root } = restore();
+  const originalOpen = CodeGraph.open.bind(CodeGraph);
+  vi.spyOn(CodeGraph, 'open').mockImplementation(async (projectRoot, options) => {
+    if (!options?.readOnly) {
+      throw new Error('attempt to write a readonly database');
+    }
+    return originalOpen(projectRoot, options);
+  });
+  await expect(openQueryGraph(CodeGraph, root)).rejects.toThrow(
+    new RegExp(`Index schema v9 requires upgrade to v${CURRENT_SCHEMA_VERSION}.*codegraph sync`),
+  );
 }, 30000);

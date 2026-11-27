@@ -80,7 +80,7 @@ import {
 } from '../extraction/diagnostics';
 import { buildNodeView } from '../cli/node-view';
 import { formatQueryLocation } from '../cli/query-output';
-import { openQueryGraph, isQueryProject } from '../cli/query-graph';
+import { openQueryGraph, openQueryFacade, isQueryProject } from '../cli/query-graph';
 import {
   formatDefinitionLocation,
   formatRelationshipSites,
@@ -1604,7 +1604,7 @@ program
       const { default: CodeGraph } = await loadCodeGraph();
       // ToolHandler owns the read-generation pin; do not pass it an already pinned raw graph.
       const cg = useSharedHandler
-        ? await CodeGraph.open(projectPath, { readOnly: true })
+        ? await openQueryFacade(CodeGraph, projectPath)
         : await openQueryGraph(CodeGraph, projectPath);
       if (useSharedHandler) {
         const { ToolHandler } = await import('../mcp/tools');
@@ -1713,7 +1713,7 @@ program
 
       const { default: CodeGraph } = await loadCodeGraph();
       // ToolHandler owns the read-generation pin; do not pass it an already pinned raw graph.
-      const cg = await CodeGraph.open(projectPath, { readOnly: true });
+      const cg = await openQueryFacade(CodeGraph, projectPath);
       const { ToolHandler } = await import('../mcp/tools');
       const handler = new ToolHandler(cg);
       try {
