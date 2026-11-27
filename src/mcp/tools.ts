@@ -118,10 +118,10 @@ const MCP_NODE_CONTAINER_OUTLINE_SYMBOLS = 40;
 /** Narrow multi-symbol context budgets; kept below common inline-result caps. */
 const MCP_CONTEXT_MAX_TARGETS = 8;
 const MCP_CONTEXT_MAX_OUTPUT_CHARS = 20_000;
-const MCP_CONTEXT_MAX_CHARS_PER_TARGET = 8_000;
+const MCP_CONTEXT_MAX_CHARS_PER_TARGET = 6_000;
 const MCP_CONTEXT_MAX_MEMBERS = 32;
-const MCP_CONTEXT_MAX_OUTLINE_SYMBOLS_PER_FILE = 24;
-const MCP_CONTEXT_MAX_OUTLINE_SYMBOLS_TOTAL = 80;
+const MCP_CONTEXT_MAX_OUTLINE_SYMBOLS_PER_FILE = 20;
+const MCP_CONTEXT_MAX_OUTLINE_SYMBOLS_TOTAL = 60;
 const MCP_CONTEXT_MAX_TEXT_CONTEXT_LINES = 60;
 const MCP_CONTEXT_MAX_TEXT_MATCHES = 3;
 const MCP_CONTEXT_MAX_FILE_SYMBOLS = 32;
@@ -3400,11 +3400,47 @@ export class ToolHandler {
       ? `used by ${dependents.length} file${dependents.length === 1 ? '' : 's'}`
       : 'no other indexed file depends on it';
 
+    const fileNamespacePrefixes = nodes
+      .filter((n) => n.kind === 'namespace')
+      .map((n) => `${displaySymbol(n)}::`)
+      .sort((a, b) => b.length - a.length);
+    const compactOutlineLabel = (n: Node): string => {
+      const full = displaySymbol(n);
+      if (n.kind === 'namespace') return full;
+      for (const prefix of fileNamespacePrefixes) {
+        if (full.startsWith(prefix) && full.length > prefix.length) {
+          return full.slice(prefix.length);
+        }
+      }
+      return full;
+    };
+    const nameCounts = new Map<string, number>();
+    for (const n of nodes) {
+      if (n.kind === 'namespace') continue;
+      nameCounts.set(n.name, (nameCounts.get(n.name) ?? 0) + 1);
+    }
+    const compactOutlineSignature = (n: Node): string => {
+      if (!n.signature) return '';
+      // In a structural outline, parameter lists are only needed to disambiguate
+      // overloads; unique names already have exact symbol + line range.
+      const overloaded = (nameCounts.get(n.name) ?? 0) > 1;
+      if (!overloaded) return '';
+      const norm = n.signature.replace(/\s+/g, ' ').trim();
+      const open = norm.indexOf('(');
+      const close = norm.lastIndexOf(')');
+      if (open >= 0 && close > open) {
+        const suffix = norm.slice(close + 1).trim();
+        const params = norm.slice(open, close + 1) + (suffix === 'const' ? ' const' : '');
+        return params.length > 72 ? ` ${params.slice(0, 69)}…)` : ` ${params}`;
+      }
+      return norm.length > 64 ? ` ${norm.slice(0, 61)}…` : ` ${norm}`;
+    };
+
     const symbolMap = (mapNodes: Node[], heading: string, limit: number): string[] => {
       const lines: string[] = [heading];
       for (const n of mapNodes.slice(0, limit)) {
-        const sig = n.signature ? ` ${n.signature.replace(/\s+/g, ' ').trim()}` : '';
-        lines.push(`- \`${displaySymbol(n)}\` (${n.kind})${sig} — :${formatSourceRange(n.startLine, n.endLine)}`);
+        const sig = compactOutlineSignature(n);
+        lines.push(`- \`${compactOutlineLabel(n)}\` (${n.kind})${sig} — :${formatSourceRange(n.startLine, n.endLine)}`);
       }
       if (mapNodes.length > limit) lines.push(`- … +${mapNodes.length - limit} more`);
       return lines;
@@ -3418,9 +3454,10 @@ export class ToolHandler {
     const matchesByQuery = queries.map((needle) => nodes.filter((node) =>
       node.name.toLowerCase().includes(needle)
     ));
+    const hasNonNamespace = nodes.some((node) => node.kind !== 'namespace');
     const filtered = queries.length > 0
       ? [...new Map(matchesByQuery.flat().map((node) => [node.id, node])).values()]
-      : nodes;
+      : (hasNonNamespace ? nodes.filter((node) => node.kind !== 'namespace') : nodes);
     const outlineLimit = clamp(
       opts.outlineLimit ?? MCP_NODE_DEFAULT_OUTLINE_SYMBOLS,
       1,
@@ -3484,7 +3521,7 @@ export class ToolHandler {
       out.push('', `> Outline capped at ${outlineLimit} of ${filtered.length} matching symbols. Narrow with \`outlineQuery\`; do not read the file to recover the omitted list.`);
     }
     const batchTool = getListedMcpToolNames().has('node') ? 'node' : 'context';
-    out.push('', `> Choose exact names from this outline. Batch 1–8 precise symbol/member/text targets with one \`${batchTool}(targets=[...])\` call. For raw line ranges, use native Read.`);
+    out.push('', `> Choose exact names from this outline. Batch 1–8 precise symbol/member/text targets with one \`${batchTool}(targets=[...])\` call, or issue parallel native Read calls for the listed line ranges.`);
     return this.textResult(this.truncateOutput(out.join('\n')));
   }
 

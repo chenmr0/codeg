@@ -70,6 +70,22 @@ describe('codegraph_node guarded MCP file mode', () => {
         '',
       ].join('\n'),
     );
+    fs.writeFileSync(
+      path.join(dir, 'src', 'ns-outline.cpp'),
+      [
+        'namespace oceanbase {',
+        'namespace tablelock {',
+        'class LockService {',
+        'public:',
+        '  int lock_table(int table_id, int mode, int owner, int timeout_us);',
+        '  int replace_lock(int a);',
+        '  int replace_lock(int a, int b);',
+        '};',
+        '}',
+        '}',
+        '',
+      ].join('\n'),
+    );
     cg = CodeGraph.initSync(dir, { config: { include: ['**/*.ts', '**/*.cpp', '**/*.properties'], exclude: [] } });
     await cg.indexAll();
     h = new ToolHandler(cg);
@@ -80,7 +96,7 @@ describe('codegraph_node guarded MCP file mode', () => {
     await h?.whenIdle();
     cg?.close();
     await cg?.whenIdle();
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
 
   const text = async (args: Record<string, unknown>): Promise<string> =>
@@ -275,5 +291,14 @@ describe('codegraph_node guarded MCP file mode', () => {
   it('a miss returns a helpful message, not a crash', async () => {
     const out = await text({ file: 'does-not-exist.ts', symbolsOnly: true });
     expect(out).toMatch(/no indexed file matches/i);
+  });
+
+  it('compacts C++ file outlines by stripping file namespace prefixes and keeping params only for overloads', async () => {
+    const out = await text({ file: 'ns-outline.cpp', symbolsOnly: true });
+    expect(out).toContain('`LockService::lock_table` (method) — :5-5');
+    expect(out).not.toContain('oceanbase::tablelock::LockService::lock_table');
+    expect(out).not.toContain('int table_id, int mode, int owner, int timeout_us');
+    expect(out).toContain('`LockService::replace_lock` (method) (int a)');
+    expect(out).toContain('`LockService::replace_lock` (method) (int a, int b)');
   });
 });

@@ -5506,7 +5506,7 @@ export class ToolHandler {
         const stats = cg.getStats();
         const callBudget = getExploreBudget(stats.fileCount);
         const followUpHint = this.isToolServed('node')
-          ? ` For known uncovered symbols/members, batch \`${this.toolName('node')}(targets=[...])\`; for callers or references, use \`callers\`/\`refs\` instead of Grep/Read.`
+          ? ` Issue independent follow-ups in parallel: use \`callers\`/\`refs\` for call/reference sites, batch \`${this.toolName('node')}(targets=[...])\` for unknown-line symbols, or parallel Read when exact file:line ranges are already known.`
           : '';
         budgetBlock = ['', `> **Exploration guidance — advisory only, NOT a quota: this project (~${stats.fileCount.toLocaleString()} files indexed) is usually covered in ≈${callBudget} focused explore calls, and extra calls are never rejected or rate-limited.** If the response above does not fully cover your question, run another ${this.toolName('explore')} on the uncovered symbols — it is cheaper and more complete than Read.${followUpHint} Only stop exploring when the response actually covers the flow you asked about.`];
       } catch {
