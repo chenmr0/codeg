@@ -214,6 +214,11 @@ export function formatStaleBanner(
 
 type CatchUpStatus = 'running' | 'complete' | 'failed';
 
+export interface CatchUpOutcome {
+  changedFiles?: number;
+  nodesUpdated?: number;
+}
+
 interface CatchUpState {
   minimumDataGeneration: number;
   status: CatchUpStatus;
@@ -223,6 +228,8 @@ interface CatchUpState {
   releaseNow: () => void;
   timer: ReturnType<typeof setTimeout> | null;
   error?: string;
+  changedFiles?: number;
+  nodesUpdated?: number;
 }
 
 interface CatchUpAdmission {
@@ -231,6 +238,7 @@ interface CatchUpAdmission {
   startedAt: number;
   budgetMs: number;
   error?: string;
+  state?: CatchUpState;
 }
 
 interface QueryDataView {
@@ -1071,7 +1079,7 @@ export class ToolHandler {
    * Queries proceed immediately unless a positive wait budget is configured.
    * Rejections never become tool errors, but remain visible as a warning.
    */
-  setCatchUpGate(p: Promise<void> | null, budgetMs?: number): void {
+  setCatchUpGate(p: Promise<void | CatchUpOutcome> | null, budgetMs?: number): void {
     const previous = this.catchUpState;
     if (previous?.timer) clearTimeout(previous.timer);
     // Wake requests captured on the old generation so they can observe the
@@ -1115,8 +1123,12 @@ export class ToolHandler {
     // observed. The completion branch only clears this exact generation; a
     // later catch-up registered through retry initialization wins.
     void p.then(
-      () => {
+      (outcome) => {
         state.status = 'complete';
+        if (outcome && typeof outcome === 'object') {
+          if (typeof outcome.changedFiles === 'number') state.changedFiles = outcome.changedFiles;
+          if (typeof outcome.nodesUpdated === 'number') state.nodesUpdated = outcome.nodesUpdated;
+        }
         if (state.timer) clearTimeout(state.timer);
         state.timer = null;
         state.releaseNow();
@@ -1634,9 +1646,28 @@ export class ToolHandler {
         startedAt: state.startedAt,
         budgetMs: state.budgetMs,
         error: state.error,
+        state,
       };
     }
     return null;
+  }
+
+  /**
+   * True when the catch-up generation that was running at request admission
+   * has since completed as a verified no-op (0 changed files and 0 updated
+   * nodes). In that case the snapshot this request read was already current,
+   * so prepending a stale warning would be a false alarm.
+   */
+  private isCatchUpNoOpComplete(admission: CatchUpAdmission | null | undefined): boolean {
+    return admission?.status === 'running' &&
+      admission.state?.status === 'complete' &&
+      admission.state.changedFiles === 0 &&
+      (admission.state.nodesUpdated ?? 0) === 0;
+  }
+
+  private effectiveCatchUpAdmission(admission: CatchUpAdmission | null | undefined): CatchUpAdmission | null {
+    if (!admission) return null;
+    return this.isCatchUpNoOpComplete(admission) ? null : admission;
   }
 
   /** Prefix a successful result whose request was released before catch-up completed. */
@@ -1645,6 +1676,7 @@ export class ToolHandler {
     admission: CatchUpAdmission | null,
   ): ToolResult {
     if (result.isError) return result;
+    const effectiveAdmission = this.effectiveCatchUpAdmission(admission);
     const view = this.dataView.getStore();
     let readiness = view?.readiness;
     const current = view?.readinessGraph?.getIndexDataReadiness?.();
@@ -1662,11 +1694,11 @@ export class ToolHandler {
       if (symbolsReady && (view.symbolsOnly || relationshipsReady)) return result;
       notice = symbolsReady
         ? '⚠️ Symbol data is ready; relationship data is incomplete. Call, definition and dependency results may be incomplete.'
-        : admission ? formatCatchUpNotice(admission)
+        : effectiveAdmission ? formatCatchUpNotice(effectiveAdmission)
           : '⚠️ Index refresh is unfinished; symbol results may be stale or incomplete.';
     } else {
-      if (!admission) return result;
-      notice = formatCatchUpNotice(admission);
+      if (!effectiveAdmission) return result;
+      notice = formatCatchUpNotice(effectiveAdmission);
     }
     const [first, ...rest] = result.content;
     if (!first || first.type !== 'text') return result;
@@ -1827,15 +1859,16 @@ export class ToolHandler {
           return this.errorResult(`Unknown tool: ${toolName}`);
       }
       const withWorktree = this.withWorktreeNotice(result, args.projectPath as string | undefined);
+      const effectiveAdmission = this.effectiveCatchUpAdmission(view.admission);
       const latestReadiness = view.readinessGraph?.getIndexDataReadiness?.();
       const symbolsReady = view.readiness?.symbolsReady && latestReadiness?.symbolsReady &&
         view.readiness.generation === latestReadiness.generation;
       const withFileStaleness = symbolsReady ? withWorktree : this.withStalenessNotice(
         withWorktree,
         args.projectPath as string | undefined,
-        view.admission != null,
+        effectiveAdmission != null,
       );
-      return this.withLegacyCoverageNotice(this.withCatchUpNotice(withFileStaleness, view.admission ?? null));
+      return this.withLegacyCoverageNotice(this.withCatchUpNotice(withFileStaleness, effectiveAdmission));
     } catch (err) {
       return this.errorResult(`Tool execution failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1846,7 +1879,8 @@ export class ToolHandler {
     const latest = view?.readinessGraph?.getIndexDataReadiness?.();
     if (view?.observed && latest && (latest.generation !== view.observed.generation ||
         (view.observed.relationshipsReady && !latest.relationshipsReady))) return true;
-    return view?.readiness ? !view.readiness.relationshipsReady : view?.admission != null;
+    const effectiveAdmission = this.effectiveCatchUpAdmission(view?.admission);
+    return view?.readiness ? !view.readiness.relationshipsReady : effectiveAdmission != null;
   }
 
   private legacyCoverageUnverified(): boolean {
@@ -3879,19 +3913,20 @@ export class ToolHandler {
       lines.push('**Coverage:** legacy index usable; synthesis coverage unverified',
         LEGACY_INDEX_COVERAGE_NOTICE, '');
     }
+    const effectiveAdmission = this.effectiveCatchUpAdmission(catchUpAdmission);
     const readiness = this.dataView.getStore()?.readiness;
     if (readiness) {
       lines.push(`**Symbol data:** ${readiness.symbolsReady ? 'ready' : 'not ready'}`,
         `**Relationship data:** ${readiness.relationshipsReady
           ? this.legacyCoverageUnverified() ? 'available (legacy synthesis coverage unverified)' : 'ready'
           : 'not ready'}`, '');
-      if (catchUpAdmission?.status === 'failed') {
-        const detail = catchUpAdmission.error?.replace(/\s+/g, ' ').trim().slice(0, 300);
+      if (effectiveAdmission?.status === 'failed') {
+        const detail = effectiveAdmission.error?.replace(/\s+/g, ' ').trim().slice(0, 300);
         lines.push(`**Refresh:** incomplete${detail ? ` — ${detail}` : ''}`, '');
       }
-    } else if (catchUpAdmission) {
+    } else if (effectiveAdmission) {
       lines.push(
-        `> ${formatCatchUpNotice(catchUpAdmission, true).replace(/\n/g, '\n> ')}`,
+        `> ${formatCatchUpNotice(effectiveAdmission, true).replace(/\n/g, '\n> ')}`,
         '',
       );
     }

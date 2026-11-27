@@ -297,6 +297,7 @@ export class MCPEngine {
         if (changed > 0) {
           process.stderr.write(`[CodeGraph MCP] Caught up ${changed} file(s) changed since last run\n`);
         }
+        return { changedFiles: changed, nodesUpdated: result.nodesUpdated };
       })
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);

@@ -50,14 +50,20 @@ describe('MCP catch-up gate', () => {
     handler = new ToolHandler(cg);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     try { handler.closeAll(); } catch { /* ignore */ }
     try { cg.unwatch(); } catch { /* ignore */ }
-    try { cg.close(); } catch { /* ignore */ }
+    try {
+      await cg.whenIdle();
+      cg.close();
+      await cg.whenIdle();
+    } catch { /* ignore */ }
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
     vi.useRealTimers();
-    if (fs.existsSync(testDir)) fs.rmSync(testDir, { recursive: true, force: true });
+    if (fs.existsSync(testDir)) {
+      fs.rmSync(testDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
   });
 
   it.each(['single', 'batch', 'sequential', 'concurrent'])('serves %s queries immediately while default catch-up is pending', async mode => {
@@ -247,5 +253,64 @@ describe('MCP catch-up gate', () => {
     expect(resolveMcpCatchUpBudgetMs('60001')).toBe(MCP_CATCH_UP_DEFAULT_BUDGET_MS);
     expect(resolveMcpCatchUpBudgetMs('0')).toBe(0);
     expect(resolveMcpCatchUpBudgetMs('2500')).toBe(2_500);
+  });
+
+  it('omits the stale banner when catch-up finishes with zero changes while the query is in flight', async () => {
+    let resolveGate!: (outcome: { changedFiles: number; nodesUpdated: number }) => void;
+    const gate = new Promise<{ changedFiles: number; nodesUpdated: number }>((resolve) => {
+      resolveGate = resolve;
+    });
+    handler.setCatchUpGate(gate, 0);
+
+    let enteredQuery!: () => void;
+    let releaseQuery!: () => void;
+    const queryEntered = new Promise<void>((r) => { enteredQuery = r; });
+    const queryRelease = new Promise<void>((r) => { releaseQuery = r; });
+    const origGetCode = CodeGraph.prototype.getCode;
+    vi.spyOn(CodeGraph.prototype, 'getCode').mockImplementationOnce(async function (this: CodeGraph, ...args) {
+      enteredQuery();
+      await queryRelease;
+      return origGetCode.apply(this, args);
+    });
+
+    const pendingReq = handler.execute('node', { symbol: 'survivor', includeCode: true });
+    await queryEntered;
+    resolveGate({ changedFiles: 0, nodesUpdated: 0 });
+    await gate;
+    releaseQuery();
+
+    const res = await pendingReq;
+    expect(res.isError).toBeFalsy();
+    expect(res.content[0].text).toContain('survivor');
+    expect(res.content[0].text).not.toMatch(/index refresh/i);
+  });
+
+  it('keeps the stale banner when catch-up finishes with real changes while the query is in flight', async () => {
+    let resolveGate!: (outcome: { changedFiles: number; nodesUpdated: number }) => void;
+    const gate = new Promise<{ changedFiles: number; nodesUpdated: number }>((resolve) => {
+      resolveGate = resolve;
+    });
+    handler.setCatchUpGate(gate, 0);
+
+    let enteredQuery!: () => void;
+    let releaseQuery!: () => void;
+    const queryEntered = new Promise<void>((r) => { enteredQuery = r; });
+    const queryRelease = new Promise<void>((r) => { releaseQuery = r; });
+    const origGetCode = CodeGraph.prototype.getCode;
+    vi.spyOn(CodeGraph.prototype, 'getCode').mockImplementationOnce(async function (this: CodeGraph, ...args) {
+      enteredQuery();
+      await queryRelease;
+      return origGetCode.apply(this, args);
+    });
+
+    const pendingReq = handler.execute('node', { symbol: 'survivor', includeCode: true });
+    await queryEntered;
+    resolveGate({ changedFiles: 1, nodesUpdated: 2 });
+    await gate;
+    releaseQuery();
+
+    const res = await pendingReq;
+    expect(res.isError).toBeFalsy();
+    expect(res.content[0].text).toContain('Index refresh is still running');
   });
 });
