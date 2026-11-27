@@ -6167,7 +6167,17 @@ export class ToolHandler {
       // hop still surfaces — too short for Flow, but #687-visible here.
       const synthLines = collectSynthLinks(hasMain ? best : null);
 
-      if (!hasMain && synthLines.length === 0 && !boundaryText && !polyText) return identityOnly();
+      if (!hasMain && synthLines.length === 0 && !boundaryText && !polyText) {
+        const base = identityOnly();
+        // A 2-symbol direct call flow (e.g. `runDriver -> Sink::commit`) has no
+        // 3-step Flow narrative, yet `spineCallSites` still names the exact
+        // call-site line so an oversize caller windows onto that call instead
+        // of eliding it behind its head.
+        if (spineCallSites.size > 0 && base.namedNodeIds.size > 0) {
+          return { ...base, spineCallSites };
+        }
+        return base;
+      }
       const out: string[] = [];
       if (hasMain) {
         out.push('**Flow (call path among the symbols you queried)**', '');

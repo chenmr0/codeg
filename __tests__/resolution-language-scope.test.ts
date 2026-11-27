@@ -133,8 +133,8 @@ describe('resolution language scope', () => {
     const stages = () => log.mock.calls.map(([message]) =>
       String(message).match(/^\[synth-timing\] ([^:]+):/)?.[1]).filter(Boolean);
     expect(stages()).toEqual([
-      'fieldEdges', 'emitterEdges', 'renderEdges', 'cppEdges', 'cppDeclDef',
-      'cDeclDef', 'varDeclDef', 'fabricNativeEdges',
+      'fieldEdges', 'emitterEdges', 'renderEdges', 'cppEdges', 'cppTemplateArgs', 'cppDeclDef',
+      'cDeclDef', 'varDeclDef', 'cFnPtr', 'fabricNativeEdges',
     ]);
     log.mockClear();
     vi.stubEnv('CODEGRAPH_ALL_LANGUAGES', '1');

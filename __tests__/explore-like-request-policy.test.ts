@@ -103,7 +103,7 @@ describe('request-scoped Explore LIKE policy', () => {
     const cached = createUpstreamExploreGraph(graph);
     const prepared = vi.spyOn(db, 'prepare');
     const readIndex = () => prepared.mock.calls.filter(([sql]) =>
-      sql.includes('SELECT rowid AS rowid, kind, CAST(name AS BLOB)')).length;
+      sql.includes('FROM (SELECT DISTINCT name FROM nodes)')).length;
     const first = direct.getNodesByNameSubstring('Delta', { kinds: ['function'] });
     expect(first.map(node => node.name)).toEqual(['ReadDeltaTail']);
     expect(readIndex()).toBe(1);

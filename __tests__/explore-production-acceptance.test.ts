@@ -94,6 +94,6 @@ describe('Explore production entry acceptance', () => {
     const text = await answer(handler, 'acceptanceOversize');
     expect(text).toContain('export function acceptanceOversize');
     expect(text.length).toBeLessThanOrEqual(25000);
-    expect(text).toMatch(/omitt|truncat|partial|remaining|more|cut|shown/i);
+    expect(text).toMatch(/omitt|truncat|partial|remaining|more|cut|shown|elided|trimmed/i);
   });
 });
