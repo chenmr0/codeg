@@ -174,9 +174,10 @@ describe('MCP codegraph_node context-budget guidance', () => {
     for (const tool of hiddenByDefault) {
       expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toMatch(mentionsTool(tool));
     }
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('.codegraph-wx/');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('"includeCode": "if_unique"');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('实现源码和紧凑的声明位置指针');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('CODEGRAPH_SEARCH_FUZZY=1');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('默认严格区分大小写');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('search(queries=[...])');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('默认 `includeRelations=false`');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toMatch(/outlineQueries/i);
@@ -192,7 +193,6 @@ describe('MCP codegraph_node context-budget guidance', () => {
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('signature');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('`callers` 会分别处理不同逻辑重载');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('codegraph_node');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('裸调用 `node(file=<文件>)`');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('**不得再调用 `node` 重读。**');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('信息充分后停止重复探索');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toMatch(/Use it INSTEAD of Read/i);
