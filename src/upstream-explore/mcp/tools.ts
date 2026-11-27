@@ -249,33 +249,33 @@ export function getExploreOutputBudget(fileCount: number): ExploreOutputBudget {
   }
   if (fileCount < 5000) {
     return {
-      // ~150-line per-file window (the native read unit) × ~6 files, capped at
-      // the ~24K inline ceiling so the response is never externalized. Per-file
-      // stays ≥ the <500 tier (3800) — monotonic.
-      maxOutputChars: 24000,
-      defaultMaxFiles: 8,
-      maxCharsPerFile: 6500,
+      // ~120-line per-file window × ~6 files, tightened to 20K so multi-call
+      // exploration stays high-SNR without inflating cache-write tokens.
+      // Per-file stays ≥ the <500 tier (3800) — monotonic.
+      maxOutputChars: 20000,
+      defaultMaxFiles: 6,
+      maxCharsPerFile: 5000,
       gapThreshold: 12,
-      maxSymbolsInFileHeader: 10,
-      maxEdgesPerRelationshipKind: 10,
+      maxSymbolsInFileHeader: 8,
+      maxEdgesPerRelationshipKind: 6,
       includeRelationships: true,
       includeAdditionalFiles: true,
       includeCompletenessSignal: true,
       includeBudgetNote: true,
     };
   }
-  // Large + very-large repos: SAME ~24K inline ceiling (a bigger response just
-  // externalizes — see vscode). More files indexed → more CALLS via
-  // getExploreBudget, not a bigger single response. Per-file 7000 (≥ smaller
-  // tiers) gives the central file a ~180-line orientation window.
+  // Large + very-large repos: 20K ceiling keeps each explore call dense and
+  // avoids dumping sprawling peripheral files on huge codebases (e.g. OceanBase).
+  // Per-file 5500 (≥ smaller tiers) preserves monotonicity while leaving room
+  // for follow-up structured `node`/`callers`/`refs` calls.
   if (fileCount < 15000) {
     return {
-      maxOutputChars: 24000,
-      defaultMaxFiles: 8,
-      maxCharsPerFile: 7000,
+      maxOutputChars: 20000,
+      defaultMaxFiles: 6,
+      maxCharsPerFile: 5500,
       gapThreshold: 15,
-      maxSymbolsInFileHeader: 15,
-      maxEdgesPerRelationshipKind: 15,
+      maxSymbolsInFileHeader: 8,
+      maxEdgesPerRelationshipKind: 6,
       includeRelationships: true,
       includeAdditionalFiles: true,
       includeCompletenessSignal: true,
@@ -283,12 +283,12 @@ export function getExploreOutputBudget(fileCount: number): ExploreOutputBudget {
     };
   }
   return {
-    maxOutputChars: 24000,
-    defaultMaxFiles: 8,
-    maxCharsPerFile: 7000,
+    maxOutputChars: 20000,
+    defaultMaxFiles: 6,
+    maxCharsPerFile: 5500,
     gapThreshold: 15,
-    maxSymbolsInFileHeader: 15,
-    maxEdgesPerRelationshipKind: 15,
+    maxSymbolsInFileHeader: 8,
+    maxEdgesPerRelationshipKind: 6,
     includeRelationships: true,
     includeAdditionalFiles: true,
     includeCompletenessSignal: true,
@@ -3014,32 +3014,57 @@ export class ToolHandler {
     );
 
     if (budget.includeRelationships && significantEdges.length > 0) {
-      lines.push('**Relationships**');
-      lines.push('');
+      // Group, deduplicate, and prioritize edges directly anchored on queried
+      // symbols so giant base-class hierarchies or error-code constants
+      // (e.g. OB_SUCCESS, 50 unrelated virtual-table subclasses) never drown out
+      // the symbols the caller actually asked about.
+      const anchorIds = new Set<string>([...exactNodeIds, ...namedSeedIds]);
+      const queryLower = query.toLowerCase();
+      const isNoisyConstantTarget = (node: Node): boolean =>
+        (node.kind === 'constant' || node.kind === 'enum_member' || node.kind === 'macro') &&
+        /^[A-Z][A-Z0-9_]{2,}$/.test(node.name) &&
+        !queryLower.includes(node.name.toLowerCase());
 
-      // Group edges by kind for readability
-      const byKind = new Map<string, Array<{ source: string; target: string }>>();
+      const byKind = new Map<string, Array<{ source: string; target: string; anchored: number }>>();
+      const seenPairs = new Map<string, Set<string>>();
       for (const edge of significantEdges) {
         const sourceNode = subgraph.nodes.get(edge.source);
         const targetNode = subgraph.nodes.get(edge.target);
         if (!sourceNode || !targetNode) continue;
+        // Skip trivial self-name edges (`operator= → operator=`, `alloc → alloc`).
+        if (sourceNode.name === targetNode.name) continue;
+        // Skip boilerplate constant/error-code reference noise unless queried.
+        if (edge.kind === 'references' && isNoisyConstantTarget(targetNode)) continue;
 
+        let seen = seenPairs.get(edge.kind);
+        if (!seen) { seen = new Set(); seenPairs.set(edge.kind, seen); }
+        const pairKey = `${sourceNode.name}\0${targetNode.name}`;
+        if (seen.has(pairKey)) continue;
+        seen.add(pairKey);
+
+        const anchored = (anchorIds.has(edge.source) ? 1 : 0) + (anchorIds.has(edge.target) ? 1 : 0);
         const group = byKind.get(edge.kind) || [];
-        group.push({ source: sourceNode.name, target: targetNode.name });
+        group.push({ source: sourceNode.name, target: targetNode.name, anchored });
         byKind.set(edge.kind, group);
       }
 
-      for (const [kind, edges] of byKind) {
-        const cap = budget.maxEdgesPerRelationshipKind;
-        const shown = edges.slice(0, cap);
-        lines.push(`**${kind}:**`);
-        for (const e of shown) {
-          lines.push(`- ${e.source} → ${e.target}`);
-        }
-        if (edges.length > cap) {
-          lines.push(`- ... and ${edges.length - cap} more`);
-        }
+      if (byKind.size > 0) {
+        lines.push('**Relationships**');
         lines.push('');
+
+        for (const [kind, edges] of byKind) {
+          edges.sort((a, b) => b.anchored - a.anchored);
+          const cap = budget.maxEdgesPerRelationshipKind;
+          const shown = edges.slice(0, cap);
+          lines.push(`**${kind}:**`);
+          for (const e of shown) {
+            lines.push(`- ${e.source} → ${e.target}`);
+          }
+          if (edges.length > cap) {
+            lines.push(`- ... and ${edges.length - cap} more`);
+          }
+          lines.push('');
+        }
       }
     }
 
@@ -3496,7 +3521,18 @@ export class ToolHandler {
       // room; see below the displacement guard.)
       const slack = Math.max(0, reservedSoFar - sourceSpent);
       const guaranteed = guaranteedOf(filePath, reserved);
-      const ruleAllowance = Math.min(guaranteed + slack, Math.max(guaranteed, valveCap));
+      const isPeripheralUnderNamedQuery =
+        (namedSeedFiles.size > 0 || pinnedSet.size > 0) &&
+        !isNamedFile(filePath) &&
+        !group.nodes.some((n) => flow.pathNodeIds.has(n.id) || exactNodeIds.has(n.id)) &&
+        !anchorSpans.has(filePath);
+      const peripheralCap = Math.max(
+        EXPLORE_ALLOCATION.MIN_CHARS,
+        Math.round(budget.maxCharsPerFile * 0.6),
+      );
+      const ruleAllowance = isPeripheralUnderNamedQuery
+        ? Math.min(guaranteed, peripheralCap)
+        : Math.min(guaranteed + slack, Math.max(guaranteed, valveCap));
       let allowance = ruleAllowance;
       reservedSoFar += guaranteed;
       unsettledSoft = reserved - guaranteed;
@@ -4446,11 +4482,17 @@ export class ToolHandler {
          *  cluster is shrunk by, so shrinking never cuts through a body. */
         members: ExploreRange[];
       };
+      const EDGE_ARTIFACT_KINDS = new Set([
+        'calls', 'references', 'defines', 'instantiates', 'extends', 'implements', 'imports', 'exports', 'overrides', 'decorates',
+      ]);
+      const rangeHeaderLabel = (r: ExploreRange): string | null =>
+        EDGE_ARTIFACT_KINDS.has(r.kind) ? null : `${r.name}(${r.kind})`;
       const clusters: ExploreCluster[] = [];
+      const firstLabel = rangeHeaderLabel(ranges[0]!);
       let current: ExploreCluster = {
         start: ranges[0]!.start,
         end: ranges[0]!.end,
-        symbols: [`${ranges[0]!.name}(${ranges[0]!.kind})`],
+        symbols: firstLabel ? [firstLabel] : [],
         score: ranges[0]!.importance,
         maxImportance: ranges[0]!.importance,
         hasSpine: ranges[0]!.spine,
@@ -4460,9 +4502,10 @@ export class ToolHandler {
 
       for (let i = 1; i < ranges.length; i++) {
         const r = ranges[i]!;
+        const label = rangeHeaderLabel(r);
         if (r.start <= current.end + gapThreshold) {
           current.end = Math.max(current.end, r.end);
-          current.symbols.push(`${r.name}(${r.kind})`);
+          if (label) current.symbols.push(label);
           current.score += r.importance;
           current.maxImportance = Math.max(current.maxImportance, r.importance);
           current.hasSpine = current.hasSpine || r.spine;
@@ -4473,7 +4516,7 @@ export class ToolHandler {
           current = {
             start: r.start,
             end: r.end,
-            symbols: [`${r.name}(${r.kind})`],
+            symbols: label ? [label] : [],
             score: r.importance,
             maxImportance: r.importance,
             hasSpine: r.spine,
@@ -5462,7 +5505,10 @@ export class ToolHandler {
       try {
         const stats = cg.getStats();
         const callBudget = getExploreBudget(stats.fileCount);
-        budgetBlock = ['', `> **Exploration guidance — advisory only, NOT a quota: this project (~${stats.fileCount.toLocaleString()} files indexed) is usually covered in ≈${callBudget} focused explore calls, and extra calls are never rejected or rate-limited.** If the response above does not fully cover your question, run another ${this.toolName('explore')} on the uncovered symbols — it is cheaper and more complete than Read. Only stop exploring when the response actually covers the flow you asked about.`];
+        const followUpHint = this.isToolServed('node')
+          ? ` For known uncovered symbols/members, batch \`${this.toolName('node')}(targets=[...])\`; for callers or references, use \`callers\`/\`refs\` instead of Grep/Read.`
+          : '';
+        budgetBlock = ['', `> **Exploration guidance — advisory only, NOT a quota: this project (~${stats.fileCount.toLocaleString()} files indexed) is usually covered in ≈${callBudget} focused explore calls, and extra calls are never rejected or rate-limited.** If the response above does not fully cover your question, run another ${this.toolName('explore')} on the uncovered symbols — it is cheaper and more complete than Read.${followUpHint} Only stop exploring when the response actually covers the flow you asked about.`];
       } catch {
         // Stats unavailable — skip budget note
       }

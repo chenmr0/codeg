@@ -107,33 +107,33 @@ export function getExploreOutputBudget(fileCount: number): ExploreOutputBudget {
   }
   if (fileCount < 5000) {
     return {
-      // ~150-line per-file window (the native read unit) × ~6 files, capped at
-      // the ~24K inline ceiling so the response is never externalized. Per-file
-      // stays ≥ the <500 tier (3800) — monotonic.
-      maxOutputChars: 24000,
-      defaultMaxFiles: 8,
-      maxCharsPerFile: 6500,
+      // ~120-line per-file window × ~6 files, tightened to 20K so multi-call
+      // exploration stays high-SNR without inflating cache-write tokens.
+      // Per-file stays ≥ the <500 tier (3800) — monotonic.
+      maxOutputChars: 20000,
+      defaultMaxFiles: 6,
+      maxCharsPerFile: 5000,
       gapThreshold: 12,
-      maxSymbolsInFileHeader: 10,
-      maxEdgesPerRelationshipKind: 10,
+      maxSymbolsInFileHeader: 8,
+      maxEdgesPerRelationshipKind: 6,
       includeRelationships: true,
       includeAdditionalFiles: true,
       includeCompletenessSignal: true,
       includeBudgetNote: true,
     };
   }
-  // Large + very-large repos: SAME ~24K inline ceiling (a bigger response just
-  // externalizes — see vscode). More files indexed → more CALLS via
-  // getExploreBudget, not a bigger single response. Per-file 7000 (≥ smaller
-  // tiers) gives the central file a ~180-line orientation window.
+  // Large + very-large repos: 20K ceiling keeps each explore call dense and
+  // avoids dumping sprawling peripheral files on huge codebases (e.g. OceanBase).
+  // Per-file 5500 (≥ smaller tiers) preserves monotonicity while leaving room
+  // for follow-up structured `node`/`callers`/`refs` calls.
   if (fileCount < 15000) {
     return {
-      maxOutputChars: 24000,
-      defaultMaxFiles: 8,
-      maxCharsPerFile: 7000,
+      maxOutputChars: 20000,
+      defaultMaxFiles: 6,
+      maxCharsPerFile: 5500,
       gapThreshold: 15,
-      maxSymbolsInFileHeader: 15,
-      maxEdgesPerRelationshipKind: 15,
+      maxSymbolsInFileHeader: 8,
+      maxEdgesPerRelationshipKind: 6,
       includeRelationships: true,
       includeAdditionalFiles: true,
       includeCompletenessSignal: true,
@@ -141,12 +141,12 @@ export function getExploreOutputBudget(fileCount: number): ExploreOutputBudget {
     };
   }
   return {
-    maxOutputChars: 24000,
-    defaultMaxFiles: 8,
-    maxCharsPerFile: 7000,
+    maxOutputChars: 20000,
+    defaultMaxFiles: 6,
+    maxCharsPerFile: 5500,
     gapThreshold: 15,
-    maxSymbolsInFileHeader: 15,
-    maxEdgesPerRelationshipKind: 15,
+    maxSymbolsInFileHeader: 8,
+    maxEdgesPerRelationshipKind: 6,
     includeRelationships: true,
     includeAdditionalFiles: true,
     includeCompletenessSignal: true,

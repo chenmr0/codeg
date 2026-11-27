@@ -263,4 +263,14 @@ describe('codegraph_explore output respects the adaptive budget', () => {
     const hasMethodBody = /method\d+\(arg: string\)/.test(text);
     expect(hasMethodBody).toBe(true);
   });
+
+  it('omits edge-kind pseudo-symbols like calls(calls) from per-file headers', async () => {
+    const result = await handler.execute('explore', { query: 'Session method0 callSession0' });
+    const text = result.content?.[0]?.text ?? '';
+    const headers = text.split('\n').filter((l) => l.startsWith('**`'));
+    expect(headers.length).toBeGreaterThan(0);
+    for (const header of headers) {
+      expect(header).not.toMatch(/\b(?:calls|references|defines|instantiates)\((?:calls|references|defines|instantiates)\)/);
+    }
+  });
 });
