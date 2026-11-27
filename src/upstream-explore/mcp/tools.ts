@@ -1887,7 +1887,7 @@ export class ToolHandler {
     }
     const locateOnly = args.includeCode === false;
     const maxFiles = clamp(
-      (args.maxFiles as number) || (locateOnly ? 6 : budget.defaultMaxFiles),
+      (args.maxFiles as number) || (locateOnly ? 12 : budget.defaultMaxFiles),
       1,
       20,
     );

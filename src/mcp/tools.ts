@@ -923,7 +923,7 @@ export const tools: ToolDefinition[] = [
         },
         maxFiles: {
           type: 'number',
-          description: 'Maximum number of files, 1–20. Omit for an adaptive default (4 below 150 indexed files, 5 below 500, 6 otherwise; 6 core files in includeCode=false locate mode). Output also has a character budget.',
+          description: 'Maximum number of files, 1–20. Omit for an adaptive default (4 below 150 indexed files, 5 below 500, 6 otherwise; 12 in includeCode=false locate mode). Output also has a character budget.',
         },
         projectPath: projectPathProperty,
       },
