@@ -411,7 +411,7 @@ class PortableFacade {
     let published: SyncResult | undefined;
     let fallbackReason: string | undefined;
     try {
-      const policy = resolveSyncPolicy(this.root, options);
+      const policy = resolveSyncPolicy(this.root, options, this.dataDir);
       options = { ...options, signal: abort.signal, [resolvedSyncPolicy]: policy };
       const catchup = () => this.write(graph => graph.getPortableCatchup()
         ? reconcilePublishedSource(graph, options, next => graph.sync(next), published)

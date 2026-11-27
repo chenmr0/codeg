@@ -1534,7 +1534,7 @@ export class CodeGraph {
    */
   async sync(options: SyncOptions = {}): Promise<SyncResult> {
     this.assertWritableFacade();
-    const policy = resolveSyncPolicy(this.projectRoot, options);
+    const policy = resolveSyncPolicy(this.projectRoot, options, this.dataDir);
     try { return await this.syncInternal({ ...options, [resolvedSyncPolicy]: policy }); } finally { this.refreshIdleFacade(); }
   }
 

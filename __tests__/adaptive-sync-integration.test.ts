@@ -78,7 +78,9 @@ async function prepareRebuild(writer = graph, functionName = 'replacement_symbol
     }
     return;
   }
-  fs.writeFileSync(path.join(root, '.codegraphrc.json'), JSON.stringify({
+  const dataDir = writer.getDataDirectory();
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(path.join(dataDir, '.codegraphrc.json'), JSON.stringify({
     sync: { adaptive: { rules: { fileScale: { minChangedFiles: 1 } } } },
   }));
 }

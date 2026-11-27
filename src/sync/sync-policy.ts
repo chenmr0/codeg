@@ -1,11 +1,16 @@
 import fs from 'node:fs';
 import * as path from 'node:path';
+import { getCodeGraphDir } from '../directory';
 import { logWarn } from '../errors';
 import { DEFAULT_ADAPTIVE_FALLBACK, type AdaptiveFallbackPolicy, type AdaptiveRuleSelection } from './adaptive-plan';
 
 export const SYNC_POLICY_FILE = '.codegraphrc.json';
 export const MAX_SYNC_POLICY_BYTES = 64 * 1024;
 export const resolvedSyncPolicy: unique symbol = Symbol('resolvedSyncPolicy');
+
+export function getSyncPolicyPath(root: string, dataDir?: string): string {
+  return path.resolve(dataDir ?? getCodeGraphDir(root), SYNC_POLICY_FILE);
+}
 
 export interface ResolvedSyncPolicy {
   readonly enabled: boolean;
@@ -78,7 +83,7 @@ function freezePolicy(policy: ResolvedSyncPolicy): ResolvedSyncPolicy {
 
 /** Resolve once at the public sync boundary. Forward the symbol-keyed result
  * to nested sync calls, and the plain policy explicitly over worker IPC. */
-export function resolveSyncPolicy(root: string, options: SyncPolicyOptions = {}): ResolvedSyncPolicy {
+export function resolveSyncPolicy(root: string, options: SyncPolicyOptions = {}, dataDir?: string): ResolvedSyncPolicy {
   const inherited = options[resolvedSyncPolicy];
   const forcedReason = process.env.CODEGRAPH_ADAPTIVE_SYNC === '0' ? 'disabled-by-environment'
     : options.adaptive === false ? 'disabled-by-option' : undefined;
@@ -87,7 +92,7 @@ export function resolveSyncPolicy(root: string, options: SyncPolicyOptions = {})
       ? freezePolicy({ ...inherited, enabled: false, disabledReason: forcedReason }) : inherited;
   }
 
-  const filename = path.resolve(root, SYNC_POLICY_FILE);
+  const filename = getSyncPolicyPath(root, dataDir);
   const thresholds = { ...DEFAULT_ADAPTIVE_FALLBACK };
   const rules = { fileScale: true, oldNodeScale: true };
   let source: ResolvedSyncPolicy['source'] = 'default';

@@ -8,6 +8,7 @@ import type { CodeGraph as Graph } from '../src';
 import type { ToolHandler as Handler } from '../src/mcp/tools';
 const { CodeGraph } = require('../dist') as typeof import('../src');
 const { ToolHandler } = require('../dist/mcp/tools') as typeof import('../src/mcp/tools');
+const { getCodeGraphDir } = require('../dist/directory') as typeof import('../src/directory');
 const { DatabaseSync } = require('node:sqlite');
 let root: string, graph: Graph | undefined, handler: Handler | undefined;
 let previousArgv: string[];
@@ -41,7 +42,9 @@ beforeEach(() => {
   vi.stubEnv('CODEGRAPH_EXPLORE_DEDUP', '0');
   vi.stubEnv('CODEGRAPH_ALL_LANGUAGES', '1');
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-explore-adaptive-publish-'));
-  fs.writeFileSync(path.join(root, '.codegraphrc.json'), JSON.stringify({ sync: { adaptive: {
+  const dataDir = getCodeGraphDir(root);
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(path.join(dataDir, '.codegraphrc.json'), JSON.stringify({ sync: { adaptive: {
     rules: { fileScale: { minChangedFiles: 1 }, oldNodeScale: { enabled: false } },
   } } }));
 });

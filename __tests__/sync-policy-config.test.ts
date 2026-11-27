@@ -6,12 +6,19 @@ import { getLogger, setLogger } from '../src/errors';
 import { DEFAULT_ADAPTIVE_FALLBACK } from '../src/sync/adaptive-plan';
 import { indexConfigFingerprints } from '../src/sync/index-policy';
 import { FileWatcher } from '../src/sync/watcher';
-import { MAX_SYNC_POLICY_BYTES, resolveSyncPolicy, resolvedSyncPolicy, SYNC_POLICY_FILE } from '../src/sync/sync-policy';
+import { getSyncPolicyPath, MAX_SYNC_POLICY_BYTES, resolveSyncPolicy, resolvedSyncPolicy, SYNC_POLICY_FILE } from '../src/sync/sync-policy';
 
 let root: string;
 const logger = getLogger();
 const warn = vi.fn();
-const project = (adaptive: unknown) => fs.writeFileSync(path.join(root, SYNC_POLICY_FILE), JSON.stringify({ sync: { adaptive } }));
+const policyPath = () => getSyncPolicyPath(root);
+const writePolicyRaw = (raw: string) => {
+  const file = policyPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, raw);
+  return file;
+};
+const project = (adaptive: unknown) => writePolicyRaw(JSON.stringify({ sync: { adaptive } }));
 
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-sync-policy-'));
@@ -68,12 +75,12 @@ describe('project sync policy', () => {
     ['{"sync":{"adaptive":{"rules":{"oldNodeScale":{"enabled":"false"}}}}}', 'oldNodeScale.enabled'],
     ['{"sync":{"adaptive":{"rules":{"oldNodeScale":{"minWorkFraction":0.5}}}}}', 'oldNodeScale.minWorkFraction'],
   ])('disables one sync and warns once for invalid JSON structure %s', (raw, field) => {
-    fs.writeFileSync(path.join(root, SYNC_POLICY_FILE), raw);
+    const file = writePolicyRaw(raw);
     const policy = resolveSyncPolicy(root, { adaptive: true });
     expect(policy.enabled).toBe(false);
     expect(policy.disabledReason).toBe('invalid-project-config');
     expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn.mock.calls[0]![0]).toContain(path.join(root, SYNC_POLICY_FILE));
+    expect(warn.mock.calls[0]![0]).toContain(file);
     if (field !== 'JSON') expect(warn.mock.calls[0]![0]).toContain(field);
     expect(resolveSyncPolicy(root, { [resolvedSyncPolicy]: policy })).toBe(policy);
     expect(warn).toHaveBeenCalledTimes(1);
@@ -99,17 +106,44 @@ describe('project sync policy', () => {
   });
 
   it('retains the active snapshot and reads same-stat edits on the next top-level call', () => {
-    project({ rules: { fileScale: { minChangedFiles: 128 } } });
-    const originalTime = fs.statSync(path.join(root, SYNC_POLICY_FILE)).mtime;
+    const file = project({ rules: { fileScale: { minChangedFiles: 128 } } });
+    const originalTime = fs.statSync(file).mtime;
     const initial = resolveSyncPolicy(root);
     project({ rules: { fileScale: { minChangedFiles: 256 } } });
-    fs.utimesSync(path.join(root, SYNC_POLICY_FILE), originalTime, originalTime);
+    fs.utimesSync(file, originalTime, originalTime);
     const open = vi.spyOn(fs, 'openSync');
     expect(resolveSyncPolicy(root, { [resolvedSyncPolicy]: initial })).toBe(initial);
     expect(open).not.toHaveBeenCalled();
     expect(initial.thresholds.minChangedFiles).toBe(128);
     expect(resolveSyncPolicy(root).thresholds.minChangedFiles).toBe(256);
     expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads .codegraphrc.json from .codegraph-wx (or CODEGRAPH_DIR / active legacy dir) and ignores project root', () => {
+    // Project-root file is ignored now that policy lives inside the data directory.
+    fs.writeFileSync(path.join(root, SYNC_POLICY_FILE), JSON.stringify({ sync: { adaptive: { enabled: false } } }));
+    expect(resolveSyncPolicy(root)).toMatchObject({ enabled: true, source: 'default' });
+    expect(policyPath()).toBe(path.join(root, '.codegraph-wx', SYNC_POLICY_FILE));
+
+    // Default .codegraph-wx/.codegraphrc.json applies.
+    project({ rules: { fileScale: { minChangedFiles: 42 } } });
+    expect(resolveSyncPolicy(root)).toMatchObject({ enabled: true, source: 'project',
+      thresholds: { ...DEFAULT_ADAPTIVE_FALLBACK, minChangedFiles: 42 } });
+
+    // Explicit CODEGRAPH_DIR overrides target directory.
+    vi.stubEnv('CODEGRAPH_DIR', '.codegraph-custom');
+    expect(getSyncPolicyPath(root)).toBe(path.join(root, '.codegraph-custom', SYNC_POLICY_FILE));
+    expect(resolveSyncPolicy(root)).toMatchObject({ enabled: true, source: 'default' });
+    writePolicyRaw(JSON.stringify({ sync: { adaptive: { enabled: false } } }));
+    expect(resolveSyncPolicy(root)).toMatchObject({ enabled: false, source: 'project', disabledReason: 'disabled-by-project' });
+    vi.stubEnv('CODEGRAPH_DIR', '');
+
+    // Explicit dataDir (e.g. active legacy .codegraph index) is respected directly.
+    const legacyDir = path.join(root, '.codegraph');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyDir, SYNC_POLICY_FILE), JSON.stringify({ sync: { adaptive: { rules: { fileScale: { minChangedFiles: 77 } } } } }));
+    expect(resolveSyncPolicy(root, {}, legacyDir)).toMatchObject({ enabled: true, source: 'project',
+      thresholds: { ...DEFAULT_ADAPTIVE_FALLBACK, minChangedFiles: 77 } });
   });
 
   it('does not include strategy files in inventory or semantic fingerprints', () => {
@@ -119,11 +153,11 @@ describe('project sync policy', () => {
   });
 
   it('limits the size and catches files that grow after fstat', () => {
-    project({ enabled: true });
+    const file = project({ enabled: true });
     const fstat = fs.fstatSync;
     vi.spyOn(fs, 'fstatSync').mockImplementationOnce(((fd: number) => {
       const stat = fstat(fd);
-      fs.appendFileSync(path.join(root, SYNC_POLICY_FILE), ' '.repeat(MAX_SYNC_POLICY_BYTES));
+      fs.appendFileSync(file, ' '.repeat(MAX_SYNC_POLICY_BYTES));
       return stat;
     }) as typeof fs.fstatSync);
     expect(resolveSyncPolicy(root)).toMatchObject({ enabled: false, disabledReason: 'invalid-project-config' });
@@ -138,25 +172,26 @@ describe('project sync policy', () => {
     expect(resolveSyncPolicy(root).disabledReason).toBe('invalid-project-config');
     expect(warn.mock.calls[0]![0]).toContain('denied');
     open.mockRestore();
-    fs.mkdirSync(path.join(root, SYNC_POLICY_FILE));
+    fs.mkdirSync(policyPath(), { recursive: true });
     expect(resolveSyncPolicy(root).enabled).toBe(false);
   });
 });
 
 describe('strategy-only watcher events', () => {
-  it('ignores root policy writes, deletion and replacement while retaining source and unknown events', async () => {
+  it('ignores data-dir policy writes, deletion and replacement while retaining source and unknown events', async () => {
     vi.useFakeTimers();
     const sync = vi.fn().mockResolvedValue({ filesChanged: 0, durationMs: 1 });
     const watcher = new FileWatcher(root, sync, { inertForTests: true, debounceMs: 10 });
     watcher.start();
     try {
       const revision = watcher.getChangeRevision();
-      project({ enabled: true });
-      watcher.ingestEventForTests(SYNC_POLICY_FILE);
-      fs.unlinkSync(path.join(root, SYNC_POLICY_FILE));
-      watcher.ingestEventForTests(SYNC_POLICY_FILE);
+      const relPolicy = `.codegraph-wx/${SYNC_POLICY_FILE}`;
+      const file = project({ enabled: true });
+      watcher.ingestEventForTests(relPolicy);
+      fs.unlinkSync(file);
+      watcher.ingestEventForTests(relPolicy);
       project({ enabled: false });
-      watcher.ingestEventForTests(SYNC_POLICY_FILE);
+      watcher.ingestEventForTests(relPolicy);
       await vi.advanceTimersByTimeAsync(100);
       expect(sync).not.toHaveBeenCalled();
       expect(watcher.getChangeRevision()).toBe(revision);

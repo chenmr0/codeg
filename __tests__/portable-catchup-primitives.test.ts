@@ -137,7 +137,9 @@ describe('portable catch-up primitives', () => {
     const f = await fixture();
     fs.writeFileSync(f.file, 'export function changed() { return 1234; }\n');
     const policy = resolveSyncPolicy(f.root, { adaptiveFallback: { minChangedFiles: 1 } });
-    fs.writeFileSync(path.join(f.root, '.codegraphrc.json'), JSON.stringify({ sync: { adaptive: { enabled: false } } }));
+    const policyDir = path.dirname(f.dbPath);
+    fs.mkdirSync(policyDir, { recursive: true });
+    fs.writeFileSync(path.join(policyDir, '.codegraphrc.json'), JSON.stringify({ sync: { adaptive: { enabled: false } } }));
     const result = await evaluate(f.root, f.dbPath, { portable, policy, eligibility: { enabled: false } });
     expect(result.decision).toMatchObject({ strategy: 'rebuild', reason: 'structural-large-change' });
     const disabled = await evaluate(f.root, f.dbPath, {

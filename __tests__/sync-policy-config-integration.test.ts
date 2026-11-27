@@ -21,7 +21,9 @@ const graphs: Graph[] = [];
 const engines: InstanceType<typeof MCPEngine>[] = [];
 const small = { rules: { fileScale: { minChangedFiles: 1 }, oldNodeScale: { enabled: false } } };
 function configure(adaptive: object | string) {
-  fs.writeFileSync(path.join(root, '.codegraphrc.json'),
+  const dataDir = getCodeGraphDir(root);
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(path.join(dataDir, '.codegraphrc.json'),
     typeof adaptive === 'string' ? adaptive : JSON.stringify({ sync: { adaptive } }));
 }
 function edit(name = 'changed_symbol') {
