@@ -91,7 +91,8 @@ export function queryMightContainPaths(query: string, intent?: ExploreQueryInten
   query = (intent ?? parseExploreQuery(query)).pathQuery;
   return /[/\\]/.test(query)
     || /\.[A-Za-z][A-Za-z0-9]{0,7}(?=[\s,;:)\]'"`]|$)/.test(query)
-    || /(?:^|[^-\w])[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+(?=[^-\w]|$)/.test(query);
+    || /(?:^|[^-\w])[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+(?=[^-\w]|$)/.test(query)
+    || /(?:^|[^-\w])[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?=[^-\w]|$)/.test(query);
 }
 
 /**
@@ -112,6 +113,14 @@ const DOTTED_BASENAME = /^[^\s/\\]+\.[A-Za-z][A-Za-z0-9]{0,7}$/;
  * the named-symbol seeder; ≥2 segments keeps single words out.
  */
 const KEBAB_BASENAME = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+$/;
+
+/**
+ * Extension-less snake_case basename (`ob_tx_2pc_ctx_impl`, `token_bucket`).
+ * Lowercase-only with ≥2 segments so ALL_CAPS macros/constants are never
+ * mistaken for filenames. Only pinned when no indexed symbol has the exact
+ * same name (protecting real snake_case functions in C/C++/Python/Rust).
+ */
+const SNAKE_BASENAME = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/;
 
 /** A basename's last dot-extension, same shape DOTTED_BASENAME accepts. */
 const LAST_EXTENSION = /\.[A-Za-z][A-Za-z0-9]{0,7}$/;
@@ -161,7 +170,7 @@ function buildBasenameStems(indexedPaths: readonly string[]): Map<string, string
   const stems = new Map<string, string[]>();
   for (const p of indexedPaths) {
     const basename = p.slice(Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\')) + 1);
-    if (!basename.includes('-')) continue;
+    if (!basename.includes('-') && !basename.includes('_')) continue;
     const stem = basename.replace(LAST_EXTENSION, '').toLowerCase();
     if (!stem) continue;
     const existing = stems.get(stem);
@@ -478,10 +487,19 @@ export function extractQueryPaths(
   for (let i = 0; i < tokens.length && pinned.length < maxPins; i++) {
     if (consumed.has(i)) continue;
     const { path: stripped, lines } = stripWrapping(tokens[i]!);
-    if (stripped.length < 4 || !KEBAB_BASENAME.test(stripped)) continue;
+    if (stripped.length < 4) continue;
+    const isKebab = KEBAB_BASENAME.test(stripped);
+    const isSnake = !isKebab && SNAKE_BASENAME.test(stripped);
+    if (!isKebab && !isSnake) continue;
     basenameStems ??= buildBasenameStems(indexedPaths);
     const stemMatches = basenameStems.get(stripped.toLowerCase());
-    const matches = stemMatches ? pinnableMatches(stripped, stemMatches) : null;
+    if (!stemMatches) continue;
+    if (isSnake && opts.symbolFiles) {
+      let definesSymbol = false;
+      for (const _ of opts.symbolFiles(stripped)) { definesSymbol = true; break; }
+      if (definesSymbol) continue;
+    }
+    const matches = pinnableMatches(stripped, stemMatches);
     if (!matches) continue;
     consumed.add(i); pathTokenIndexes.add(i);
     for (const m of matches) {

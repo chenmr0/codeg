@@ -307,7 +307,7 @@ export interface ToolDefinition {
 
 interface PropertySchema {
   type: string;
-  description: string;
+  description?: string;
   enum?: string[];
   default?: unknown;
   minimum?: number;
@@ -430,26 +430,26 @@ type RelationshipTargetResolution =
  */
 const projectPathProperty: PropertySchema = {
   type: 'string',
-  description: 'Path to a different project with .codegraph/ initialized. If omitted, uses current project. Use this to query other codebases.',
+  description: 'Optional path to another indexed project; omit for current.',
 };
 
 const relationshipTargetProperties: Record<string, PropertySchema> = {
   symbol: {
     type: 'string',
-    description: 'Exact symbol name, optionally including a callable signature such as `push(Buffer *buffer)`.',
+    description: 'Exact symbol name or callable signature.',
   },
   file: {
     type: 'string',
-    description: 'Optional path/basename that must contain the intended symbol.',
+    description: 'Optional file path/basename.',
   },
   line: {
     type: 'number',
-    description: 'Optional 1-based line that must fall inside the intended symbol. Never selects the nearest overload.',
+    description: 'Optional 1-based line inside the symbol.',
     minimum: 1,
   },
   signature: {
     type: 'string',
-    description: 'Optional exact or distinctive callable signature, e.g. `push(Buffer *buffer)`.',
+    description: 'Optional callable signature for overload disambiguation.',
   },
 };
 
@@ -663,14 +663,14 @@ export const tools: ToolDefinition[] = [
     name: 'callers',
     annotations: { readOnlyHint: true },
     _meta: { 'anthropic/alwaysLoad': true },
-    description: 'List callers of one exact symbol/overload, with up to five sites per caller. Each source site shows its 1-based position, qualified caller name and enclosing line range. Use file and line or signature to select an overload. Ordinary C++ calls may link to a different overload. Ambiguous lookups return candidates with no graph traversal. For an exact override, callers include call sites attached to the base virtual declaration.',
+    description: 'List callers of one exact symbol/overload (1-based sites, enclosing range). Disambiguate with file+line or signature; ambiguous lookups return candidates with no graph traversal. C++ overrides include base virtual call sites.',
     inputSchema: {
       type: 'object',
       properties: {
         ...relationshipTargetProperties,
         limit: {
           type: 'number',
-          description: 'Maximum number of callers to return (default: 20)',
+          description: 'Max callers (default: 20).',
           default: 20,
           minimum: 1,
           maximum: 100,
@@ -707,18 +707,17 @@ export const tools: ToolDefinition[] = [
   {
     name: 'refs',
     annotations: { readOnlyHint: true },
-    _meta: { 'anthropic/alwaysLoad': true },
-    description: 'List source sites linked directly to one definition: calls, identifier references, imports, instantiations and decorators. Use file/line or signature to select an overload, and path to filter where it is used. Ordinary C++ calls may link to a different overload. Positions are 1-based; a column, when available, marks the indexed expression start. Pass nextOffset as offset with the same filters for the next page.',
+    description: 'List indexed reference sites for one definition: calls, references, inheritance, type uses, imports, instantiations, decorators. Narrow with file/line/signature and path; paginate with nextOffset as offset.',
     inputSchema: {
       type: 'object',
       properties: {
         ...relationshipTargetProperties,
         path: {
           type: 'string',
-          description: 'Project-relative file or directory containing the reference sites. Omit to search the whole index.',
+          description: 'Project-relative file or directory filter.',
         },
-        offset: { type: 'integer', description: 'Number of matching sites to skip.', minimum: 0, default: 0 },
-        limit: { type: 'integer', description: 'Maximum sites per page.', minimum: 1, maximum: 100, default: 20 },
+        offset: { type: 'integer', description: 'Sites to skip.', minimum: 0, default: 0 },
+        limit: { type: 'integer', description: 'Max sites per page.', minimum: 1, maximum: 100, default: 20 },
         projectPath: projectPathProperty,
       },
       required: ['symbol'],
@@ -768,139 +767,113 @@ export const tools: ToolDefinition[] = [
     name: 'node',
     annotations: { readOnlyHint: true },
     _meta: { 'anthropic/alwaysLoad': true },
-    description: 'Structured indexed source extraction. Prefer SYMBOL MODE for one named implementation (paired decl/def; oversized source is safely truncated with the remaining line range for native Read; relations omitted by default). Native BATCH MODE accepts 1–8 symbol, container-member, file-manifest, text-anchor, or file-outline targets and deduplicates ranges and decl/def partners. FILE OUTLINE MODE (`{ file, symbolsOnly: true }`) returns a name-filtered symbol map. Plain line-range and bare/full-file reads are rejected; use native Read for raw line ranges.',
+    description: 'Structured indexed source extraction. Prefer SYMBOL MODE for one named implementation (paired decl/def; oversized source truncated with remaining range for native Read; relations omitted by default). Native BATCH MODE takes 1–8 symbol, member, manifest, text-anchor, or file-outline targets (deduped). FILE OUTLINE MODE (`{ file, symbolsOnly: true }`) returns a filtered symbol map. Plain line-range and bare/full-file reads are rejected; use native Read for raw ranges.',
     inputSchema: {
       type: 'object',
       properties: {
         targets: {
           type: 'array',
-          description: 'Native batch mode: 1–8 precise structured targets. Supports `{symbol, file?, line?, signature?, members?}`, grouped `{file, symbols:[...], texts:[...]}`, `{file}` for an outline, and `{file, text, contextLines?, maxMatches?}`. Merges source ranges and expands matching declaration/definition partners.',
+          description: 'Batch 1–8 targets: `{symbol, file?, line?, signature?, members?}`, `{file, symbols?, texts?}`, `{file, text, contextLines?, maxMatches?}`, or `{file, symbolsOnly?, outlineQuery?, outlineQueries?, outlineLimit?}`.',
           minItems: 1,
           maxItems: MCP_CONTEXT_MAX_TARGETS,
           items: {
             type: 'object',
-            description: 'One precise symbol, member, text-anchor, or file-outline target.',
             properties: {
-              symbol: { type: 'string', description: 'Exact symbol or qualified name.' },
-              file: { type: 'string', description: 'Optional symbol disambiguator, or exact file for outline/manifest/text-anchor mode.' },
+              symbol: { type: 'string', description: 'Exact symbol/qualified name.' },
+              file: { type: 'string', description: 'File path/basename.' },
               symbols: {
                 type: 'array',
-                description: 'File-manifest mode: 1–32 exact symbol names or callable signatures in this file.',
+                description: '1–32 symbols/signatures in file.',
                 minItems: 1,
                 maxItems: MCP_CONTEXT_MAX_FILE_SYMBOLS,
-                items: { type: 'string', description: 'Exact symbol name, qualified name, or callable signature.' },
+                items: { type: 'string' },
               },
               texts: {
                 type: 'array',
-                description: 'File-manifest mode: 1–8 literal edit anchors searched together in this file.',
+                description: '1–8 literal anchors in file.',
                 minItems: 1,
                 maxItems: MCP_CONTEXT_MAX_FILE_TEXTS,
-                items: { type: 'string', description: 'Exact literal text anchor.' },
+                items: { type: 'string' },
               },
-              line: { type: 'number', description: 'Optional 1-based source line for symbol disambiguation.', minimum: 1 },
-              signature: { type: 'string', description: 'Optional exact/distinctive callable signature.' },
+              line: { type: 'number', description: '1-based line.', minimum: 1 },
+              signature: { type: 'string', description: 'Callable signature.' },
               members: {
                 type: 'array',
-                description: 'Container-member focus; up to 32 exact member names.',
+                description: '1–32 container member names.',
                 minItems: 1,
                 maxItems: MCP_CONTEXT_MAX_MEMBERS,
-                items: { type: 'string', description: 'Exact member name.' },
+                items: { type: 'string' },
               },
-              text: { type: 'string', description: 'Literal edit anchor in the exact indexed file.' },
+              text: { type: 'string', description: 'Literal anchor in file.' },
               contextLines: {
                 type: 'number',
-                description: 'Lines before/after a text anchor.',
                 minimum: 0,
                 maximum: MCP_CONTEXT_MAX_TEXT_CONTEXT_LINES,
               },
               maxMatches: {
                 type: 'number',
-                description: 'Maximum text-anchor matches.',
                 minimum: 1,
                 maximum: MCP_CONTEXT_MAX_TEXT_MATCHES,
               },
-              symbolsOnly: {
-                type: 'boolean',
-                description: 'Return a compact outline for this batch file target.',
-              },
-              outlineQuery: {
-                type: 'string',
-                description: 'Outline filter; supports `a|b|c` as OR.',
-              },
+              symbolsOnly: { type: 'boolean', description: 'Compact file outline.' },
+              outlineQuery: { type: 'string', description: 'Outline filter (`a|b` OR).' },
               outlineQueries: {
                 type: 'array',
-                description: 'One to eight outline filters combined with OR.',
+                description: '1–8 OR outline filters.',
                 minItems: 1,
                 maxItems: 8,
-                items: { type: 'string', description: 'Partial symbol/member token.' },
+                items: { type: 'string' },
               },
               outlineLimit: {
                 type: 'number',
-                description: 'Maximum outline entries for this file.',
                 minimum: 1,
                 maximum: MCP_NODE_MAX_OUTLINE_SYMBOLS,
               },
             },
           },
         },
-        symbol: {
-          type: 'string',
-          description: 'Symbol mode: exact symbol name to inspect. Prefer this whenever the target can be named.',
-        },
+        symbol: { type: 'string', description: 'Exact symbol name.' },
         includeCode: {
           type: 'boolean',
-          description: 'Symbol mode only: include source (default: false). Oversized source is safely truncated with the remaining line range for native Read. Rejected in file outline mode.',
+          description: 'Include source (default: false; oversized source is safely truncated).',
           default: false,
         },
         includeRelations: {
           type: 'boolean',
-          description: 'Include a compact trail of incoming and outgoing calls for each symbol in symbol or batch mode (default: false).',
+          description: 'Include call trail (default: false).',
           default: false,
         },
         expand: {
           type: 'string',
-          description: 'Batch mode only: expand file-scoped symbols to declaration/definition partners, or keep only nodes in the named file.',
+          description: 'Batch decl/def partner expansion.',
           enum: ['declaration_definition', 'none'],
           default: 'declaration_definition',
         },
         expectedMissing: {
           type: 'array',
-          description: 'Batch mode only: explicitly named new identifiers to verify as absent with current-source evidence; never used for retrieval.',
+          description: 'Batch: identifiers expected absent.',
           minItems: 1,
           maxItems: MCP_CONTEXT_MAX_EXPECTED_MISSING,
-          items: { type: 'string', description: 'Exact identifier expected not to exist yet.' },
+          items: { type: 'string' },
         },
-        file: {
-          type: 'string',
-          description: 'Path/basename. With `symbol`, disambiguates that definition. Without `symbol`, requires `symbolsOnly=true` (or outline filters) for a compact symbol outline; use native Read for raw file lines.',
-        },
-        symbolsOnly: {
-          type: 'boolean',
-          description: 'File outline mode: return a compact symbol map + dependent count. Use when a file is known but its target symbol is not.',
-          default: false,
-        },
-        outlineQuery: {
-          type: 'string',
-          description: 'symbolsOnly mode: optional case-insensitive leaf-name substring. Parameter/signature text is not matched.',
-        },
+        file: { type: 'string', description: 'Disambiguate `symbol`, or outline file with `symbolsOnly=true`.' },
+        symbolsOnly: { type: 'boolean', description: 'Return compact file outline.', default: false },
+        outlineQuery: { type: 'string', description: 'Leaf-name substring or `a|b` OR filter.' },
         outlineQueries: {
           type: 'array',
-          description: 'symbolsOnly mode: 1–8 case-insensitive OR filters. `outlineQuery="a|b"` is normalized to the same form.',
+          description: '1–8 OR leaf-name filters.',
           minItems: 1,
           maxItems: 8,
-          items: { type: 'string', description: 'Partial symbol/member token.' },
+          items: { type: 'string' },
         },
         outlineLimit: {
           type: 'number',
-          description: 'symbolsOnly mode: maximum entries (default: 60, maximum: 80).',
+          description: 'Max outline entries (default: 60, max: 80).',
           default: MCP_NODE_DEFAULT_OUTLINE_SYMBOLS,
           minimum: 1,
           maximum: MCP_NODE_MAX_OUTLINE_SYMBOLS,
         },
-        line: {
-          type: 'number',
-          description: 'Symbol mode only: disambiguate to a symbol containing this line. A miss is reported with exact candidates; the nearest overload is never selected silently.',
-        },
+        line: { type: 'number', description: '1-based line disambiguator.' },
         projectPath: projectPathProperty,
       },
       required: [],
@@ -908,22 +881,22 @@ export const tools: ToolDefinition[] = [
   },
   {
     name: 'explore',
-    description: 'Explore related code using symbol names, source file names or paths, and short code terms. Combine clues from the question in one space-separated query. Returns relevant source grouped by file and can show a call path among the named symbols. Set includeCode=false for lightweight locate mode (~2–4KB): returns Flow, Blast radius (including test files), Relationships, and ranked files with exact symbol:start-end line ranges without source bodies.',
+    description: 'Explore related code from space-separated symbols, file names/paths, or short code terms. Default returns call flow + relevant source; set includeCode=false for lightweight locate mode (~2–4KB: Flow, ranked files with symbol :start-end ranges, Subtypes, Callers/Tests, no source bodies).',
     inputSchema: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: 'One or more symbol names, source files, or short code terms separated by spaces. Use "ObSqlTransControl::end_trans ob_sql_trans_control.cpp" to combine a symbol and file, or "mutateElement renderScene" to explore a call flow.',
+          description: 'Space-separated symbols, file names/paths, or short code terms.',
         },
         includeCode: {
           type: 'boolean',
           default: true,
-          description: 'When true (default), return relevant verbatim source code. When false (lightweight locate mode, ~2–4KB), omit source bodies and return only Flow, Blast radius, Relationships, and ranked file/symbol :start-end locations — ideal for broad multi-file discovery on large repos before parallel Read and callers/refs.',
+          description: 'true (default): return source bodies. false: lightweight locate mode (~2–4KB, locations/flow/subtypes only).',
         },
         maxFiles: {
           type: 'number',
-          description: 'Maximum number of files, 1–20. Omit for an adaptive default (4 below 150 indexed files, 5 below 500, 6 otherwise; 12 in includeCode=false locate mode). Output also has a character budget.',
+          description: 'Max files (1–20; omit for adaptive default, 12 in locate mode).',
         },
         projectPath: projectPathProperty,
       },

@@ -221,4 +221,27 @@ describe('shared intent in path pinning', () => {
     const raw = 'input/output behavior';
     expect(extractQueryPaths(raw, ['src/read.ts']).strippedQuery).toBe(raw);
   });
+  it('pins extension-less snake_case file stems when not an indexed symbol, without stealing real symbols or ALL_CAPS macros', () => {
+    const files = [
+      'src/tx/tx_2pc_ctx_impl.cpp',
+      'src/tx/submit_log.cpp',
+      'unittest/tx/test_simple_tx_ctx.cpp',
+      'src/tx/ob_try_lock_row_conflict.cpp',
+    ];
+    expect(queryMightContainPaths('tx_2pc_ctx_impl')).toBe(true);
+    expect(queryMightContainPaths('OB_TRY_LOCK_ROW_CONFLICT')).toBe(false);
+    const res = extractQueryPaths(
+      'ObPartTransCtx tx_2pc_ctx_impl submit_log test_simple_tx_ctx OB_TRY_LOCK_ROW_CONFLICT',
+      files,
+      { symbolFiles: (sym) => (sym === 'submit_log' ? ['src/tx/submit_log.cpp'] : []) },
+    );
+    expect(res.pinnedFiles).toEqual([
+      'src/tx/tx_2pc_ctx_impl.cpp',
+      'unittest/tx/test_simple_tx_ctx.cpp',
+    ]);
+    expect(res.strippedQuery).toContain('submit_log');
+    expect(res.strippedQuery).toContain('OB_TRY_LOCK_ROW_CONFLICT');
+    expect(res.strippedQuery).not.toContain('tx_2pc_ctx_impl');
+    expect(res.strippedQuery).not.toContain('test_simple_tx_ctx');
+  });
 });

@@ -169,6 +169,13 @@ describe('MCP references to one indexed definition', () => {
     expect(locations(await refs({ symbol: 'Derived::run' }))).toEqual(['virtual.cpp:4:40']);
   });
 
+  it('includes inheritance and type-use reference sites when querying a base class/struct', async () => {
+    const out = await refs({ symbol: 'Base', file: 'virtual.hpp', line: 1 });
+    expect(out).not.toContain('No indexed reference sites');
+    const locs = locations(out);
+    expect(locs.some((loc) => loc.startsWith('virtual.hpp:2'))).toBe(true);
+  });
+
   it('deduplicates legacy edges with a line but no column and skips edges with no source location', async () => {
     const source = graph.getNodesByName('old_use')[0]!;
     const endpoints = graph.getNodesByName('old_target');

@@ -2391,7 +2391,7 @@ export class QueryBuilder {
         JOIN nodes src ON src.id = e.source
         JOIN nodes target ON target.id = e.target
        WHERE e.target IN (SELECT value FROM json_each(?))
-         AND e.kind IN ('calls', 'references', 'imports', 'instantiates', 'decorates')
+         AND e.kind IN ('calls', 'references', 'imports', 'instantiates', 'decorates', 'extends', 'implements', 'type_of', 'returns')
          AND e.line > 0 AND e.provenance IS NOT 'heuristic'
          -- Framework dispatch and fuzzy name fallback can point at inferred targets.
          AND coalesce(CASE WHEN json_valid(e.metadata)

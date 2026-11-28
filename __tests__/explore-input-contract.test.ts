@@ -13,7 +13,11 @@ describe('explore input and evidence contract', () => {
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-explore-contract-'));
     fs.writeFileSync(path.join(dir, 'engine.cpp'), 'namespace demo {\nint calculate(int value) {\n  return value + 11;\n}\nint apply(int value) {\n  return calculate(value);\n}\n}\n');
     fs.writeFileSync(path.join(dir, 'client.ts'), 'export function receive(value: number) {\n  return value * 7;\n}\n');
-    cg = CodeGraph.initSync(dir, { config: { include: ['**/*.cpp', '**/*.ts'], exclude: [] } });
+    fs.writeFileSync(path.join(dir, 'base_runner.h'), 'namespace demo {\nclass BaseRunner {\npublic:\n  virtual int step(int x) = 0;\n};\n}\n');
+    fs.writeFileSync(path.join(dir, 'concrete_runner.h'), '#include "base_runner.h"\nnamespace demo {\nclass ConcreteRunner : public BaseRunner {\npublic:\n  int step(int x) override { return x + 1; }\n};\n}\n');
+    fs.writeFileSync(path.join(dir, 'fwd_only_a.h'), 'namespace demo {\nclass BaseRunner;\n}\n');
+    fs.writeFileSync(path.join(dir, 'fwd_only_b.h'), 'namespace demo {\nclass BaseRunner;\n}\n');
+    cg = CodeGraph.initSync(dir, { config: { include: ['**/*.cpp', '**/*.h', '**/*.ts'], exclude: [] } });
     await cg.indexAll();
     handler = new ToolHandler(cg);
   });
@@ -110,5 +114,19 @@ describe('explore input and evidence contract', () => {
     expect(singleText).toContain('engine.cpp');
     expect(singleText).not.toContain('return value + 11;');
     expect(singleText).not.toContain('```');
+    expect(singleText).not.toContain('Full source for these symbols is below');
+  });
+
+  it('suppresses C++ forward-declaration-only headers and surfaces DB-backed Subtypes in locate mode', async () => {
+    const res = await handler.execute('explore', { query: 'BaseRunner', includeCode: false });
+    expect(res.isError).not.toBe(true);
+    const text = res.content?.[0]?.text ?? '';
+    expect(text).toContain('base_runner.h');
+    expect(text).not.toContain('fwd_only_a.h');
+    expect(text).not.toContain('fwd_only_b.h');
+    expect(text).toContain('**Subtypes**');
+    expect(text).toContain('ConcreteRunner');
+    expect(text).toContain('concrete_runner.h');
+    expect(text).not.toContain('Full source for these symbols is below');
   });
 });

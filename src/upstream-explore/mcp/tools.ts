@@ -2178,6 +2178,14 @@ export class ToolHandler {
     // Files declaring a TYPE the query named by name — the counter-case guard
     // for the declaration-only penalty (CG-28). Populated in the token loop.
     const namedTypeFiles = new Set<string>();
+    const isCppForwardTypeDecl = (n: Node): boolean =>
+      (n.language === 'c' || n.language === 'cpp') &&
+      n.isDeclaration === true &&
+      (n.kind === 'class' || n.kind === 'struct' || n.kind === 'enum' || n.kind === 'union');
+    const SUBTYPE_BASE_KINDS = new Set(['class', 'struct', 'interface', 'trait', 'protocol']);
+    // Concrete type nodes explicitly named in the query (used both to suppress
+    // C/C++ forward declarations and to query polymorphic subtypes directly).
+    const queriedTypeNodes = new Map<string, Node>();
     // Tokens written like code names that resolved to no node at all, not even
     // a camel-infix definer: candidates for the "not in the index" note (#2462).
     const unresolvedNamedTokens: string[] = [];
@@ -2269,9 +2277,18 @@ export class ToolHandler {
         // separate from `namedSeedIds`, which is callable-only by construction —
         // a type never becomes a named seed, so it cannot be the guard here.
         if (isPreciseToken(t)) {
-          for (const n of raw) {
-            if (DECLARATION_KINDS.has(n.kind) && n.name.toLowerCase() === t.toLowerCase()) {
-              namedTypeFiles.add(n.filePath);
+          const typeMatches = raw.filter(
+            (n) => DECLARATION_KINDS.has(n.kind) && n.name.toLowerCase() === t.toLowerCase(),
+          );
+          // Exclude C/C++ forward declarations (`class Foo;`) when a concrete
+          // definition exists so unrelated headers don't dodge ambient-decl damping.
+          const concreteTypes = typeMatches.filter((n) => !isCppForwardTypeDecl(n));
+          const effectiveTypes = concreteTypes.length > 0 ? concreteTypes : typeMatches;
+          for (const n of effectiveTypes) {
+            namedTypeFiles.add(n.filePath);
+            if (SUBTYPE_BASE_KINDS.has(n.kind) && !isCppForwardTypeDecl(n)) {
+              if (!queriedTypeNodes.has(n.id)) queriedTypeNodes.set(n.id, n);
+              if (!subgraph.nodes.has(n.id)) subgraph.nodes.set(n.id, n);
             }
           }
         }
@@ -2279,10 +2296,6 @@ export class ToolHandler {
         // initial top-k context missed. Admit only explicitly spelled, exact,
         // unambiguous data names; never turn a common word or a large family
         // of same-named members into a flood of named-first files.
-        const isCppForwardTypeDecl = (n: Node): boolean =>
-          (n.language === 'c' || n.language === 'cpp') &&
-          n.isDeclaration === true &&
-          (n.kind === 'class' || n.kind === 'struct' || n.kind === 'enum' || n.kind === 'union');
         const dataAnchors = namedDataAnchors(t, raw.filter(n => !isTestPath(n.filePath)));
         const dataIds = new Set(dataAnchors.map(n => n.id));
         let cands = raw
@@ -2453,12 +2466,49 @@ export class ToolHandler {
     // Step 2: Group nodes by file, score by relevance
     // `peripheral` accumulates separately so it can be capped — see
     // PERIPHERAL_SCORE_CAP; it is folded into `score` once the loop is done.
+    const TYPE_KINDS = new Set(['class', 'struct', 'union', 'interface', 'trait', 'protocol', 'enum', 'type_alias']);
+    // Resolve C/C++ forward declarations (`class Foo;` with isDeclaration=true)
+    // against the full index: when a concrete definition exists in the DB, mark
+    // the type name so forward-decl-only headers are suppressed, and swap any
+    // forward-decl search root to the real definition node.
+    const concreteCppTypeNames = new Set<string>();
+    const checkedForwardDeclNames = new Set<string>();
+    const isLowValTest = (p: string) => /(^|\/)(tests?|specs?|__tests__|unittest|mittest|testdata|mocks?|fixtures?)\//i.test(p);
+    for (const node of subgraph.nodes.values()) {
+      if ((node.language === 'c' || node.language === 'cpp') && !node.isDeclaration && TYPE_KINDS.has(node.kind)) {
+        concreteCppTypeNames.add(node.name);
+      }
+    }
+    const forwardDeclNodes = [...subgraph.nodes.values()].filter((n) => isCppForwardTypeDecl(n));
+    for (const fwd of forwardDeclNodes) {
+      if (!concreteCppTypeNames.has(fwd.name) && !checkedForwardDeclNames.has(fwd.name)) {
+        checkedForwardDeclNames.add(fwd.name);
+        try {
+          const concrete = cg.getNodesByName(fwd.name).filter(
+            (n) => (n.language === 'c' || n.language === 'cpp') && !n.isDeclaration && TYPE_KINDS.has(n.kind),
+          );
+          if (concrete.length > 0) {
+            concreteCppTypeNames.add(fwd.name);
+            if (logicalRoots.has(fwd.id)) {
+              logicalRoots.delete(fwd.id);
+              const preferred = concrete.filter((n) => !isLowValTest(n.filePath));
+              for (const def of (preferred.length > 0 ? preferred : concrete).slice(0, 2)) {
+                if (!subgraph.nodes.has(def.id)) subgraph.nodes.set(def.id, def);
+                logicalRoots.add(def.id);
+              }
+            }
+          }
+        } catch { /* forward-decl lookup must never fail explore */ }
+      } else if (concreteCppTypeNames.has(fwd.name) && logicalRoots.has(fwd.id)) {
+        logicalRoots.delete(fwd.id);
+      }
+    }
+
     const fileGroups = new Map<string, { nodes: Node[]; score: number; peripheral: number }>();
     const cppAliases = cppTargets.aliasesIn(subgraph.nodes);
     const rankingGraph = cppIdentityRankingView(subgraph.nodes, subgraph.edges, cppAliases);
     const entryNodeIds = new Set([...logicalRoots, ...namedSeedIds]);
 
-    const TYPE_KINDS = new Set(['class', 'struct', 'union', 'interface', 'trait', 'protocol', 'enum', 'type_alias']);
     // Type membership describes structure, not a call-flow hop (upstream #2655/#3144).
     const isTypeDeclaration = (id: string): boolean => TYPE_KINDS.has(subgraph.nodes.get(id)?.kind ?? '');
     const isCFamily = (node: Node | undefined): boolean => node?.language === 'c' || node?.language === 'cpp' || node?.language === 'objc';
@@ -2576,20 +2626,10 @@ export class ToolHandler {
       const root = subgraph.nodes.get(id);
       return root !== undefined && isCopybookInclude(root);
     }));
-    const isCppForwardTypeDeclNode = (n: Node): boolean =>
-      (n.language === 'c' || n.language === 'cpp') &&
-      n.isDeclaration === true &&
-      (n.kind === 'class' || n.kind === 'struct' || n.kind === 'enum' || n.kind === 'union');
-    const concreteCppTypeNames = new Set<string>();
-    for (const node of subgraph.nodes.values()) {
-      if ((node.language === 'c' || node.language === 'cpp') && !node.isDeclaration && TYPE_KINDS.has(node.kind)) {
-        concreteCppTypeNames.add(node.name);
-      }
-    }
     const isListedSymbol = (n: Node): boolean =>
       n.kind !== 'export' &&
       (n.kind !== 'import' || namedIncludeIds.has(n.id)) &&
-      !(isCppForwardTypeDeclNode(n) && !pinnedSet.has(n.filePath) && concreteCppTypeNames.has(n.name));
+      !(isCppForwardTypeDecl(n) && !pinnedSet.has(n.filePath) && concreteCppTypeNames.has(n.name));
     for (const node of subgraph.nodes.values()) {
       if (!isListedSymbol(node)) continue;
       // SECURITY (#383): never render the on-disk source of a config-leaf
@@ -3080,7 +3120,7 @@ export class ToolHandler {
     // The Flow section labels each hop with its branch conditions; that read
     // is synchronous, so the grammars it needs are loaded here, once.
     await warmBranchGuardGrammars();
-    const flow = this.buildFlowFromNamedSymbols(cg, matchQuery, queryIntent);
+    const flow = this.buildFlowFromNamedSymbols(cg, matchQuery, queryIntent, locateOnly);
     // Flow keeps its original narrative and call evidence. Only downstream
     // source-priority identities are canonicalized; a declaration's call-site
     // line must never be transplanted onto a different definition file.
@@ -3156,11 +3196,11 @@ export class ToolHandler {
 
     if (locateOnly) {
       const LOCATE_MAX_CHARS = 4_800;
-      const LOCATE_SYMBOLS_PER_FILE = 15;
+      const LOCATE_SYMBOLS_PER_FILE = 8;
+      const LOCATE_MAX_LINE_CHARS = 380;
       const LOCATE_EXTRA_FILES = 4;
       const locatedSlice = sortedFiles.slice(0, maxFiles);
-      const locatedFileLines: string[] = [];
-      let locatedSymbolCount = 0;
+      const locatedFileEntries: Array<{ fp: string; line: string; symCount: number }> = [];
 
       for (const [fp, group] of locatedSlice) {
         const nsPrefixes = group.nodes
@@ -3200,24 +3240,118 @@ export class ToolHandler {
         if (pinnedSet.has(fp)) tags.push('pinned');
         if (group.nodes.some((n) => flow.pathNodeIds.has(n.id))) tags.push('flow');
         const tagSuffix = tags.length > 0 ? ` [${tags.join(', ')}]` : '';
+        const prefix = `- **\`${fp}\`**${tagSuffix}`;
 
-        const shown = candidates.slice(0, LOCATE_SYMBOLS_PER_FILE);
-        locatedSymbolCount += shown.length;
-        const symList = shown
-          .map((n) => {
-            const range = n.endLine && n.endLine > n.startLine ? `${n.startLine}-${n.endLine}` : `${n.startLine}`;
-            return `\`${shortLabel(n)}\` (${n.kind} :${range})`;
-          })
-          .join(', ');
-        const more = candidates.length > shown.length ? `, +${candidates.length - shown.length} more` : '';
-        locatedFileLines.push(`- **\`${fp}\`**${tagSuffix}${symList ? ` — ${symList}${more}` : ''}`);
+        const parts: string[] = [];
+        let lineLen = prefix.length + 3;
+        for (const n of candidates.slice(0, LOCATE_SYMBOLS_PER_FILE)) {
+          const range = n.endLine && n.endLine > n.startLine ? `${n.startLine}-${n.endLine}` : `${n.startLine}`;
+          const item = `\`${shortLabel(n)}\` (${n.kind} :${range})`;
+          if (parts.length > 0 && lineLen + item.length + 2 > LOCATE_MAX_LINE_CHARS) break;
+          parts.push(item);
+          lineLen += item.length + 2;
+        }
+        const more = candidates.length > parts.length ? `, +${candidates.length - parts.length} more` : '';
+        const symList = parts.join(', ');
+        locatedFileEntries.push({
+          fp,
+          line: `${prefix}${symList ? ` — ${symList}${more}` : ''}`,
+          symCount: parts.length,
+        });
       }
 
-      // Build clean, high-SNR locate output: Flow -> Header/Summary ->
-      // Located Files & Symbols FIRST (never crowded out by Blast radius or
-      // verbose Relationships) -> Subtypes -> Compact Callers/Tests -> Footer.
-      let summaryLine = `Located ${locatedSymbolCount} symbol${locatedSymbolCount === 1 ? '' : 's'} across ${locatedSlice.length} core file${locatedSlice.length === 1 ? '' : 's'} (locate mode — source omitted).`;
-      const pinnedShown = pinnedFiles.filter((fp) => locatedSlice.some(([p]) => p === fp)).length;
+      // Build compact tail sections (Subtypes, Callers & Tests) FIRST so we can
+      // budget Located Files cleanly without ever slicing Subtypes off the end.
+      const tailSections: string[] = [];
+
+      // Polymorphic subtypes for queried base classes/interfaces (e.g. ObIDag,
+      // ObTxCycleTwoPhaseCommitter) queried directly from the DB so concrete
+      // subclasses and test mocks surface even when outside the BFS subgraph.
+      const subtypeBaseCandidates = new Map<string, Node>();
+      for (const n of queriedTypeNodes.values()) {
+        if (SUBTYPE_BASE_KINDS.has(n.kind) && !isCppForwardTypeDecl(n)) {
+          subtypeBaseCandidates.set(n.id, n);
+        }
+      }
+      const lcQuerySymbols = new Set(queryIntent.symbolTokens.map((t) => t.toLowerCase()));
+      for (const [, group] of locatedSlice) {
+        for (const n of group.nodes) {
+          if (subtypeBaseCandidates.size >= 6) break;
+          if (SUBTYPE_BASE_KINDS.has(n.kind) && !isCppForwardTypeDecl(n) && lcQuerySymbols.has(n.name.toLowerCase())) {
+            subtypeBaseCandidates.set(n.id, n);
+          }
+        }
+      }
+      const subtypeMap = new Map<string, Array<{ name: string; file: string; line: number }>>();
+      for (const baseNode of [...subtypeBaseCandidates.values()].slice(0, 6)) {
+        let incoming: Edge[] = [];
+        try { incoming = cg.getIncomingEdges(baseNode.id); } catch { continue; }
+        for (const edge of incoming) {
+          if (edge.kind !== 'extends' && edge.kind !== 'implements') continue;
+          const subNode = subgraph.nodes.get(edge.source) ?? cg.getNode(edge.source);
+          if (!subNode || subNode.name === baseNode.name || isCppForwardTypeDecl(subNode)) continue;
+          const list = subtypeMap.get(baseNode.name) ?? [];
+          if (!list.some((item) => item.name === subNode.name && item.file === subNode.filePath)) {
+            list.push({ name: subNode.name, file: subNode.filePath, line: subNode.startLine });
+            subtypeMap.set(baseNode.name, list);
+          }
+        }
+      }
+      if (subtypeMap.size > 0) {
+        const subLines: string[] = [];
+        for (const [baseName, subs] of [...subtypeMap.entries()].slice(0, 4)) {
+          const shownSubs = subs
+            .slice(0, 8)
+            .map((s) => `\`${s.name}\` (${s.file}${s.line > 0 ? `:${s.line}` : ''})`)
+            .join(', ');
+          const remSubs = subs.length > 8 ? `, +${subs.length - 8} more` : '';
+          subLines.push(`- \`${baseName}\` ← ${shownSubs}${remSubs}`);
+        }
+        tailSections.push('', '**Subtypes**', '', ...subLines);
+      }
+
+      // Compact callers & test pointers from blastRadius: drop filler text and
+      // prioritize entries that surface actual test files.
+      if (blastRadius) {
+        const blastBullets = blastRadius
+          .split('\n')
+          .filter((l) => l.startsWith('- '))
+          .map((l) => l.replace(/;\s*no tests found within \d+ caller hops/g, '').trim())
+          .filter(Boolean)
+          .sort((a, b) => Number(b.includes('tests:')) - Number(a.includes('tests:')))
+          .slice(0, 3);
+        if (blastBullets.length > 0) {
+          tailSections.push('', '**Callers & Tests**', '', ...blastBullets);
+        }
+      }
+
+      const footer = '> Locate mode: use parallel native Read on :start-end ranges, `node(file, symbolsOnly=true, outlineQuery=...)` for more methods in a large file, or `callers`/`refs` for call sites.';
+      const headerBase: string[] = [`**Exploration: ${query}**`, '', ''];
+      if (unseenNames.length > 0) {
+        headerBase.push(`> Not in index: ${unseenNames.map((n) => `\`${n}\``).join(', ')}.`, '');
+      }
+      if (copybookSection) headerBase.push(copybookSection);
+      headerBase.push('**Located Files & Symbols (locate mode — source omitted)**', '');
+
+      const fixedBudget = flow.text.length
+        + headerBase.join('\n').length
+        + 140 // summaryLine headroom
+        + tailSections.join('\n').length
+        + footer.length
+        + 160; // Other relevant files + separators
+      const fileLinesBudget = Math.max(800, LOCATE_MAX_CHARS - fixedBudget);
+
+      const keptEntries: Array<{ fp: string; line: string; symCount: number }> = [];
+      let usedFileChars = 0;
+      for (const entry of locatedFileEntries) {
+        if (keptEntries.length >= 2 && usedFileChars + entry.line.length + 1 > fileLinesBudget) break;
+        keptEntries.push(entry);
+        usedFileChars += entry.line.length + 1;
+      }
+
+      const locatedSymbolCount = keptEntries.reduce((s, e) => s + e.symCount, 0);
+      let summaryLine = `Located ${locatedSymbolCount} symbol${locatedSymbolCount === 1 ? '' : 's'} across ${keptEntries.length} core file${keptEntries.length === 1 ? '' : 's'} (locate mode — source omitted).`;
+      const pinnedShown = pinnedFiles.filter((fp) => keptEntries.some((e) => e.fp === fp)).length;
       if (pinnedShown > 0) summaryLine += ` ${pinnedShown} file${pinnedShown === 1 ? '' : 's'} pinned from the query.`;
       if (unresolvedPathSpans.length > 0) {
         summaryLine += ` No indexed file uniquely matches ${unresolvedPathSpans.map((s) => `\`${s}\``).join(', ')}.`;
@@ -3234,57 +3368,14 @@ export class ToolHandler {
         locateOut.push(`> Not in index: ${unseenNames.map((n) => `\`${n}\``).join(', ')}.`, '');
       }
       if (copybookSection) locateOut.push(copybookSection);
+      locateOut.push('**Located Files & Symbols (locate mode — source omitted)**', '', ...keptEntries.map((e) => e.line));
+      locateOut.push(...tailSections);
 
-      locateOut.push('**Located Files & Symbols (locate mode — source omitted)**', '', ...locatedFileLines);
-
-      // Polymorphic subtypes for queried base classes/interfaces (e.g. ObIDag,
-      // ObTxCycleTwoPhaseCommitter) so agents spot concrete subclasses & Mocks
-      // without extra Grep turns.
-      const subtypeMap = new Map<string, Array<{ name: string; file: string }>>();
-      for (const edge of significantEdges) {
-        if (edge.kind !== 'extends' && edge.kind !== 'implements') continue;
-        if (!questionIds.has(edge.target) && !namedSeedIds.has(edge.target)) continue;
-        const baseNode = subgraph.nodes.get(edge.target);
-        const subNode = subgraph.nodes.get(edge.source);
-        if (!baseNode || !subNode || baseNode.name === subNode.name) continue;
-        const list = subtypeMap.get(baseNode.name) ?? [];
-        if (!list.some((item) => item.name === subNode.name)) {
-          list.push({ name: subNode.name, file: subNode.filePath });
-          subtypeMap.set(baseNode.name, list);
-        }
+      if (sortedFiles.length > keptEntries.length) {
+        const extra = sortedFiles.slice(keptEntries.length, keptEntries.length + LOCATE_EXTRA_FILES).map(([fp]) => `\`${fp}\``);
+        const rem = sortedFiles.length - keptEntries.length - extra.length;
+        locateOut.push('', `**Other relevant files (+${sortedFiles.length - keptEntries.length}):** ${extra.join(', ')}${rem > 0 ? `, +${rem} more` : ''}`);
       }
-      if (subtypeMap.size > 0) {
-        const subLines: string[] = [];
-        for (const [baseName, subs] of [...subtypeMap.entries()].slice(0, 3)) {
-          const shownSubs = subs.slice(0, 6).map((s) => `\`${s.name}\` (${s.file})`).join(', ');
-          const remSubs = subs.length > 6 ? `, +${subs.length - 6} more` : '';
-          subLines.push(`- \`${baseName}\` ← ${shownSubs}${remSubs}`);
-        }
-        locateOut.push('', '**Subtypes**', '', ...subLines);
-      }
-
-      // Compact callers & test pointers from blastRadius: drop filler text and
-      // prioritize entries that surface actual test files.
-      if (blastRadius) {
-        const blastBullets = blastRadius
-          .split('\n')
-          .filter((l) => l.startsWith('- '))
-          .map((l) => l.replace(/;\s*no tests found within \d+ caller hops/g, '').trim())
-          .filter(Boolean)
-          .sort((a, b) => Number(b.includes('tests:')) - Number(a.includes('tests:')))
-          .slice(0, 3);
-        if (blastBullets.length > 0) {
-          locateOut.push('', '**Callers & Tests**', '', ...blastBullets);
-        }
-      }
-
-      if (sortedFiles.length > locatedSlice.length) {
-        const extra = sortedFiles.slice(locatedSlice.length, locatedSlice.length + LOCATE_EXTRA_FILES).map(([fp]) => `\`${fp}\``);
-        const rem = sortedFiles.length - locatedSlice.length - extra.length;
-        locateOut.push('', `**Other relevant files (+${sortedFiles.length - locatedSlice.length}):** ${extra.join(', ')}${rem > 0 ? `, +${rem} more` : ''}`);
-      }
-
-      const footer = '> Locate mode: use parallel native Read on :start-end ranges, `node(file, symbolsOnly=true, outlineQuery=...)` for more methods in a large file, or `callers`/`refs` for call sites.';
       locateOut.push('', footer);
 
       let finalLocate = flow.text + locateOut.join('\n');
@@ -3294,7 +3385,7 @@ export class ToolHandler {
         const nl = cut.lastIndexOf('\n');
         finalLocate = (nl > 200 ? cut.slice(0, nl) : cut) + `\n\n... (locate output capped at ${LOCATE_MAX_CHARS} chars)\n\n${footer}`;
       }
-      diag?.finish(finalLocate, finalLocate.length, LOCATE_MAX_CHARS, locatedSlice.length);
+      diag?.finish(finalLocate, finalLocate.length, LOCATE_MAX_CHARS, keptEntries.length);
       return this.textResult(finalLocate);
     }
 
@@ -6139,7 +6230,7 @@ export class ToolHandler {
    * whose qualifiedName contains another named token (`PmsProductServiceImpl::list`),
    * dropping unrelated `OmsOrderService::list`.
    */
-  private buildFlowFromNamedSymbols(cg: CodeGraph, query: string, queryIntent?: ExploreQueryIntent): { text: string; pathNodeIds: Set<string>; namedNodeIds: Set<string>; uniqueNamedNodeIds: Set<string>; spineCallSites: Map<string, number> } {
+  private buildFlowFromNamedSymbols(cg: CodeGraph, query: string, queryIntent?: ExploreQueryIntent, locateOnly = false): { text: string; pathNodeIds: Set<string>; namedNodeIds: Set<string>; uniqueNamedNodeIds: Set<string>; spineCallSites: Map<string, number> } {
     // spineCallSites: for each spine node, the line where it CALLS the next hop —
     // lets the source assembler window an oversize spine method (e.g. n8n's 962-line
     // processRunExecutionData) to the call site instead of dumping the whole body.
@@ -6287,7 +6378,8 @@ export class ToolHandler {
           '(synthesized — the indirect hops grep/Read would reconstruct; the `@file:line` is the wiring site)',
           '', ...synthLines, '');
         if (boundaries) out.push(boundaries);
-        out.push('> Full source for these symbols is below.\n');
+        if (!locateOnly) out.push('> Full source for these symbols is below.\n');
+        else out.push('');
         return { text: out.join('\n'), pathNodeIds: new Set(), namedNodeIds: new Set<string>([...named.keys(), ...dynNamed.keys()]), uniqueNamedNodeIds, spineCallSites: new Map<string, number>() };
       }
       // The search itself lives in `../graph/named-symbol-flow`, so the viewer's
@@ -6397,7 +6489,8 @@ export class ToolHandler {
       }
       if (boundaryText) out.push(boundaryText);
       if (polyText) out.push(polyText);
-      out.push('> Full source for these symbols is below — the call flow among them, followed by their bodies.', '');
+      if (!locateOnly) out.push('> Full source for these symbols is below — the call flow among them, followed by their bodies.', '');
+      else out.push('');
       // namedNodeIds = every callable the agent explicitly named (a superset of
       // the spine). A file holding one is something the agent asked to SEE, so it
       // must keep full source even if it's an off-spine polymorphic sibling — the
