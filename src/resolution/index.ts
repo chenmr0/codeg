@@ -1922,7 +1922,7 @@ export class ReferenceResolver {
         `[phase-timing] reference-batches=${Date.now() - resolutionStartedAt}ms ` +
           `(parallel=${parallelBatches}, sequential=${sequentialBatches}, ` +
           `workerWait=${workerWaitMs}ms, createEdges=${createEdgesMs}ms, commit=${commitMs}ms, ` +
-          `recycle=${recycleMs}ms, walWait=${walWaitMs}ms, bulkEnd=${bulkEndMs}ms)`
+          `recycle=${recycleMs}ms, walWait=${walWaitMs}ms, bulkEnd=${bulkEndMs}ms, rssMB=${Math.round(process.memoryUsage().rss / 1048576)})`
       );
     }
 

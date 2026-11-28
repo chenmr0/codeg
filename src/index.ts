@@ -1054,7 +1054,7 @@ export class CodeGraph {
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
             console.error(
               `[phase-timing] parse-and-bulk-indexes=${Date.now() - parseStartedAt}ms ` +
-                `(extract=${extractMs}ms, coreIdx=${coreIdxMs}ms, fts=${ftsMs}ms, deferredResIdx=${resolutionIndexesDeferred})`
+                `(extract=${extractMs}ms, coreIdx=${coreIdxMs}ms, fts=${ftsMs}ms, deferredResIdx=${resolutionIndexesDeferred}, rssMB=${Math.round(process.memoryUsage().rss / 1048576)})`
             );
           }
 

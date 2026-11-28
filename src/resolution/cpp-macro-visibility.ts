@@ -16,6 +16,7 @@ import * as path from 'path';
 import type { ResolutionContext, UnresolvedRef } from './types';
 import { resolveImportPath } from './import-resolver';
 import { cppDirectIncludedFiles, cppIncluders } from './cpp-includers';
+import { LRUCache } from './lru-cache';
 
 type Truth = boolean | undefined;
 type FileEvent =
@@ -39,7 +40,7 @@ type FileSummary = {
   firstIncludeLine: number;
 };
 type Cache = {
-  summaries: Map<string, FileSummary>;
+  summaries: LRUCache<string, FileSummary>;
   /** Lightweight per-file `#undef` sets (avoids full `summarize` parse when checking `transitiveUndefsOf`). */
   fileUndefs: Map<string, ReadonlySet<string>>;
   includes: Map<string, string | null>;
@@ -48,7 +49,7 @@ type Cache = {
   indexedFiles: Set<string> | null;
   byBasename: Map<string, string[]> | null;
   /** Memoized transitive `#undef` sets per file (post-order DFS over `cppDirectIncludedFiles`). */
-  transitiveUndefs: Map<string, ReadonlySet<string>>;
+  transitiveUndefs: LRUCache<string, ReadonlySet<string>>;
   roots: Map<string, Timeline>;
 };
 
@@ -159,13 +160,13 @@ function cacheFor(context: ResolutionContext): Cache {
   let cache = memo.get(context);
   if (!cache) {
     cache = {
-      summaries: new Map(),
+      summaries: new LRUCache<string, FileSummary>(1024),
       fileUndefs: new Map(),
       includes: new Map(),
       specIncludes: new Map(),
       indexedFiles: null,
       byBasename: null,
-      transitiveUndefs: new Map(),
+      transitiveUndefs: new LRUCache<string, ReadonlySet<string>>(2048),
       roots: new Map(),
     };
     memo.set(context, cache);

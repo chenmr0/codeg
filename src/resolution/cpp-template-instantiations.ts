@@ -44,8 +44,8 @@ const MAX_ARGUMENT_LIST = 64 * 1024;
 const HEAD_WINDOW = 400;
 const MAX_FILES_HELD = 512;
 const MAX_TEMPLATES_HELD = 512;
-const MAX_INCLUDERS_HELD = 256;
 const MAX_SEEN_HELD = 65_536;
+const EMPTY_BITS = new Uint32Array(0);
 
 const CLASS_KINDS: ReadonlySet<string> = new Set(['class', 'struct', 'union']);
 const FUNCTION_KINDS: ReadonlySet<string> = new Set(['function', 'method']);
@@ -373,8 +373,10 @@ class TemplateInstantiations {
   private readonly written = new LRUCache<string, WrittenTemplate>(MAX_TEMPLATES_HELD);
   private readonly calls = new Map<string, readonly Call[] | null>();
   private readonly seen = new LRUCache<string, boolean>(MAX_SEEN_HELD);
-  private includedBy: Map<string, string[]> | null = null;
-  private readonly includers = new LRUCache<string, ReadonlySet<string>>(MAX_INCLUDERS_HELD);
+  private fileToId: Map<string, number> | null = null;
+  private includeWordCount = 0;
+  private includedByIds: Map<number, number[]> | null = null;
+  private readonly includerBits = new Map<number, Uint32Array>();
   private readonly values = new Map<string, ReadonlySet<string>>();
   private readonly filesNaming = new Map<string, string[]>();
   private readonly typedFiles: string[] = [];
@@ -745,28 +747,67 @@ class TemplateInstantiations {
     return { scope: place.scope, file: place.file, line: place.line, parameters: place.parameters, sees: (n) => this.sees(place.file, n) };
   }
 
-  private includersOf(file: string): ReadonlySet<string> {
-    const hit = this.includers.get(file);
-    if (hit) return hit;
-    if (!this.includedBy) {
-      this.includedBy = new Map();
-      for (const { source, target } of this.queries.getCppIncludeEdges()) {
-        const list = this.includedBy.get(target);
-        if (list) list.push(source);
-        else this.includedBy.set(target, [source]);
+  private ensureIncludeGraph(): void {
+    if (this.includedByIds && this.fileToId) return;
+    const fileToId = new Map<string, number>();
+    const idOf = (file: string): number => {
+      let id = fileToId.get(file);
+      if (id === undefined) {
+        id = fileToId.size;
+        fileToId.set(file, id);
       }
+      return id;
+    };
+    const includedByIds = new Map<number, number[]>();
+    for (const { source, target } of this.queries.getCppIncludeEdges()) {
+      const sId = idOf(source);
+      const tId = idOf(target);
+      if (sId === tId) continue;
+      const list = includedByIds.get(tId);
+      if (list) list.push(sId);
+      else includedByIds.set(tId, [sId]);
     }
-    const found = new Set<string>();
-    const queue = [file];
+    this.fileToId = fileToId;
+    this.includedByIds = includedByIds;
+    this.includeWordCount = Math.ceil(fileToId.size / 32);
+  }
+
+  private includersBitsOf(fileId: number): Uint32Array {
+    const hit = this.includerBits.get(fileId);
+    if (hit !== undefined) return hit;
+    const direct = this.includedByIds!.get(fileId);
+    if (!direct || direct.length === 0) {
+      this.includerBits.set(fileId, EMPTY_BITS);
+      return EMPTY_BITS;
+    }
+    const words = this.includeWordCount;
+    const bits = new Uint32Array(words);
+    const queue: number[] = [fileId];
     for (let i = 0; i < queue.length; i++) {
-      for (const source of this.includedBy.get(queue[i]!) ?? []) {
-        if (found.has(source)) continue;
-        found.add(source);
-        queue.push(source);
+      const cur = queue[i]!;
+      if (cur !== fileId) {
+        const cached = this.includerBits.get(cur);
+        if (cached !== undefined) {
+          for (let w = 0; w < cached.length; w++) bits[w]! |= cached[w]!;
+          continue;
+        }
+      }
+      const rev = this.includedByIds!.get(cur);
+      if (!rev) continue;
+      for (let j = 0; j < rev.length; j++) {
+        const src = rev[j]!;
+        if (src === fileId) continue;
+        const w = src >>> 5;
+        const mask = 1 << (src & 31);
+        if ((bits[w]! & mask) !== 0) continue;
+        bits[w]! |= mask;
+        queue.push(src);
       }
     }
-    this.includers.set(file, found);
-    return found;
+    // Never mark self as an includer even on cyclic includes.
+    bits[fileId >>> 5]! &= ~(1 << (fileId & 31));
+    this.includerBits.set(fileId, bits);
+    return bits;
   }
 
   private sees(file: string, decl: Node): boolean {
@@ -774,26 +815,29 @@ class TemplateInstantiations {
     const key = `${file}\0${decl.filePath}`;
     let seen = this.seen.get(key);
     if (seen === undefined) {
-      const includers = this.includersOf(decl.filePath);
-      if (includers.has(file)) {
-        seen = true;
+      this.ensureIncludeGraph();
+      const fileId = this.fileToId!.get(file);
+      const declId = this.fileToId!.get(decl.filePath);
+      if (fileId === undefined || declId === undefined) {
+        seen = false;
       } else {
-        const fileIncluders = this.includersOf(file);
-        if (fileIncluders.has(decl.filePath)) {
+        const incDecl = this.includersBitsOf(declId);
+        if (incDecl.length > 0 && (incDecl[fileId >>> 5]! & (1 << (fileId & 31))) !== 0) {
           seen = true;
-        } else if (includers.size === 0 || fileIncluders.size === 0) {
-          seen = false;
         } else {
-          // Always iterate the smaller includer set when checking shared TUs.
-          const [smaller, larger] =
-            fileIncluders.size <= includers.size
-              ? [fileIncluders, includers]
-              : [includers, fileIncluders];
-          seen = false;
-          for (const unit of smaller) {
-            if (larger.has(unit)) {
-              seen = true;
-              break;
+          const incFile = this.includersBitsOf(fileId);
+          if (incFile.length > 0 && (incFile[declId >>> 5]! & (1 << (declId & 31))) !== 0) {
+            seen = true;
+          } else if (incDecl.length === 0 || incFile.length === 0) {
+            seen = false;
+          } else {
+            seen = false;
+            const len = Math.min(incDecl.length, incFile.length);
+            for (let w = 0; w < len; w++) {
+              if ((incDecl[w]! & incFile[w]!) !== 0) {
+                seen = true;
+                break;
+              }
             }
           }
         }
