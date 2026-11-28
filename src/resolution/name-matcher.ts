@@ -447,9 +447,11 @@ export function matchByExactName(
     rawCandidates.length > 0 &&
     rawCandidates.some((n) => !isCppMacroNode(n))
   ) {
-    if (isVisibleCppMacro(ref, context)) {
+    // O(1) skip when the project defines no C/C++ macro with this name.
+    const maybeMacro = !context.hasCppFunctionMacroName || context.hasCppFunctionMacroName(ref.referenceName);
+    if (maybeMacro && isVisibleCppMacro(ref, context)) {
       rawCandidates = rawCandidates.filter(isCppMacroNode);
-    } else {
+    } else if (rawCandidates.some(isCppMacroNode)) {
       rawCandidates = rawCandidates.filter((n) => !isCppMacroNode(n));
     }
   }

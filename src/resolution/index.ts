@@ -252,6 +252,8 @@ export class ReferenceResolver {
   // codebases with 20k+ files (see issue: unbounded cache growth).
   private nodeCache: LRUCache<string, Node[]>; // per-file node cache
   private nodeByIdCache: LRUCache<string, Node | null>; // node id -> node cache
+  private nodeKindCache = new Map<string, Node['kind']>(); // compact id -> kind cache for createEdges
+  private cppMacroNames: Set<string> | null = null; // lazy superset of C/C++ macro names for O(1) gate
   private fileCache: LRUCache<string, string | null>; // per-file content cache
   private fileExistsMemo = new Map<string, boolean>(); // bounded negative/positive memo for fileExists
   private readonly textCache = new ResolutionTextCache();
@@ -443,6 +445,8 @@ export class ReferenceResolver {
   clearCaches(): void {
     this.nodeCache.clear();
     this.nodeByIdCache.clear();
+    this.nodeKindCache.clear();
+    this.cppMacroNames = null;
     this.fileCache.clear();
     this.fileExistsMemo.clear();
     this.textCache.clear();
@@ -851,6 +855,16 @@ export class ReferenceResolver {
       getCppIncludeDirs: () => {
         return loadCppIncludeDirs(this.projectRoot);
       },
+
+      hasCppFunctionMacroName: (name: string) => {
+        if (this.cppMacroNames === null) {
+          this.cppMacroNames =
+            typeof this.queries.getCppFunctionMacroNames === 'function'
+              ? this.queries.getCppFunctionMacroNames()
+              : new Set();
+        }
+        return this.cppMacroNames.has(name);
+      },
     };
   }
 
@@ -1195,6 +1209,44 @@ export class ReferenceResolver {
    * Create edges from resolved references
    */
   createEdges(resolved: ResolvedRef[]): Edge[] {
+    // Batch-fetch only (id, kind) for targets/sources needed by edge-kind promotion
+    // instead of hitting single-row `SELECT * FROM nodes WHERE id = ?` millions of times.
+    const missingKindIds = new Set<string>();
+    const kindOf = (id: string): Node['kind'] | undefined => {
+      const hit = this.nodeKindCache.get(id);
+      if (hit !== undefined) return hit;
+      const cachedNode = this.nodeByIdCache.get(id);
+      if (cachedNode) {
+        this.nodeKindCache.set(id, cachedNode.kind);
+        return cachedNode.kind;
+      }
+      return undefined;
+    };
+    for (const ref of resolved) {
+      const rk = ref.original.referenceKind;
+      if (rk === 'calls') {
+        if (kindOf(ref.targetNodeId) === undefined) missingKindIds.add(ref.targetNodeId);
+      } else if (rk === 'extends') {
+        if (kindOf(ref.targetNodeId) === undefined) missingKindIds.add(ref.targetNodeId);
+        if (kindOf(ref.original.fromNodeId) === undefined) missingKindIds.add(ref.original.fromNodeId);
+      }
+    }
+    if (missingKindIds.size > 0) {
+      if (this.nodeKindCache.size + missingKindIds.size > 500_000) {
+        this.nodeKindCache.clear();
+      }
+      if (typeof this.queries.getNodeKindsByIds === 'function') {
+        for (const [id, k] of this.queries.getNodeKindsByIds([...missingKindIds])) {
+          this.nodeKindCache.set(id, k);
+        }
+      } else {
+        for (const id of missingKindIds) {
+          const n = this.nodeById(id);
+          if (n) this.nodeKindCache.set(id, n.kind);
+        }
+      }
+    }
+
     // Emit `function_ref` edges before plain `references` edges so that when
     // both resolve to the same callable at the same site, `INSERT OR IGNORE`
     // preserves the richer `fnRef: true` metadata without losing non-callable
@@ -1211,10 +1263,10 @@ export class ReferenceResolver {
 
       // Promote "extends" to "implements" when a class/struct targets an interface
       if (kind === 'extends') {
-        const targetNode = this.nodeById(ref.targetNodeId);
-        if (targetNode && (targetNode.kind === 'interface' || targetNode.kind === 'protocol')) {
-          const sourceNode = this.nodeById(ref.original.fromNodeId);
-          if (sourceNode && sourceNode.kind !== 'interface' && sourceNode.kind !== 'protocol') {
+        const targetKind = kindOf(ref.targetNodeId);
+        if (targetKind === 'interface' || targetKind === 'protocol') {
+          const sourceKind = kindOf(ref.original.fromNodeId);
+          if (sourceKind && sourceKind !== 'interface' && sourceKind !== 'protocol') {
             kind = 'implements';
           }
         }
@@ -1226,8 +1278,8 @@ export class ReferenceResolver {
       // apart from a function call without symbol info, but resolution
       // can: if `Foo` resolves to a class, the call IS an instantiation.
       if (kind === 'calls') {
-        const targetNode = this.nodeById(ref.targetNodeId);
-        if (targetNode && (targetNode.kind === 'class' || targetNode.kind === 'struct')) {
+        const targetKind = kindOf(ref.targetNodeId);
+        if (targetKind === 'class' || targetKind === 'struct') {
           kind = 'instantiates';
         }
       }
@@ -1575,6 +1627,7 @@ export class ReferenceResolver {
       dbPath?: string;
       bulkEdgeLoad?: { begin: () => void; end: () => void | Promise<void> };
       bulkRefLoad?: { begin: () => void; end: () => void | Promise<void> };
+      resolutionIndexesDeferred?: boolean;
       onSynthesisProgress?: (current: number, total: number) => void;
       replaySynthesis?: boolean;
       afterWrite?: () => Promise<void> | null;
@@ -1620,18 +1673,31 @@ export class ReferenceResolver {
       // Mark active before begin(): a partially successful sequence of DDL
       // drops must still be repaired in finally if a later DROP throws.
       bulkEdgesActive = true;
-      try {
-        options.bulkEdgeLoad.begin();
-      } catch {
-        // end() in finally recreates any indexes that were partially dropped.
+      if (!options.resolutionIndexesDeferred) {
+        try {
+          options.bulkEdgeLoad.begin();
+        } catch {
+          // end() in finally recreates any indexes that were partially dropped.
+        }
       }
     }
     if (total >= minRefsForResolverPool() && options?.bulkRefLoad) {
       bulkRefsActive = true;
+      if (!options.resolutionIndexesDeferred) {
+        try {
+          options.bulkRefLoad.begin();
+        } catch {
+          // end() in finally recreates any indexes that were partially dropped.
+        }
+      }
+    }
+    // Small repos (< minRefsForResolverPool) skipped bulk index drops: restore
+    // the 8 parse-deferred indexes now so synthesis passes see them immediately.
+    if (options?.resolutionIndexesDeferred && total < minRefsForResolverPool()) {
       try {
-        options.bulkRefLoad.begin();
-      } catch {
-        // end() in finally recreates any indexes that were partially dropped.
+        if (options.bulkRefLoad) await options.bulkRefLoad.end();
+      } finally {
+        if (options.bulkEdgeLoad) await options.bulkEdgeLoad.end();
       }
     }
 
@@ -1641,8 +1707,14 @@ export class ReferenceResolver {
     // already resolving batch k+1. Every RECYCLE_EVERY_BATCHES parallel batches
     // we pause prefetch for 1 step so the pool goes idle and releases its WAL
     // read marks via `recycleWorkers()` without dropping in-memory caches.
-    const RECYCLE_EVERY_BATCHES = 8;
+    const RECYCLE_EVERY_BATCHES = 32;
     let batchesSinceRecycle = 0;
+    let workerWaitMs = 0;
+    let createEdgesMs = 0;
+    let commitMs = 0;
+    let recycleMs = 0;
+    let walWaitMs = 0;
+    let bulkEndMs = 0;
     type PoolSettled =
       | { ok: true; out: ResolverAdmissionResult }
       | { ok: false; err: unknown };
@@ -1685,7 +1757,9 @@ export class ReferenceResolver {
         let result: ResolutionResult;
         let ranParallel = false;
         if (currentInFlight) {
+          const waitT0 = Date.now();
           const settled = await currentInFlight;
+          workerWaitMs += Date.now() - waitT0;
           if (settled.ok) {
             parallelBatches++;
             batchesSinceRecycle++;
@@ -1738,28 +1812,39 @@ export class ReferenceResolver {
         // queue, including results admitted from read-only resolver workers.
         this.journalDeferredConformance(this.deferredChainRefs.slice(deferredStart));
 
-        // Persist edges immediately
+        // Persist edges + cleanup resolved/failed rows in a single transaction.
+        const ceT0 = Date.now();
         const edges = this.createEdges(result.resolved);
-        if (edges.length > 0) {
-          this.queries.insertEdges(edges);
-        }
+        createEdgesMs += Date.now() - ceT0;
 
-        // Delete exactly the rows attempted by this batch. Tuple cleanup is kept
-        // only for hand-built references that did not originate in SQLite.
-        let removedThisBatch = 0;
+        const cmT0 = Date.now();
         const resolvedCleanup = ReferenceResolver.partitionCleanup(
           result.resolved.map((ref) => ref.original)
         );
-        removedThisBatch += this.queries.deleteReferencesByRowIds(resolvedCleanup.rowIds);
-        this.queries.deleteSpecificResolvedReferences(resolvedCleanup.legacyKeys);
-
         const unresolvedCleanup = ReferenceResolver.partitionFailedCleanup(result.unresolved);
-        removedThisBatch += this.queries.markReferencesFailedByRowIds(
-          unresolvedCleanup.byRowId
-        );
-        removedThisBatch += this.queries.markReferencesFailed(
-          unresolvedCleanup.legacyKeys
-        );
+        let removedThisBatch = 0;
+        if (typeof this.queries.commitResolutionBatch === 'function') {
+          removedThisBatch += this.queries.commitResolutionBatch(
+            edges,
+            resolvedCleanup.rowIds,
+            unresolvedCleanup.byRowId
+          );
+          if (resolvedCleanup.legacyKeys.length > 0) {
+            this.queries.deleteSpecificResolvedReferences(resolvedCleanup.legacyKeys);
+          }
+          if (unresolvedCleanup.legacyKeys.length > 0) {
+            removedThisBatch += this.queries.markReferencesFailed(unresolvedCleanup.legacyKeys);
+          }
+        } else {
+          if (edges.length > 0) {
+            this.queries.insertEdges(edges);
+          }
+          removedThisBatch += this.queries.deleteReferencesByRowIds(resolvedCleanup.rowIds);
+          this.queries.deleteSpecificResolvedReferences(resolvedCleanup.legacyKeys);
+          removedThisBatch += this.queries.markReferencesFailedByRowIds(unresolvedCleanup.byRowId);
+          removedThisBatch += this.queries.markReferencesFailed(unresolvedCleanup.legacyKeys);
+        }
+        commitMs += Date.now() - cmT0;
 
         // Aggregate stats
         aggregateStats.total += result.stats.total;
@@ -1774,6 +1859,7 @@ export class ReferenceResolver {
 
         if (shouldRecycle && pool) {
           batchesSinceRecycle = 0;
+          const recT0 = Date.now();
           try {
             await pool.recycleWorkers();
           } catch (err) {
@@ -1785,12 +1871,15 @@ export class ReferenceResolver {
             poolReady = false;
             if (failedPool) await failedPool.destroy().catch(() => undefined);
           }
+          recycleMs += Date.now() - recT0;
         }
 
         // Admission and exact cleanup are complete, including results from
         // read-only workers. Never pause inside their resolution/fallback try.
+        const walT0 = Date.now();
         const wait = options?.afterWrite?.();
         if (wait) await wait;
+        walWaitMs += Date.now() - walT0;
 
         // Yield so progress UI can render between batches
         await new Promise(resolve => setImmediate(resolve));
@@ -1812,22 +1901,28 @@ export class ReferenceResolver {
       const activePool = pool;
       pool = null;
       if (activePool) await activePool.destroy().catch(() => undefined);
+      const bulkEndT0 = Date.now();
       try {
         if (bulkRefsActive) await options!.bulkRefLoad!.end();
       } finally {
         if (bulkEdgesActive) await options!.bulkEdgeLoad!.end();
       }
+      bulkEndMs = Date.now() - bulkEndT0;
     }
 
     // Index restoration above may itself append substantial WAL. Its worker
     // has finished before this boundary, and synthesis has not started yet.
+    const walT1 = Date.now();
     const restoredWait = options?.afterWrite?.();
     if (restoredWait) await restoredWait;
+    walWaitMs += Date.now() - walT1;
 
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
       console.error(
         `[phase-timing] reference-batches=${Date.now() - resolutionStartedAt}ms ` +
-          `(parallel=${parallelBatches}, sequential=${sequentialBatches})`
+          `(parallel=${parallelBatches}, sequential=${sequentialBatches}, ` +
+          `workerWait=${workerWaitMs}ms, createEdges=${createEdgesMs}ms, commit=${commitMs}ms, ` +
+          `recycle=${recycleMs}ms, walWait=${walWaitMs}ms, bulkEnd=${bulkEndMs}ms)`
       );
     }
 

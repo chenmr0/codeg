@@ -118,6 +118,8 @@ export interface ResolutionContext {
   getCppReceiverDeclarations?(filePath: string, receiver: string): import('./cpp-receiver-index').CppReceiverDeclarations | null;
   /** Optional pure name tokenization cache; callers must not mutate results. */
   getNameWords?(name: string): readonly string[];
+  /** O(1) superset check for C/C++ macro names to skip `isVisibleCppMacro` on plain calls. */
+  hasCppFunctionMacroName?(name: string): boolean;
   /** Pure case-insensitive scoring tokens; preserves token order and duplicates. */
   getLowerNameWords?(name: string): readonly string[];
   /** Get project root */

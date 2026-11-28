@@ -161,6 +161,50 @@ describe('synthesis language gates in mixed projects', () => {
          FROM edges WHERE source = 'def-0' AND kind = 'calls'`
       ).all();
       expect(flushed).toEqual([{ target: 'def-1', line: 10, pass: 'first' }]);
+
+      // Verify single-tx commitResolutionBatch handles valid edges, FK fallback, deletes, and failed marks.
+      queries.insertUnresolvedRef({
+        fromNodeId: 'def-0', referenceName: 'fn_1', referenceKind: 'calls',
+        line: 5, column: 2, filePath: 'src/api.c', language: 'c',
+      });
+      queries.insertUnresolvedRef({
+        fromNodeId: 'def-0', referenceName: 'missing/hdr.h', referenceKind: 'imports',
+        line: 6, column: 2, filePath: 'src/api.c', language: 'c',
+      });
+      const pendingRows = queries.getUnresolvedReferencesBatchAfter(0, 10);
+      expect(pendingRows.length).toBe(2);
+      const removed = queries.commitResolutionBatch(
+        [
+          { source: 'def-0', target: 'def-2', kind: 'calls', line: 5, column: 2 },
+          { source: 'def-0', target: 'nonexistent-node', kind: 'calls', line: 5, column: 3 },
+        ],
+        [pendingRows[0]!.rowId!],
+        [{ rowId: pendingRows[1]!.rowId!, referenceName: 'missing/hdr.h' }],
+      );
+      expect(removed).toBe(2);
+      const kinds = queries.getNodeKindsByIds(['def-0', 'var-def', 'missing']);
+      expect(kinds.get('def-0')).toBe('function');
+      expect(kinds.get('var-def')).toBe('variable');
+      expect(kinds.has('missing')).toBe(false);
+
+      // Verify endBulkParseLoad({ deferResolutionIndexes: true }) + endDeferredResolutionIndexes().
+      connection.beginBulkParseLoad();
+      await connection.endBulkParseLoad({ deferResolutionIndexes: true });
+      const midIdx = new Set(
+        (connection.getDb().prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`).all() as Array<{ name: string }>)
+          .map(r => r.name)
+      );
+      expect(midIdx.has('idx_nodes_name')).toBe(true);
+      expect(midIdx.has('idx_unresolved_status')).toBe(true);
+      expect(midIdx.has('idx_edges_kind')).toBe(false);
+      expect(midIdx.has('idx_unresolved_file_path')).toBe(false);
+      await connection.endDeferredResolutionIndexes();
+      const endIdx = new Set(
+        (connection.getDb().prepare(`SELECT name FROM sqlite_master WHERE type = 'index'`).all() as Array<{ name: string }>)
+          .map(r => r.name)
+      );
+      expect(endIdx.has('idx_edges_kind')).toBe(true);
+      expect(endIdx.has('idx_unresolved_file_path')).toBe(true);
     } finally {
       connection.close();
       fs.rmSync(directory, { recursive: true, force: true });

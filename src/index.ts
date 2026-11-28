@@ -987,11 +987,18 @@ export class CodeGraph {
           const deferParseIndexes =
             freshDb &&
             process.env.CODEGRAPH_NO_PARSE_INDEX_DEFER !== '1';
+          const deferResolutionAfterParse =
+            deferParseIndexes &&
+            process.env.CODEGRAPH_NO_RESOLVE_INDEX_DEFER !== '1';
           let bulkFtsStarted = false;
           let parseIndexesDeferred = false;
+          let resolutionIndexesDeferred = false;
           let result: IndexResult;
           let resolutionDiagnostics: NonNullable<ResolutionResult['diagnostics']> = [];
           const parseStartedAt = Date.now();
+          let extractMs = 0;
+          let coreIdxMs = 0;
+          let ftsMs = 0;
           try {
             if (bulkFts) {
               this.db.beginBulkNodeLoad();
@@ -1027,94 +1034,116 @@ export class CodeGraph {
                 } : undefined,
               },
             );
+            extractMs = Date.now() - parseStartedAt;
           } finally {
             try {
               if (parseIndexesDeferred) {
-                await this.db.endBulkParseLoad();
+                const idxStartedAt = Date.now();
+                await this.db.endBulkParseLoad({ deferResolutionIndexes: deferResolutionAfterParse });
+                resolutionIndexesDeferred = deferResolutionAfterParse;
+                coreIdxMs = Date.now() - idxStartedAt;
               }
             } finally {
               if (bulkFtsStarted) {
+                const ftsStartedAt = Date.now();
                 this.db.endBulkNodeLoad();
+                ftsMs = Date.now() - ftsStartedAt;
               }
             }
           }
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
-            console.error(`[phase-timing] parse-and-bulk-indexes=${Date.now() - parseStartedAt}ms`);
-          }
-
-          // A successful derived tail cannot certify extraction failures from
-          // this same run, even if the process stops before final bookkeeping.
-          if (result.filesErrored > 0 || result.errors.some(diagnostic =>
-            isDeclarationMacroRecoverySkipped(diagnostic) ||
-            (!diagnostic.filePath && diagnostic.severity === 'error'))) {
-            this.queries.applyMetadataChanges({
-              index_completeness: 'incomplete',
-              index_diagnostics: JSON.stringify([
-                ...this.getIndexCompleteness().diagnostics,
-                ...collectPersistedIndexDiagnostics(result.errors, result.filesErrored),
-              ]),
-            });
-          }
-
-          await this.queries.invalidateCppMacroCalls();
-          const needsResolution = result.filesIndexed > 0 || scopeChanged || semanticChanged ||
-            this.queries.getUnresolvedReferencesCount() > 0 || this.needsSynthesisRetry() ||
-            this.queries.getMetadata(SYNTHESIS_COMPLETED_VERSION) !== SYNTHESIS_VERSION;
-
-          // Phase-boundary fold: backfill the ENTIRE WAL before resolution's first
-          // read, so the next phase never pages a bulk-write-sized WAL on the main
-          // thread (the post-parse read against a multi-GB WAL is what blew the
-          // #850 watchdog's 60s window in the #1231 repro).
-          if (walValve) await walValve.foldNow();
-
-          // Re-detect frameworks now that the index is populated. The resolver
-          // is constructed with createResolver() before any files exist, so
-          // framework resolvers whose detect() consults the indexed file list
-          // (e.g. UIKit/SwiftUI scanning for imports, swift-objc-bridge looking
-          // for both Swift and ObjC files) all return false on that initial pass
-          // and silently drop themselves. Re-initializing here gives them a
-          // chance to see the actual project before resolution runs.
-          if (result.success && needsResolution) {
-            this.resolver.initialize();
-            // Cross-file finalization (e.g. NestJS RouterModule prefixes). Runs
-            // before resolution so updated names show up in subsequent reads.
-            this.resolver.runPostExtract();
-          }
-
-          this.publishSymbolsReady(result.success && !options.signal?.aborted &&
-            result.filesErrored === 0 && !result.errors.some(error =>
-              error.severity === 'error' || isDeclarationMacroRecoverySkipped(error)));
-
-          // Resolve references to create call/import/extends edges
-          if (result.success && needsResolution) {
-            // Get count without loading all refs into memory
-            const unresolvedCount = this.queries.getUnresolvedReferencesCount();
-
-            options.onProgress?.({
-              phase: 'resolving',
-              current: 0,
-              total: unresolvedCount,
-            });
-
-            const resolution = await this.resolveReferencesBatchedLocked(
-              (current, total) => {
-                options.onProgress?.({
-                  phase: 'resolving',
-                  current,
-                  total,
-                });
-              },
-              (current, total) => {
-                options.onProgress?.({
-                  phase: 'synthesizing',
-                  current,
-                  total,
-                });
-              },
-              { freshIndex: freshDb, afterWrite: walValve ? () => walValve.backpressure() : undefined },
+            console.error(
+              `[phase-timing] parse-and-bulk-indexes=${Date.now() - parseStartedAt}ms ` +
+                `(extract=${extractMs}ms, coreIdx=${coreIdxMs}ms, fts=${ftsMs}ms, deferredResIdx=${resolutionIndexesDeferred})`
             );
-            resolutionDiagnostics = resolution.diagnostics ?? [];
+          }
 
+          let needsResolution = false;
+          try {
+            // A successful derived tail cannot certify extraction failures from
+            // this same run, even if the process stops before final bookkeeping.
+            if (result.filesErrored > 0 || result.errors.some(diagnostic =>
+              isDeclarationMacroRecoverySkipped(diagnostic) ||
+              (!diagnostic.filePath && diagnostic.severity === 'error'))) {
+              this.queries.applyMetadataChanges({
+                index_completeness: 'incomplete',
+                index_diagnostics: JSON.stringify([
+                  ...this.getIndexCompleteness().diagnostics,
+                  ...collectPersistedIndexDiagnostics(result.errors, result.filesErrored),
+                ]),
+              });
+            }
+
+            await this.queries.invalidateCppMacroCalls();
+            needsResolution = result.filesIndexed > 0 || scopeChanged || semanticChanged ||
+              this.queries.getUnresolvedReferencesCount() > 0 || this.needsSynthesisRetry() ||
+              this.queries.getMetadata(SYNTHESIS_COMPLETED_VERSION) !== SYNTHESIS_VERSION;
+
+            // Phase-boundary fold: backfill the ENTIRE WAL before resolution's first
+            // read, so the next phase never pages a bulk-write-sized WAL on the main
+            // thread (the post-parse read against a multi-GB WAL is what blew the
+            // #850 watchdog's 60s window in the #1231 repro).
+            if (walValve) await walValve.foldNow();
+
+            // Re-detect frameworks now that the index is populated. The resolver
+            // is constructed with createResolver() before any files exist, so
+            // framework resolvers whose detect() consults the indexed file list
+            // (e.g. UIKit/SwiftUI scanning for imports, swift-objc-bridge looking
+            // for both Swift and ObjC files) all return false on that initial pass
+            // and silently drop themselves. Re-initializing here gives them a
+            // chance to see the actual project before resolution runs.
+            if (result.success && needsResolution) {
+              this.resolver.initialize();
+              // Cross-file finalization (e.g. NestJS RouterModule prefixes). Runs
+              // before resolution so updated names show up in subsequent reads.
+              this.resolver.runPostExtract();
+            }
+
+            this.publishSymbolsReady(result.success && !options.signal?.aborted &&
+              result.filesErrored === 0 && !result.errors.some(error =>
+                error.severity === 'error' || isDeclarationMacroRecoverySkipped(error)));
+
+            // Resolve references to create call/import/extends edges
+            if (result.success && needsResolution) {
+              // Get count without loading all refs into memory
+              const unresolvedCount = this.queries.getUnresolvedReferencesCount();
+
+              options.onProgress?.({
+                phase: 'resolving',
+                current: 0,
+                total: unresolvedCount,
+              });
+
+              const resolution = await this.resolveReferencesBatchedLocked(
+                (current, total) => {
+                  options.onProgress?.({
+                    phase: 'resolving',
+                    current,
+                    total,
+                  });
+                },
+                (current, total) => {
+                  options.onProgress?.({
+                    phase: 'synthesizing',
+                    current,
+                    total,
+                  });
+                },
+                {
+                  freshIndex: freshDb,
+                  afterWrite: walValve ? () => walValve.backpressure() : undefined,
+                  resolutionIndexesDeferred,
+                },
+              );
+              resolutionIndexesDeferred = false;
+              resolutionDiagnostics = resolution.diagnostics ?? [];
+
+            }
+          } finally {
+            if (resolutionIndexesDeferred) {
+              await this.db.endDeferredResolutionIndexes();
+              resolutionIndexesDeferred = false;
+            }
           }
 
           const vocabStartedAt = Date.now();
@@ -2595,7 +2624,7 @@ export class CodeGraph {
   private async resolveReferencesBatchedLocked(
     onProgress?: (current: number, total: number) => void,
     onSynthesisProgress?: (current: number, total: number) => void,
-    options: { freshIndex?: boolean; afterWrite?: () => Promise<void> | null } = {},
+    options: { freshIndex?: boolean; afterWrite?: () => Promise<void> | null; resolutionIndexesDeferred?: boolean } = {},
   ): Promise<ResolutionResult> {
     const deferResolutionIndexes =
       process.env.CODEGRAPH_NO_RESOLVE_INDEX_DEFER !== '1';
@@ -2632,6 +2661,7 @@ export class CodeGraph {
         onSynthesisProgress,
         replaySynthesis,
         afterWrite: options.afterWrite,
+        resolutionIndexesDeferred: options.resolutionIndexesDeferred,
       });
       this.resolver.resolveChainedCallsViaConformance();
       if (!(result.diagnostics ?? []).some(isSynthesisDiagnostic)) {

@@ -370,13 +370,17 @@ function closureCollectionEdges(queries: QueryBuilder, ctx: ResolutionContext): 
   return edges;
 }
 
+const C_CPP_SKIP_EXT = /\.(?:c|h|cc|cpp|cxx|hpp|hh|hxx|ipp|inl|tcc|cppm)$/i;
+
 /** Phase 2: string-keyed EventEmitter channels (on('e', fn) ↔ emit('e')). */
 function eventEmitterEdges(ctx: ResolutionContext): Edge[] {
   const emitsByEvent = new Map<string, Set<string>>();          // event → dispatcher node ids
   const handlersByEvent = new Map<string, Map<string, string>>(); // event → handler id → registration site (file:line)
 
   for (const file of ctx.getAllFiles()) {
-    const content = ctx.readFile(file);
+    // Skip C/C++ files even in mixed repos (e.g. a C codebase with Python build scripts).
+    if (C_CPP_SKIP_EXT.test(file)) continue;
+    const content = ctx.scanFile ? ctx.scanFile(file) : ctx.readFile(file);
     if (!content) continue;
     const hasEmit = content.includes('.emit(') || content.includes('.fire(') || content.includes('.dispatchEvent(');
     const hasOn = content.includes('.on(') || content.includes('.once(') || content.includes('.addListener(');

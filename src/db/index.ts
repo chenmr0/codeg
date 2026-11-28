@@ -280,11 +280,10 @@ export class DatabaseConnection {
   }
 
   /**
-   * Non-unique indexes whose per-row B-tree maintenance is unnecessary while
-   * building a completely fresh graph. Primary keys and idx_edges_identity
-   * deliberately remain for upsert and edge-dedup correctness.
+   * Indexes required immediately after parse (node/file lookups plus pending
+   * reference draining and supertype queries during resolution).
    */
-  private static readonly BULK_PARSE_INDEX_NAMES = [
+  private static readonly BULK_PARSE_CORE_INDEX_NAMES = [
     'idx_nodes_kind',
     'idx_nodes_name',
     'idx_nodes_qualified_name',
@@ -293,13 +292,22 @@ export class DatabaseConnection {
     'idx_nodes_file_line',
     'idx_nodes_lower_name',
     'idx_unresolved_from_node',
+    'idx_unresolved_status',
+    'idx_files_language',
+    'idx_files_modified_at',
+  ] as const;
+
+  /**
+   * Non-unique indexes whose per-row B-tree maintenance is unnecessary while
+   * building a completely fresh graph. Primary keys and idx_edges_identity
+   * deliberately remain for upsert and edge-dedup correctness.
+   */
+  private static readonly BULK_PARSE_INDEX_NAMES = [
+    ...DatabaseConnection.BULK_PARSE_CORE_INDEX_NAMES,
     'idx_unresolved_name',
     'idx_unresolved_file_path',
     'idx_unresolved_from_name',
-    'idx_unresolved_status',
     'idx_unresolved_failed_tail',
-    'idx_files_language',
-    'idx_files_modified_at',
     'idx_edges_kind',
     'idx_edges_source_kind',
     'idx_edges_target_kind',
@@ -313,19 +321,24 @@ export class DatabaseConnection {
     }
   }
 
-  /** Recreate deferred parse indexes one at a time, yielding between scans. */
-  async endBulkParseLoad(): Promise<void> {
-    const schema = this.readSchema();
-    for (const indexName of DatabaseConnection.BULK_PARSE_INDEX_NAMES) {
-      const ddl = schema.match(
-        new RegExp(`CREATE INDEX IF NOT EXISTS ${indexName}\\b[^;]*;`)
-      )?.[0];
-      if (!ddl) {
-        throw new Error(`schema.sql: parse index ${indexName} not found for bulk-load recreation`);
-      }
-      this.db.exec(ddl);
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    }
+  /**
+   * Recreate deferred parse indexes one at a time, yielding between scans.
+   * When `deferResolutionIndexes` is true, leave the 8 edge/unresolved indexes
+   * that resolution immediately drops to be built once at the end of resolution.
+   */
+  async endBulkParseLoad(options: { deferResolutionIndexes?: boolean } = {}): Promise<void> {
+    const names = options.deferResolutionIndexes
+      ? DatabaseConnection.BULK_PARSE_CORE_INDEX_NAMES
+      : DatabaseConnection.BULK_PARSE_INDEX_NAMES;
+    await this.recreateIndexes(names);
+  }
+
+  /** Idempotently restore the 8 resolution-deferred edge/ref indexes. */
+  async endDeferredResolutionIndexes(): Promise<void> {
+    await this.recreateIndexes([
+      ...DatabaseConnection.BULK_RESOLUTION_REF_INDEX_NAMES,
+      ...DatabaseConnection.BULK_RESOLUTION_EDGE_INDEX_NAMES,
+    ]);
   }
 
   /**

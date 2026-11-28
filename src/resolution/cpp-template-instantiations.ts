@@ -427,9 +427,15 @@ class TemplateInstantiations {
       if (!typed && !text.includes('template')) continue;
       const types = new Set([...cppTypeNamesDeclared(text)].map(detached));
       if (typed) types.add('TypeParam');
+      // Skip files where `template` only appeared in comments/strings with no template params.
+      if (types.size === 0) continue;
       declared.set(file, types);
     }
     return declared;
+  }
+
+  get scannedCppCount(): number {
+    return this.scannedFiles.size;
   }
 
   /**
@@ -1134,9 +1140,17 @@ export async function cppTemplateArgumentEdges(
   ctx: ResolutionContext,
   onYield: MaybeYield,
 ): Promise<Edge[]> {
+  const timingOn = !!process.env.CODEGRAPH_SYNTH_TIMINGS;
+  const t0 = Date.now();
   const reader = new TemplateInstantiations(queries, ctx, onYield);
   const declared = await reader.readDeclared();
-  if (declared.size === 0) return [];
+  const tRead = Date.now();
+  if (declared.size === 0) {
+    if (timingOn) {
+      console.error(`[cppTemplateArgs-stages] cppFiles=${reader.scannedCppCount} declared=0 readMs=${tRead - t0}`);
+    }
+    return [];
+  }
   const refs: UnresolvedRef[] = [];
   for (const ref of queries.iterateFailedCppTypeReferences([...declared.keys()])) {
     const head = /^[A-Za-z_]\w*/.exec(ref.referenceName)?.[0];
@@ -1144,8 +1158,27 @@ export async function cppTemplateArgumentEdges(
       refs.push(ref as UnresolvedRef);
     }
   }
-  if (refs.length === 0) return [];
-  await reader.finishScan();
+  const tRefs = Date.now();
+  if (refs.length === 0) {
+    if (timingOn) {
+      console.error(
+        `[cppTemplateArgs-stages] cppFiles=${reader.scannedCppCount} declared=${declared.size} refs=0 ` +
+          `readMs=${tRead - t0} refsMs=${tRefs - tRead}`
+      );
+    }
+    return [];
+  }
+  // Small repos (<=64 files, e.g. unit tests) use whole-project namespace aliases
+  // during `through()`, so finish scanning before `through()`. Larger repos use
+  // per-file `#include` closure aliases, letting us defer scanning remaining C
+  // headers until `groups.size > 0` proves template-parameter calls actually exist.
+  const isSmallRepo = ctx.getAllFiles().length <= 64;
+  let tFinishMs = 0;
+  if (isSmallRepo) {
+    const tf0 = Date.now();
+    await reader.finishScan();
+    tFinishMs = Date.now() - tf0;
+  }
   refs.sort(position);
   const groups = new Map<string, { slot: Slot; refs: Array<{ ref: UnresolvedRef; through: Through }> }>();
   let scanned = 0;
@@ -1160,6 +1193,22 @@ export async function cppTemplateArgumentEdges(
     if (group) group.refs.push({ ref, through });
     else groups.set(key, { slot: through.slot, refs: [{ ref, through }] });
   }
+  const tThrough = Date.now();
+  if (groups.size === 0) {
+    if (timingOn) {
+      console.error(
+        `[cppTemplateArgs-stages] cppFiles=${reader.scannedCppCount} declared=${declared.size} ` +
+          `refs=${refs.length} groups=0 readMs=${tRead - t0} refsMs=${tRefs - tRead} throughMs=${tThrough - tRefs}`
+      );
+    }
+    return [];
+  }
+  if (!isSmallRepo) {
+    const tf0 = Date.now();
+    await reader.finishScan();
+    tFinishMs = Date.now() - tf0;
+  }
+  const tResolve0 = Date.now();
   const edges: Edge[] = [];
   for (const group of groups.values()) {
     await onYield();
@@ -1187,6 +1236,14 @@ export async function cppTemplateArgumentEdges(
         });
       }
     }
+  }
+  if (timingOn) {
+    console.error(
+      `[cppTemplateArgs-stages] cppFiles=${reader.scannedCppCount} declared=${declared.size} ` +
+        `refs=${refs.length} groups=${groups.size} edges=${edges.length} ` +
+        `readMs=${tRead - t0} refsMs=${tRefs - tRead} throughMs=${tThrough - tRefs} ` +
+        `finishMs=${tFinishMs} resolveMs=${Date.now() - tResolve0}`
+    );
   }
   return edges;
 }

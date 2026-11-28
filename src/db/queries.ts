@@ -433,6 +433,7 @@ export class QueryBuilder {
     getUnresolvedBatchAfter?: SqliteStatement;
     getFailedRetryBatch?: SqliteStatement;
     deleteRefsByRowIdsFull?: SqliteStatement;
+    markRefFailedByRowId?: SqliteStatement;
     getAllFilePaths?: SqliteStatement;
     getAllNodeNames?: SqliteStatement;
     hasNodeName?: SqliteStatement;
@@ -3070,30 +3071,32 @@ WHERE e.kind = 'imports'
    * line/column and can therefore remove a same-key sibling that belongs to a
    * later batch, silently losing that sibling's edge.
    */
+  private deleteReferencesByRowIdsInTx(rowIds: number[]): number {
+    if (rowIds.length === 0) return 0;
+    let changed = 0;
+    for (let i = 0; i < rowIds.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = rowIds.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      if (chunk.length === SQLITE_PARAM_CHUNK_SIZE) {
+        if (!this.stmts.deleteRefsByRowIdsFull) {
+          const placeholders = new Array(SQLITE_PARAM_CHUNK_SIZE).fill('?').join(',');
+          this.stmts.deleteRefsByRowIdsFull = this.db.prepare(
+            `DELETE FROM unresolved_refs WHERE id IN (${placeholders})`
+          );
+        }
+        changed += this.stmts.deleteRefsByRowIdsFull.run(...chunk).changes;
+      } else {
+        const placeholders = chunk.map(() => '?').join(',');
+        changed += this.db
+          .prepare(`DELETE FROM unresolved_refs WHERE id IN (${placeholders})`)
+          .run(...chunk).changes;
+      }
+    }
+    return changed;
+  }
+
   deleteReferencesByRowIds(rowIds: number[]): number {
     if (rowIds.length === 0) return 0;
-
-    let changed = 0;
-    this.db.transaction(() => {
-      for (let i = 0; i < rowIds.length; i += SQLITE_PARAM_CHUNK_SIZE) {
-        const chunk = rowIds.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
-        if (chunk.length === SQLITE_PARAM_CHUNK_SIZE) {
-          if (!this.stmts.deleteRefsByRowIdsFull) {
-            const placeholders = new Array(SQLITE_PARAM_CHUNK_SIZE).fill('?').join(',');
-            this.stmts.deleteRefsByRowIdsFull = this.db.prepare(
-              `DELETE FROM unresolved_refs WHERE id IN (${placeholders})`
-            );
-          }
-          changed += this.stmts.deleteRefsByRowIdsFull.run(...chunk).changes;
-        } else {
-          const placeholders = chunk.map(() => '?').join(',');
-          changed += this.db
-            .prepare(`DELETE FROM unresolved_refs WHERE id IN (${placeholders})`)
-            .run(...chunk).changes;
-        }
-      }
-    })();
-    return changed;
+    return this.db.transaction(() => this.deleteReferencesByRowIdsInTx(rowIds))();
   }
 
   /** Preserve exact deferred rows before first-pass cleanup parks them. */
@@ -3139,22 +3142,113 @@ WHERE e.kind = 'imports'
     })();
   }
 
+  private markReferencesFailedByRowIdsInTx(
+    refs: Array<{ rowId: number; referenceName: string }>
+  ): number {
+    if (refs.length === 0) return 0;
+    if (!this.stmts.markRefFailedByRowId) {
+      this.stmts.markRefFailedByRowId = this.db.prepare(
+        "UPDATE unresolved_refs SET status = 'failed', name_tail = CASE " +
+        "WHEN reference_kind = 'imports' AND language IN ('c', 'cpp') THEN ? ELSE ? END WHERE id = ?"
+      );
+    }
+    const statement = this.stmts.markRefFailedByRowId;
+    let changed = 0;
+    for (const ref of refs) {
+      const name = ref.referenceName;
+      const slash = name.lastIndexOf('/');
+      const baseName = slash >= 0 ? name.slice(slash + 1) : name;
+      changed += statement.run(baseName, referenceNameTail(name), ref.rowId).changes;
+    }
+    return changed;
+  }
+
   /** Park database-backed references that a completed pass could not resolve. */
   markReferencesFailedByRowIds(
     refs: Array<{ rowId: number; referenceName: string }>
   ): number {
     if (refs.length === 0) return 0;
-    const statement = this.db.prepare(
-      "UPDATE unresolved_refs SET status = 'failed', name_tail = CASE " +
-      "WHEN reference_kind = 'imports' AND language IN ('c', 'cpp') THEN ? ELSE ? END WHERE id = ?"
-    );
-    let changed = 0;
-    this.db.transaction(() => {
-      for (const ref of refs) {
-        changed += statement.run(ref.referenceName.split('/').pop()!, referenceNameTail(ref.referenceName), ref.rowId).changes;
+    return this.db.transaction(() => this.markReferencesFailedByRowIdsInTx(refs))();
+  }
+
+  /**
+   * Commit one resolved batch atomically in a single SQLite transaction:
+   * insert resolved edges (skipping redundant PK existence probes when endpoints
+   * come from the DB, with an automatic FK-error fallback), delete resolved ref
+   * rows, and mark unresolved ref rows as failed.
+   */
+  commitResolutionBatch(
+    edges: Edge[],
+    resolvedRowIds: number[],
+    failedByRowId: Array<{ rowId: number; referenceName: string }>
+  ): number {
+    const runCleanup = (): number => {
+      let removed = 0;
+      if (resolvedRowIds.length > 0) removed += this.deleteReferencesByRowIdsInTx(resolvedRowIds);
+      if (failedByRowId.length > 0) removed += this.markReferencesFailedByRowIdsInTx(failedByRowId);
+      return removed;
+    };
+    try {
+      return this.db.transaction(() => {
+        if (edges.length > 0) this.insertEdgesUnchecked(edges);
+        return runCleanup();
+      })();
+    } catch (err) {
+      if (err instanceof Error && /FOREIGN KEY/i.test(err.message)) {
+        return this.db.transaction(() => {
+          if (edges.length > 0) {
+            const endpointIds = new Set<string>();
+            for (const edge of edges) {
+              endpointIds.add(edge.source);
+              endpointIds.add(edge.target);
+            }
+            const existing = this.getExistingNodeIds([...endpointIds]);
+            this.insertEdgesUnchecked(
+              edges.filter((edge) => existing.has(edge.source) && existing.has(edge.target))
+            );
+          }
+          return runCleanup();
+        })();
       }
-    })();
-    return changed;
+      throw err;
+    }
+  }
+
+  /**
+   * Batch-fetch `(id, kind)` pairs without hydrating full Node rows (used by
+   * ReferenceResolver.createEdges to avoid millions of single-row SELECT *).
+   */
+  getNodeKindsByIds(ids: readonly string[]): Map<string, NodeKind> {
+    const result = new Map<string, NodeKind>();
+    if (ids.length === 0) return result;
+    for (let i = 0; i < ids.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(`SELECT id, kind FROM nodes WHERE id IN (${placeholders})`)
+        .all(...chunk) as Array<{ id: string; kind: string }>;
+      for (const row of rows) {
+        result.set(row.id, row.kind as NodeKind);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Superset of C/C++ macro symbol names (`kind = 'macro'` or `#define` constants)
+   * for O(1) skipping of `isVisibleCppMacro` on ordinary C/C++ function calls.
+   */
+  getCppFunctionMacroNames(): Set<string> {
+    const out = new Set<string>();
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT name FROM nodes WHERE kind = 'macro' AND language IN ('c', 'cpp')
+         UNION
+         SELECT DISTINCT name FROM nodes WHERE kind = 'constant' AND language IN ('c', 'cpp') AND signature LIKE '%define%'`
+      )
+      .all() as Array<{ name: string }>;
+    for (const row of rows) out.add(row.name);
+    return out;
   }
 
   /** Tuple-key fallback for references constructed outside the database. */
@@ -3871,10 +3965,21 @@ WHERE e.kind = 'imports'
     const decoder = new TextDecoder(encoding, { fatal: true, ignoreBOM: true });
 
     let totalPairs = 0;
+    const CHUNK = 450; // 900 bind params < SQLite's 999 limit
+    const fullPlaceholders = Array.from({ length: CHUNK }, () => '(?,?)').join(',');
+    const params = new Array<string>(CHUNK * 2);
     this.db.transaction(() => {
       this.db.exec('DELETE FROM main.name_segment_vocab');
-      const insertRows = this.createVocabBatchInserter();
-      const rows: Array<[string, string]> = [];
+      // Stage sequentially into an unindexed TEMP table, then let SQLite sort
+      // globally by (segment, name) in C before monotonic right-edge append into
+      // the WITHOUT ROWID clustered index — avoids JS tuple allocations and
+      // multi-GB random B-tree page splits.
+      this.db.exec('DROP TABLE IF EXISTS _codegraph_vocab_stage');
+      this.db.exec('CREATE TEMP TABLE _codegraph_vocab_stage (segment TEXT NOT NULL, name TEXT NOT NULL)');
+      const stageFullStmt = this.db.prepare(
+        `INSERT INTO _codegraph_vocab_stage (segment, name) VALUES ${fullPlaceholders}`
+      );
+      let pending = 0;
       let after: string | undefined;
       for (;;) {
         const rawRows = (after === undefined
@@ -3889,17 +3994,29 @@ WHERE e.kind = 'imports'
         for (const name of pageNames) {
           if (!name) continue;
           for (const seg of splitIdentifierSegments(name)) {
-            rows.push([seg, name]);
+            params[pending * 2] = seg;
+            params[pending * 2 + 1] = name;
             totalPairs++;
-            if (rows.length >= 45_000) {
-              insertRows(rows);
-              rows.length = 0;
+            if (++pending === CHUNK) {
+              stageFullStmt.run(...params);
+              pending = 0;
             }
           }
         }
         after = next;
       }
-      if (rows.length > 0) insertRows(rows);
+      if (pending > 0) {
+        const tailPlaceholders = Array.from({ length: pending }, () => '(?,?)').join(',');
+        this.db
+          .prepare(`INSERT INTO _codegraph_vocab_stage (segment, name) VALUES ${tailPlaceholders}`)
+          .run(...params.slice(0, pending * 2));
+      }
+      if (totalPairs > 0) {
+        this.db.exec(
+          'INSERT OR IGNORE INTO main.name_segment_vocab (segment, name) SELECT segment, name FROM _codegraph_vocab_stage ORDER BY segment, name'
+        );
+      }
+      this.db.exec('DROP TABLE IF EXISTS _codegraph_vocab_stage');
     })();
     return totalPairs;
   }
