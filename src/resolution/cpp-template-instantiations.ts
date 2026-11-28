@@ -55,7 +55,8 @@ const DECLARATION_KINDS: ReadonlySet<string> = new Set([
   'constant',
 ]);
 
-const CPP_FILE = /\.(?:c|h|cc|cpp|cxx|hpp|hh|hxx|cppm|ipp|inl|tcc)$/i;
+// Exclude lowercase `.c` files (pure C translation units cannot hold C++ templates or instantiations).
+const CPP_FILE = /\.C$|\.(?:h|cc|cpp|cxx|hpp|hh|hxx|cppm|ipp|inl|tcc)$/i;
 const IDENTIFIER = /^[A-Za-z_]\w*$/;
 const VALUE_CALL = /^([A-Za-z_]\w*)\.([A-Za-z_]\w*)$/;
 const CV_QUALIFIER = /\b(?:const|volatile|typename|mutable|static)\b/g;
@@ -376,6 +377,8 @@ class TemplateInstantiations {
   private suites: Map<string, Array<{ file: string; offset: number; fixture: string }>> | null = null;
   private blanked: { file: string; line: number; text: string } | null = null;
   private scanned = 0;
+  private scannedFiles = new Set<string>();
+  private aliasesWalk: ReturnType<typeof cppNamespaceAliasWalk> = null;
 
   constructor(
     private readonly queries: QueryBuilder,
@@ -383,15 +386,9 @@ class TemplateInstantiations {
     private readonly onYield: MaybeYield,
   ) {}
 
-  async read(): Promise<Map<string, ReadonlySet<string>>> {
-    const declared = new Map<string, ReadonlySet<string>>();
-    const aliases = cppNamespaceAliasWalk(this.ctx);
-    for (const file of this.ctx.getAllFiles()) {
-      if (!CPP_FILE.test(file)) continue;
-      if ((++this.scanned & 63) === 0) await this.onYield();
-      const text = this.ctx.scanFile ? this.ctx.scanFile(file) : this.ctx.readFile(file);
-      if (!text) continue;
-      aliases?.add(file, text);
+  private scanFileForIndex(file: string, text: string): void {
+    this.aliasesWalk?.add(file, text);
+    if (text.includes('<')) {
       const names = new Set<string>();
       addNamesBeforeAngle(text, names);
       for (const name of names) {
@@ -399,15 +396,56 @@ class TemplateInstantiations {
         if (list) list.push(file);
         else this.filesNaming.set(detached(name), [file]);
       }
+    }
+    if (text.includes('TYPED_TEST')) this.typedFiles.push(file);
+  }
+
+  /**
+   * Stage 1: scan only `language = 'cpp'` files (the only files that can hold
+   * failed C++ template refs) to find template/TYPED_TEST declarations. Avoids
+   * reading tens of thousands of pure-C `.c`/`.h` files on C-heavy codebases.
+   */
+  async readDeclared(): Promise<Map<string, ReadonlySet<string>>> {
+    const declared = new Map<string, ReadonlySet<string>>();
+    this.aliasesWalk = cppNamespaceAliasWalk(this.ctx);
+    const hasTrackedFiles =
+      typeof this.queries.getFileCount === 'function' &&
+      typeof this.queries.getFilePathsByLanguage === 'function' &&
+      this.queries.getFileCount() > 0;
+    const candidateFiles = hasTrackedFiles
+      ? this.queries.getFilePathsByLanguage('cpp')
+      : this.ctx.getAllFiles().filter((f) => CPP_FILE.test(f));
+
+    for (const file of candidateFiles) {
+      if (!CPP_FILE.test(file)) continue;
+      this.scannedFiles.add(file);
+      if ((++this.scanned & 63) === 0) await this.onYield();
+      const text = this.ctx.scanFile ? this.ctx.scanFile(file) : this.ctx.readFile(file);
+      if (!text) continue;
+      this.scanFileForIndex(file, text);
       const typed = text.includes('TYPED_TEST');
-      if (typed) this.typedFiles.push(file);
       if (!typed && !text.includes('template')) continue;
       const types = new Set([...cppTypeNamesDeclared(text)].map(detached));
       if (typed) types.add('TypeParam');
       declared.set(file, types);
     }
-    aliases?.finish();
     return declared;
+  }
+
+  /**
+   * Stage 2: only when failed template refs actually exist, finish indexing
+   * any remaining non-`.c` headers for template instantiations and namespace aliases.
+   */
+  async finishScan(): Promise<void> {
+    for (const file of this.ctx.getAllFiles()) {
+      if (!CPP_FILE.test(file) || this.scannedFiles.has(file)) continue;
+      this.scannedFiles.add(file);
+      if ((++this.scanned & 63) === 0) await this.onYield();
+      const text = this.ctx.scanFile ? this.ctx.scanFile(file) : this.ctx.readFile(file);
+      if (!text) continue;
+      this.scanFileForIndex(file, text);
+    }
+    this.aliasesWalk?.finish();
   }
 
   private lines(file: string): readonly string[] {
@@ -1097,7 +1135,7 @@ export async function cppTemplateArgumentEdges(
   onYield: MaybeYield,
 ): Promise<Edge[]> {
   const reader = new TemplateInstantiations(queries, ctx, onYield);
-  const declared = await reader.read();
+  const declared = await reader.readDeclared();
   if (declared.size === 0) return [];
   const refs: UnresolvedRef[] = [];
   for (const ref of queries.iterateFailedCppTypeReferences([...declared.keys()])) {
@@ -1106,6 +1144,8 @@ export async function cppTemplateArgumentEdges(
       refs.push(ref as UnresolvedRef);
     }
   }
+  if (refs.length === 0) return [];
+  await reader.finishScan();
   refs.sort(position);
   const groups = new Map<string, { slot: Slot; refs: Array<{ ref: UnresolvedRef; through: Through }> }>();
   let scanned = 0;

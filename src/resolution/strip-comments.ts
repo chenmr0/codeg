@@ -233,53 +233,60 @@ function stripRuby(src: string): string {
   return out.text();
 }
 
-// ---------- C-style (JS/TS/Java/C#/Swift) ----------
+// ---------- C-style (JS/TS/Java/C#/Swift/C/C++) ----------
+
+const CSTYLE_JUMP_ALL = /\/[/*]|["'`]/g;
+const CSTYLE_JUMP_NO_SINGLE = /\/[/*]|["`]/g;
 
 function stripCStyle(src: string, allowSingleQuoteStrings: boolean): string {
+  if (!src.includes('//') && !src.includes('/*')) return src;
   const out = new BlankedText(src);
-  let i = 0;
   const n = src.length;
+  const jump = allowSingleQuoteStrings ? CSTYLE_JUMP_ALL : CSTYLE_JUMP_NO_SINGLE;
+  jump.lastIndex = 0;
 
-  while (i < n) {
-    const c = src[i]!;
-    const c2 = src[i + 1] ?? '';
+  let m: RegExpExecArray | null;
+  while ((m = jump.exec(src))) {
+    let i = m.index;
+    const tok = m[0]!;
 
     // Block comment
-    if (c === '/' && c2 === '*') {
+    if (tok === '/*') {
       const start = i;
-      i += 2;
-      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i++;
-      if (i < n) i += 2;
-      out.blank(start, i);
+      const close = src.indexOf('*/', i + 2);
+      const end = close >= 0 ? close + 2 : n;
+      out.blank(start, end);
+      jump.lastIndex = end;
       continue;
     }
 
     // Line comment
-    if (c === '/' && c2 === '/') {
+    if (tok === '//') {
       const start = i;
-      while (i < n && src[i] !== '\n') i++;
-      out.blank(start, i);
+      const nl = src.indexOf('\n', i + 2);
+      const end = nl >= 0 ? nl : n;
+      out.blank(start, end);
+      jump.lastIndex = end;
       continue;
     }
 
-    // String literals
-    if (c === '"' || (allowSingleQuoteStrings && c === "'") || c === '`') {
-      const quote = c;
-      i++;
-      while (i < n && src[i] !== quote) {
-        if (src[i] === '\\' && i + 1 < n) {
-          i += 2;
-          continue;
-        }
-        // Template literal can span lines; regular strings break on newline (treat as unterminated)
-        if (quote !== '`' && src[i] === '\n') break;
-        i++;
-      }
-      if (i < n && src[i] === quote) i++;
-      continue;
-    }
-
+    // String literals (", `, or ' when allowSingleQuoteStrings)
+    const quoteCode = tok.charCodeAt(0);
     i++;
+    while (i < n) {
+      const ch = src.charCodeAt(i);
+      if (ch === 92 /* \ */ && i + 1 < n) {
+        i += 2;
+        continue;
+      }
+      if (ch === quoteCode) {
+        i++;
+        break;
+      }
+      if (quoteCode !== 96 /* ` */ && ch === 10 /* \n */) break;
+      i++;
+    }
+    jump.lastIndex = i;
   }
 
   return out.text();

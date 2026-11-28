@@ -2183,7 +2183,11 @@ export class QueryBuilder {
    * every pass has run. The source/target uniqueness matches the synthesizer's
    * historical first-pass-wins deduplication.
    */
+  private stageSynthBatchStmt: SqliteStatement | null = null;
+  private static readonly STAGE_SYNTH_CHUNK = 140; // 980 bind params < SQLite's 999 limit
+
   beginSynthesisEdgeStaging(): void {
+    this.stageSynthBatchStmt = null;
     // Prefer a temp file over SQLite's process heap for graph-sized staging.
     // Builds compiled with a fixed temp-store policy may ignore this pragma.
     try { this.db.pragma('temp_store = FILE'); } catch { /* best effort */ }
@@ -2206,49 +2210,78 @@ export class QueryBuilder {
   /** Stage one bounded synthesis chunk; returns newly accepted edge count. */
   stageSynthesisEdges(edges: Edge[]): number {
     if (edges.length === 0) return 0;
-    const stmt = this.db.prepare(`
-      INSERT OR IGNORE INTO _codegraph_synthesis_edges
-        (source, target, kind, metadata, line, col, provenance)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
+    const CHUNK = QueryBuilder.STAGE_SYNTH_CHUNK;
+    if (!this.stageSynthBatchStmt) {
+      const placeholders = Array.from({ length: CHUNK }, () => '(?,?,?,?,?,?,?)').join(',');
+      this.stageSynthBatchStmt = this.db.prepare(
+        `INSERT OR IGNORE INTO _codegraph_synthesis_edges (source, target, kind, metadata, line, col, provenance) VALUES ${placeholders}`
+      );
+    }
+    const fullStmt = this.stageSynthBatchStmt;
+    const params = new Array<string | number | null>(CHUNK * 7);
     return this.db.transaction(() => {
       let changed = 0;
-      for (const edge of edges) {
-        changed += stmt.run(
-          edge.source,
-          edge.target,
-          edge.kind,
-          edge.metadata ? JSON.stringify(edge.metadata) : null,
-          edge.line ?? null,
-          edge.column ?? null,
-          edge.provenance ?? null
-        ).changes;
+      let i = 0;
+      for (; i + CHUNK <= edges.length; i += CHUNK) {
+        for (let j = 0; j < CHUNK; j++) {
+          const edge = edges[i + j]!;
+          const base = j * 7;
+          params[base] = edge.source;
+          params[base + 1] = edge.target;
+          params[base + 2] = edge.kind;
+          params[base + 3] = edge.metadata ? JSON.stringify(edge.metadata) : null;
+          params[base + 4] = edge.line ?? null;
+          params[base + 5] = edge.column ?? null;
+          params[base + 6] = edge.provenance ?? null;
+        }
+        changed += fullStmt.run(...params).changes;
+      }
+      const rem = edges.length - i;
+      if (rem > 0) {
+        const tailPlaceholders = Array.from({ length: rem }, () => '(?,?,?,?,?,?,?)').join(',');
+        const tailParams = new Array<string | number | null>(rem * 7);
+        for (let j = 0; j < rem; j++) {
+          const edge = edges[i + j]!;
+          const base = j * 7;
+          tailParams[base] = edge.source;
+          tailParams[base + 1] = edge.target;
+          tailParams[base + 2] = edge.kind;
+          tailParams[base + 3] = edge.metadata ? JSON.stringify(edge.metadata) : null;
+          tailParams[base + 4] = edge.line ?? null;
+          tailParams[base + 5] = edge.column ?? null;
+          tailParams[base + 6] = edge.provenance ?? null;
+        }
+        changed += this.db
+          .prepare(
+            `INSERT OR IGNORE INTO _codegraph_synthesis_edges (source, target, kind, metadata, line, col, provenance) VALUES ${tailPlaceholders}`
+          )
+          .run(...tailParams).changes;
       }
       return changed;
     })();
   }
 
-  /** Flush staged synthesis edges to the graph in bounded batches. */
-  flushSynthesisEdgeStaging(batchSize: number = 1_000): number {
-    const total = (
-      this.db.prepare('SELECT COUNT(*) AS count FROM _codegraph_synthesis_edges').get() as {
-        count: number;
+  /** Flush staged synthesis edges to the graph in bounded in-SQLite batches. */
+  flushSynthesisEdgeStaging(batchSize: number = 10_000): number {
+    this.stageSynthBatchStmt = null;
+    const stats = this.db
+      .prepare('SELECT COUNT(*) AS count, COALESCE(MAX(seq), 0) AS maxSeq FROM _codegraph_synthesis_edges')
+      .get() as { count: number; maxSeq: number };
+    const total = stats.count;
+    if (total > 0) {
+      const step = Math.max(1, Math.floor(batchSize));
+      const flushStmt = this.db.prepare(`
+        INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance)
+        SELECT s.source, s.target, s.kind, s.metadata, s.line, s.col, s.provenance
+        FROM _codegraph_synthesis_edges s
+        WHERE s.seq > ? AND s.seq <= ?
+          AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.source)
+          AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.target)
+        ORDER BY s.seq
+      `);
+      for (let lo = 0; lo < stats.maxSeq; lo += step) {
+        flushStmt.run(lo, lo + step);
       }
-    ).count;
-    let afterSeq = 0;
-    while (true) {
-      const rows = this.db
-        .prepare(`
-          SELECT seq AS id, source, target, kind, metadata, line, col, provenance
-          FROM _codegraph_synthesis_edges
-          WHERE seq > ?
-          ORDER BY seq
-          LIMIT ?
-        `)
-        .all(afterSeq, batchSize) as EdgeRow[];
-      if (rows.length === 0) break;
-      this.insertEdges(rows.map(rowToEdge));
-      afterSeq = rows[rows.length - 1]!.id;
     }
     this.db.exec('DROP TABLE IF EXISTS _codegraph_synthesis_edges');
     try { this.db.pragma('temp_store = MEMORY'); } catch { /* best effort */ }
@@ -2257,6 +2290,7 @@ export class QueryBuilder {
 
   /** Remove an abandoned staging area after a normal exception. */
   discardSynthesisEdgeStaging(): void {
+    this.stageSynthBatchStmt = null;
     this.db.exec('DROP TABLE IF EXISTS _codegraph_synthesis_edges');
     // configureConnection() normally keeps transient query work in memory.
     // Restore that connection policy after the graph-sized staging table is
@@ -3514,6 +3548,76 @@ WHERE e.kind = 'imports'
   }
 
   /**
+   * Indexed file paths for one language (uses `idx_files_language`).
+   */
+  getFilePathsByLanguage(language: Language): string[] {
+    const rows = this.db
+      .prepare('SELECT path FROM files WHERE language = ?')
+      .all(language) as Array<{ path: string }>;
+    return rows.map((row) => row.path);
+  }
+
+  /**
+   * Narrow projection for C/C++ decl-def synthesis — avoids hydrating large
+   * docstring/signature/decorators columns across hundreds of thousands of nodes.
+   */
+  *iterateDeclDefNodes(
+    kind: NodeKind,
+    languages: readonly Language[]
+  ): IterableIterator<{ id: string; name: string; filePath: string; startLine: number; isDeclaration: boolean }> {
+    if (languages.length === 0) return;
+    const placeholders = languages.map(() => '?').join(',');
+    const stmt = this.db.prepare(
+      `SELECT id, name, file_path, start_line, is_declaration
+       FROM nodes
+       WHERE kind = ? AND language IN (${placeholders}) AND name != ''`
+    );
+    for (const row of stmt.iterate(kind, ...languages) as IterableIterator<{
+      id: string;
+      name: string;
+      file_path: string;
+      start_line: number;
+      is_declaration: number;
+    }>) {
+      yield {
+        id: row.id,
+        name: row.name,
+        filePath: row.file_path,
+        startLine: row.start_line,
+        isDeclaration: row.is_declaration === 1,
+      };
+    }
+  }
+
+  /**
+   * Narrow projection for struct/class definitions (cFnPtr Stage B).
+   */
+  *iterateStructBounds(
+    languages: readonly Language[]
+  ): IterableIterator<{ name: string; filePath: string; startLine: number; endLine: number }> {
+    if (languages.length === 0) return;
+    const placeholders = languages.map(() => '?').join(',');
+    const stmt = this.db.prepare(
+      `SELECT name, file_path, start_line, end_line
+       FROM nodes
+       WHERE kind IN ('struct', 'class') AND is_declaration = 0 AND language IN (${placeholders})`
+    );
+    for (const row of stmt.iterate(...languages) as IterableIterator<{
+      name: string;
+      file_path: string;
+      start_line: number;
+      end_line: number;
+    }>) {
+      yield {
+        name: row.name,
+        filePath: row.file_path,
+        startLine: row.start_line,
+        endLine: row.end_line,
+      };
+    }
+  }
+
+  /**
    * Lightweight indexed file count (avoids full-table GROUP BY in getStats).
    */
   getFileCount(): number {
@@ -3690,23 +3794,47 @@ WHERE e.kind = 'imports'
     return this.db.prepare('SELECT 1 FROM main.name_segment_vocab LIMIT 1').get() === undefined;
   }
 
-  private insertPersistentNameSegments(names: Iterable<string>): number {
-    const insertRows = (batch: Array<[string, string]>): void => {
+  private createVocabBatchInserter(): (batch: Array<[string, string]>) => void {
+    const CHUNK = 450; // 900 bind params < SQLite's 999 limit
+    const fullPlaceholders = Array.from({ length: CHUNK }, () => '(?,?)').join(',');
+    const fullStmt = this.db.prepare(
+      `INSERT OR IGNORE INTO main.name_segment_vocab (segment, name) VALUES ${fullPlaceholders}`
+    );
+    const params = new Array<string>(CHUNK * 2);
+    return (batch: Array<[string, string]>): void => {
       if (batch.length === 0) return;
-      const CHUNK = 450; // 900 bind params < SQLite's 999 limit
-      for (let i = 0; i < batch.length; i += CHUNK) {
-        const slice = batch.slice(i, i + CHUNK);
-        const placeholders = slice.map(() => '(?,?)').join(',');
-        const params: string[] = [];
-        for (const [seg, name] of slice) {
-          params.push(seg, name);
+      // Sorting by PRIMARY KEY (segment, name) turns random WITHOUT ROWID
+      // B-tree insertions into sequential clustered-index appends.
+      if (batch.length > 64) {
+        batch.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+      }
+      let i = 0;
+      for (; i + CHUNK <= batch.length; i += CHUNK) {
+        for (let j = 0; j < CHUNK; j++) {
+          const pair = batch[i + j]!;
+          params[j * 2] = pair[0];
+          params[j * 2 + 1] = pair[1];
+        }
+        fullStmt.run(...params);
+      }
+      const rem = batch.length - i;
+      if (rem > 0) {
+        const tailPlaceholders = Array.from({ length: rem }, () => '(?,?)').join(',');
+        const tailParams = new Array<string>(rem * 2);
+        for (let j = 0; j < rem; j++) {
+          const pair = batch[i + j]!;
+          tailParams[j * 2] = pair[0];
+          tailParams[j * 2 + 1] = pair[1];
         }
         this.db
-          .prepare(`INSERT OR IGNORE INTO main.name_segment_vocab (segment, name) VALUES ${placeholders}`)
-          .run(...params);
+          .prepare(`INSERT OR IGNORE INTO main.name_segment_vocab (segment, name) VALUES ${tailPlaceholders}`)
+          .run(...tailParams);
       }
     };
+  }
 
+  private insertPersistentNameSegments(names: Iterable<string>): number {
+    const insertRows = this.createVocabBatchInserter();
     const rows: Array<[string, string]> = [];
     let totalPairs = 0;
     const seenNames = new Set<string>();
@@ -3716,7 +3844,7 @@ WHERE e.kind = 'imports'
       for (const seg of splitIdentifierSegments(name)) {
         rows.push([seg, name]);
         totalPairs++;
-        if (rows.length >= 4500) {
+        if (rows.length >= 45_000) {
           insertRows(rows);
           rows.length = 0;
         }
@@ -3731,7 +3859,7 @@ WHERE e.kind = 'imports'
    * Uses keyset pagination over `idx_nodes_name` (BINARY collation) so no
    * temporary DISTINCT/ORDER BY B-tree is needed and NUL/encoding are preserved.
    */
-  rebuildNameSegmentVocab(pageSize = 4000): number {
+  rebuildNameSegmentVocab(pageSize = 20_000): number {
     if (!this.hasPersistentNameSegmentVocab()) return 0;
     const firstStmt = this.db.prepare(
       "SELECT CAST(name AS BLOB) AS name_bytes FROM (SELECT DISTINCT name COLLATE BINARY AS name FROM nodes WHERE kind NOT IN ('file', 'import') ORDER BY name COLLATE BINARY LIMIT ?)"
@@ -3745,6 +3873,8 @@ WHERE e.kind = 'imports'
     let totalPairs = 0;
     this.db.transaction(() => {
       this.db.exec('DELETE FROM main.name_segment_vocab');
+      const insertRows = this.createVocabBatchInserter();
+      const rows: Array<[string, string]> = [];
       let after: string | undefined;
       for (;;) {
         const rawRows = (after === undefined
@@ -3756,9 +3886,20 @@ WHERE e.kind = 'imports'
         if (next === after) {
           throw new Error('Name segment vocabulary cursor did not advance');
         }
-        totalPairs += this.insertPersistentNameSegments(pageNames);
+        for (const name of pageNames) {
+          if (!name) continue;
+          for (const seg of splitIdentifierSegments(name)) {
+            rows.push([seg, name]);
+            totalPairs++;
+            if (rows.length >= 45_000) {
+              insertRows(rows);
+              rows.length = 0;
+            }
+          }
+        }
         after = next;
       }
+      if (rows.length > 0) insertRows(rows);
     })();
     return totalPairs;
   }

@@ -43,7 +43,8 @@ const REGISTRAR_NAME = /^(on[A-Z]\w*|subscribe|addListener|addEventListener|regi
 const DISPATCHER_NAME = /(emit|trigger|notify|dispatch|fire|publish|flush)/i;
 const MAX_CALLBACKS_PER_CHANNEL = 40;
 const EVENT_FANOUT_CAP = 6; // skip events with more handlers/dispatchers than this (too generic without type info)
-const SYNTH_EDGE_CHUNK_SIZE = 1_000;
+const SYNTH_EDGE_CHUNK_SIZE = 4_000;
+const SYNTH_FLUSH_BATCH_SIZE = 10_000;
 const MIB = 1024 * 1024;
 
 export interface SynthesisAdmissionOptions {
@@ -758,8 +759,9 @@ function* cDeclDefEdges(
 ): IterableIterator<Edge> {
   const seen = new Set<string>();
 
+  type DeclDefNode = { id: string; name: string; filePath: string; startLine: number; isDeclaration?: boolean };
   // Group c function nodes by name (bare name, no '::').
-  const funcsByName = new Map<string, Node[]>();
+  const funcsByName = new Map<string, DeclDefNode[]>();
   if (scopedNames) {
     for (const name of scopedNames) {
       const nodes = queries
@@ -768,8 +770,15 @@ function* cDeclDefEdges(
       if (nodes.length > 0) funcsByName.set(name, nodes);
     }
   } else {
-    for (const f of queries.iterateNodesByKind('function')) {
-      if (f.language !== 'c' || !f.name) continue;
+    const iter: Iterable<DeclDefNode> = typeof queries.iterateDeclDefNodes === 'function'
+      ? queries.iterateDeclDefNodes('function', ['c'])
+      : (function* () {
+          for (const f of queries.iterateNodesByKind('function')) {
+            if (f.language === 'c' && f.name) yield f;
+          }
+        })();
+    for (const f of iter) {
+      if (f.isDeclaration === true && !f.filePath.endsWith('.h')) continue;
       const arr = funcsByName.get(f.name);
       if (arr) arr.push(f);
       else funcsByName.set(f.name, [f]);
@@ -842,9 +851,10 @@ function* cCppVarDeclDefEdges(
     return HEADER_EXTS.some((ext) => lower.endsWith(ext));
   };
 
+  type DeclDefNode = { id: string; name: string; filePath: string; startLine: number; isDeclaration?: boolean };
   for (const kind of ['variable', 'constant'] as const) {
     // Group variable/constant nodes by bare name.
-    const byName = new Map<string, Node[]>();
+    const byName = new Map<string, DeclDefNode[]>();
     const names = scopedNames?.get(kind);
     if (scopedNames) {
       for (const name of names ?? []) {
@@ -858,8 +868,15 @@ function* cCppVarDeclDefEdges(
         if (nodes.length > 0) byName.set(name, nodes);
       }
     } else {
-      for (const n of queries.iterateNodesByKind(kind)) {
-        if ((n.language !== 'c' && n.language !== 'cpp') || !n.name) continue;
+      const iter: Iterable<DeclDefNode> = typeof queries.iterateDeclDefNodes === 'function'
+        ? queries.iterateDeclDefNodes(kind, ['c', 'cpp'])
+        : (function* () {
+            for (const n of queries.iterateNodesByKind(kind)) {
+              if ((n.language === 'c' || n.language === 'cpp') && n.name) yield n;
+            }
+          })();
+      for (const n of iter) {
+        if (n.isDeclaration === true && !isHeader(n.filePath)) continue;
         const arr = byName.get(n.name);
         if (arr) arr.push(n);
         else byName.set(n.name, [n]);
@@ -2313,14 +2330,30 @@ export async function synthesizeCallbackEdges(
     run: () => Iterable<Edge> | Promise<Iterable<Edge>>;
   }
   const passes: SynthPass[] = [
-    { name: 'fieldEdges', enabled: true, run: () => fieldChannelEdges(queries, ctx) },
+    {
+      name: 'fieldEdges',
+      // Matches `this.<field>.add/push/set/forEach` / `of this.<field>` — OOP syntax absent in C/C++.
+      enabled: has(
+        'typescript', 'javascript', 'tsx', 'jsx', 'vue', 'svelte',
+        'java', 'csharp', 'kotlin', 'dart', 'swift', 'php'
+      ),
+      run: () => fieldChannelEdges(queries, ctx),
+    },
     {
       name: 'closureCollEdges',
       // Its dispatcher regexes are Swift/Kotlin trailing-closure syntax.
       enabled: has('swift', 'kotlin'),
       run: () => closureCollectionEdges(queries, ctx),
     },
-    { name: 'emitterEdges', enabled: true, run: () => eventEmitterEdges(ctx) },
+    {
+      name: 'emitterEdges',
+      // String-keyed `.on('e', fn)` / `.emit('e')` channels — not a C/C++ idiom.
+      enabled: has(
+        'typescript', 'javascript', 'tsx', 'jsx', 'vue', 'svelte',
+        'python', 'ruby', 'java', 'csharp', 'kotlin', 'dart', 'swift', 'php', 'go', 'rust'
+      ),
+      run: () => eventEmitterEdges(ctx),
+    },
     // Java/Litho-style source can satisfy the setState/render predicates too.
     { name: 'renderEdges', enabled: true, run: () => reactRenderEdges(queries, ctx) },
     { name: 'jsxEdges', enabled: has(...JSX_PARENT_LANGUAGES), run: () => reactJsxChildEdges(ctx) },
@@ -2396,7 +2429,11 @@ export async function synthesizeCallbackEdges(
         break;
       }
     }
-    queries.flushSynthesisEdgeStaging(SYNTH_EDGE_CHUNK_SIZE);
+    const flushStartedAt = Date.now();
+    queries.flushSynthesisEdgeStaging(SYNTH_FLUSH_BATCH_SIZE);
+    if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+      console.error(`[synth-timing] flushStaging: ${Date.now() - flushStartedAt}ms`);
+    }
   } finally {
     // Idempotent after a successful flush; cleans up a partially staged run on
     // any normal exception so the next index starts from a known state.

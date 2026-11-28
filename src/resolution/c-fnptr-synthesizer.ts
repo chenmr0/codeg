@@ -195,7 +195,7 @@ function substituteMacro(def: MacroDef, args: string[]): string {
 }
 
 function expandMacroCalls(text: string, env: Map<string, MacroDef>): string {
-  if (env.size === 0) return text;
+  if (env.size === 0 || !text.includes('(')) return text;
   let out = text;
   for (let pass = 0; pass < 6; pass++) {
     let changed = false;
@@ -588,7 +588,7 @@ export async function cFnPointerDispatchEdges(
     }
     if (s.includes('#define') || s.includes('# define')) {
       filesWithDefines.add(file);
-      const joined = s.replace(/\\\r?\n/g, ' ');
+      const joined = s.includes('\\\n') || s.includes('\\\r\n') ? s.replace(/\\\r?\n/g, ' ') : s;
       OBJ_ALIAS_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = OBJ_ALIAS_RE.exec(joined))) aliasNames.add(intern(m[1]!));
@@ -717,26 +717,34 @@ export async function cFnPointerDispatchEdges(
     return ok;
   };
 
-  for (const kind of ['struct', 'class'] as const) {
-    for (const st of queries.iterateNodesByKind(kind)) {
-      if ((++scannedFiles & 255) === 0) await yieldEventLoop();
-      if (st.isDeclaration || !C_CPP_EXT.test(st.filePath)) continue;
-      if (!fileMayHaveFnPtrField(st.filePath)) continue;
-      const lines = linesOfFile(st.filePath);
-      if (!lines) continue;
-      const body = sliceLinesPre(lines, st.startLine, st.endLine);
-      if (
-        !(body.includes('*') && body.includes('(') && FNPTR_DECL_RE.test(body)) &&
-        !hasFnTypedefToken(body)
-      ) {
-        continue;
-      }
-      const open = body.indexOf('{');
-      const close = open >= 0 ? matchBrace(body, open) : -1;
-      if (open < 0 || close < 0) continue;
-      const fields = classifyFields(parseStructFieldsRaw(body.slice(open + 1, close)));
-      if (fields.some((f) => f.isFnPtr)) registerStructLayout(st.name, fields);
+  const structBounds: Iterable<{ name: string; filePath: string; startLine: number; endLine: number }> =
+    typeof queries.iterateStructBounds === 'function'
+      ? queries.iterateStructBounds(['c', 'cpp'])
+      : (function* () {
+          for (const kind of ['struct', 'class'] as const) {
+            for (const st of queries.iterateNodesByKind(kind)) {
+              if (!st.isDeclaration) yield st;
+            }
+          }
+        })();
+  for (const st of structBounds) {
+    if ((++scannedFiles & 255) === 0) await yieldEventLoop();
+    if (!C_CPP_EXT.test(st.filePath)) continue;
+    if (!fileMayHaveFnPtrField(st.filePath)) continue;
+    const lines = linesOfFile(st.filePath);
+    if (!lines) continue;
+    const body = sliceLinesPre(lines, st.startLine, st.endLine);
+    if (
+      !(body.includes('*') && body.includes('(') && FNPTR_DECL_RE.test(body)) &&
+      !hasFnTypedefToken(body)
+    ) {
+      continue;
     }
+    const open = body.indexOf('{');
+    const close = open >= 0 ? matchBrace(body, open) : -1;
+    if (open < 0 || close < 0) continue;
+    const fields = classifyFields(parseStructFieldsRaw(body.slice(open + 1, close)));
+    if (fields.some((f) => f.isFnPtr)) registerStructLayout(st.name, fields);
   }
   fileMayHaveFnPtrFieldCache.clear();
   filesWithInlineFnPtrDecl.clear();
@@ -788,11 +796,14 @@ export async function cFnPointerDispatchEdges(
     struct: string,
     valueBody: string,
     file: string,
-    env?: Map<string, MacroDef>,
+    getEnv?: () => Map<string, MacroDef>,
   ): void => {
     const layout = structLayout.get(struct);
     if (!layout) return;
-    if (env && env.size) valueBody = expandMacroCalls(valueBody, env);
+    if (getEnv && valueBody.includes('(')) {
+      const env = getEnv();
+      if (env.size) valueBody = expandMacroCalls(valueBody, env);
+    }
     valueBody = valueBody.trim();
     if (valueBody.startsWith('{')) {
       const e = matchBrace(valueBody, 0);
@@ -828,9 +839,12 @@ export async function cFnPointerDispatchEdges(
     name: string,
     body: string,
     file: string,
-    env?: Map<string, MacroDef>,
+    getEnv?: () => Map<string, MacroDef>,
   ): void => {
-    if (env && env.size) body = expandMacroCalls(body, env);
+    if (getEnv && body.includes('(')) {
+      const env = getEnv();
+      if (env.size) body = expandMacroCalls(body, env);
+    }
     for (const rawItem of splitTopLevel(body, ',')) {
       let item = rawItem.trim();
       if (!item) continue;
@@ -894,27 +908,37 @@ export async function cFnPointerDispatchEdges(
     return arr;
   };
 
-  const buildEnv = (
+  const buildDefined = (
+    file: string,
+    depth: number,
+    seen: Set<string>,
+    def: Set<string>,
+  ): void => {
+    if (depth < 0 || seen.has(file)) return;
+    seen.add(file);
+    for (const n of fileDefinedNames(file)) def.add(n);
+    for (const inc of localIncludesOf(file)) buildDefined(inc, depth - 1, seen, def);
+  };
+
+  const buildMacros = (
     file: string,
     depth: number,
     seen: Set<string>,
     fn: Map<string, MacroDef>,
     obj: Map<string, string>,
-    def: Set<string>,
   ): void => {
     if (depth < 0 || seen.has(file)) return;
     seen.add(file);
     for (const [k, v] of fileFnMacros(file)) if (!fn.has(k)) fn.set(k, v);
     for (const [k, v] of fileObjMacros(file)) if (!obj.has(k)) obj.set(k, v);
-    for (const n of fileDefinedNames(file)) def.add(n);
-    for (const inc of localIncludesOf(file)) buildEnv(inc, depth - 1, seen, fn, obj, def);
+    for (const inc of localIncludesOf(file)) buildMacros(inc, depth - 1, seen, fn, obj);
   };
 
   interface Unit {
     text: string;
     file: string;
-    env: Map<string, MacroDef>;
-    objEnv: Map<string, string>;
+    getEnv: () => Map<string, MacroDef>;
+    getObjEnv: () => Map<string, string>;
   }
   const indexedSet = new Set(files);
   const seenInclude = new Set<string>();
@@ -925,20 +949,20 @@ export async function cFnPointerDispatchEdges(
     body: string,
     isArray: boolean,
     file: string,
-    env: Map<string, MacroDef>,
+    getEnv: () => Map<string, MacroDef>,
   ): void => {
     if (isArray) {
       for (const el of splitTopLevel(body, ',')) {
         const t = el.trim();
         if (t.startsWith('{')) {
           const e = matchBrace(t, 0);
-          if (e > 0) registerStructValue(struct, t.slice(1, e), file, env);
+          if (e > 0) registerStructValue(struct, t.slice(1, e), file, getEnv);
         } else if (t) {
-          registerStructValue(struct, t, file, env);
+          registerStructValue(struct, t, file, getEnv);
         }
       }
     } else {
-      registerStructValue(struct, body, file, env);
+      registerStructValue(struct, body, file, getEnv);
     }
   };
 
@@ -964,7 +988,7 @@ export async function cFnPointerDispatchEdges(
         const aOpen = sClose + 1 + after.indexOf('{', vm[0].length - 1);
         const aClose = matchBrace(s, aOpen);
         if (aClose > 0) {
-          processInit(tag, s.slice(aOpen + 1, aClose), !!vm[2], unit.file, unit.env);
+          processInit(tag, s.slice(aOpen + 1, aClose), !!vm[2], unit.file, unit.getEnv);
           INLINE_STRUCT_RE.lastIndex = aClose;
         }
       }
@@ -980,12 +1004,14 @@ export async function cFnPointerDispatchEdges(
       const im = INIT_HDR_RE.exec(hdr);
       if (im) {
         let struct = im[1]!;
-        if (!structLayout.has(struct)) struct = resolveTypeName(struct, unit.objEnv);
+        if (!structLayout.has(struct) && aliasNames.has(struct)) {
+          struct = resolveTypeName(struct, unit.getObjEnv());
+        }
         if (structLayout.has(struct)) {
           const close = matchBrace(s, open);
           if (close >= 0) {
             globalVarType.set(im[2]!, struct);
-            processInit(struct, s.slice(open + 1, close), !!im[3], unit.file, unit.env);
+            processInit(struct, s.slice(open + 1, close), !!im[3], unit.file, unit.getEnv);
             EQ_BRACE_RE.lastIndex = close + 1;
             continue;
           }
@@ -998,7 +1024,7 @@ export async function cFnPointerDispatchEdges(
         if ((fnTypeTypedefs.has(elemType) && hasStar) || fnPtrTypedefs.has(elemType)) {
           const close = matchBrace(s, open);
           if (close >= 0) {
-            registerArrayValue(am[3]!, s.slice(open + 1, close), unit.file, unit.env);
+            registerArrayValue(am[3]!, s.slice(open + 1, close), unit.file, unit.getEnv);
             EQ_BRACE_RE.lastIndex = close + 1;
           }
         }
@@ -1049,13 +1075,29 @@ export async function cFnPointerDispatchEdges(
       }
     }
     if (!survives && !relevantIncludes) continue;
-    const env = new Map<string, MacroDef>();
-    const objEnv = new Map<string, string>();
-    const defined = new Set<string>();
-    buildEnv(file, 2, new Set(), env, objEnv, defined);
+    let env: Map<string, MacroDef> | null = null;
+    let objEnv: Map<string, string> | null = null;
+    let defined: Set<string> | null = null;
+    const ensureMacros = (): { env: Map<string, MacroDef>; objEnv: Map<string, string> } => {
+      if (!env || !objEnv) {
+        env = new Map<string, MacroDef>();
+        objEnv = new Map<string, string>();
+        buildMacros(file, 2, new Set(), env, objEnv);
+      }
+      return { env, objEnv };
+    };
+    const ensureDefined = (): Set<string> => {
+      if (!defined) {
+        defined = new Set<string>();
+        buildDefined(file, 2, new Set(), defined);
+      }
+      return defined;
+    };
+    const getEnv = (): Map<string, MacroDef> => ensureMacros().env;
+    const getObjEnv = (): Map<string, string> => ensureMacros().objEnv;
     if (survives) {
       const s = src(file, false);
-      if (s) processUnit({ text: s, file, env, objEnv });
+      if (s) processUnit({ text: s, file, getEnv, getObjEnv });
     }
     if (relevantIncludes) {
       for (const target of relevantIncludes) {
@@ -1063,13 +1105,14 @@ export async function cFnPointerDispatchEdges(
         if (!isIndexedTarget && seenInclude.has(`${file}>${target}`)) continue;
         const incSrc = src(target);
         if (!incSrc) continue;
+        const defSet = ensureDefined();
         if (isIndexedTarget) {
           const tested = condTestedMacrosOf(target, incSrc);
           if (tested.length === 0) continue;
           const ownDef = fileDefinedNames(target);
           const activeExternal: string[] = [];
           for (const mName of tested) {
-            if (defined.has(mName) && !ownDef.has(mName)) activeExternal.push(mName);
+            if (defSet.has(mName) && !ownDef.has(mName)) activeExternal.push(mName);
           }
           if (activeExternal.length === 0) continue;
           const dedupeKey = `${target}\0${activeExternal.join('\0')}`;
@@ -1078,12 +1121,29 @@ export async function cFnPointerDispatchEdges(
         } else {
           seenInclude.add(`${file}>${target}`);
         }
-        const text = evalConditionals(incSrc, defined);
+        const text = evalConditionals(incSrc, defSet);
         const addedFn = parseFunctionMacros(text);
-        const incEnv = addedFn.size > 0 ? new Map([...env, ...addedFn]) : env;
         const addedObj = parseObjectMacros(text);
-        const incObjEnv = addedObj.size > 0 ? new Map([...objEnv, ...addedObj]) : objEnv;
-        processUnit({ text, file: target, env: incEnv, objEnv: incObjEnv });
+        let incEnvCache: Map<string, MacroDef> | null = null;
+        let incObjEnvCache: Map<string, string> | null = null;
+        processUnit({
+          text,
+          file: target,
+          getEnv: () => {
+            if (!incEnvCache) {
+              const base = getEnv();
+              incEnvCache = addedFn.size > 0 ? new Map([...base, ...addedFn]) : base;
+            }
+            return incEnvCache;
+          },
+          getObjEnv: () => {
+            if (!incObjEnvCache) {
+              const base = getObjEnv();
+              incObjEnvCache = addedObj.size > 0 ? new Map([...base, ...addedObj]) : base;
+            }
+            return incObjEnvCache;
+          },
+        });
       }
     }
   }

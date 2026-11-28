@@ -131,4 +131,25 @@ real = 1
     const out = stripCommentsForRegex(src, 'python');
     expect(out.length).toBe(src.length);
   });
+
+  it('c/cpp: fast-path without comments and preserves escaped-quote strings + offsets', () => {
+    const plain = 'int add(int a, int b) { return a + b; }\n';
+    expect(stripCommentsForRegex(plain, 'c')).toBe(plain);
+
+    const tricky = [
+      'const char *a = "escaped \\" // not a comment /* still string */"; // real line comment',
+      '/* multi-line',
+      '   block comment with "quote" */',
+      'const char *b = "unterminated string',
+      'int real_after = 1; /* unterminated block',
+    ].join('\n');
+    const out = stripCommentsForRegex(tricky, 'c');
+    expect(out.length).toBe(tricky.length);
+    expect(out.split('\n').length).toBe(tricky.split('\n').length);
+    expect(out).toContain('not a comment /* still string */');
+    expect(out).not.toContain('real line comment');
+    expect(out).not.toContain('multi-line');
+    expect(out).toContain('int real_after = 1;');
+    expect(out).not.toContain('unterminated block');
+  });
 });
