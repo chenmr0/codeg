@@ -375,6 +375,7 @@ export class QueryBuilder {
     this.batchStmts.clear();
     this.edgeQueryStmts.clear();
     this.scopedRefStmts.clear();
+    this.stageSynthBatchStmt = null;
   }
 
   /** Independent consumers must not lose invalidation when a node lookup probes first. */
@@ -2264,32 +2265,131 @@ export class QueryBuilder {
     })();
   }
 
-  /** Flush staged synthesis edges to the graph in (source, target) index order. */
-  flushSynthesisEdgeStaging(_batchSize: number = 10_000): number {
+  private prepareSynthesisStagingSliceOps() {
+    const firstBoundStmt = this.db.prepare(`
+      SELECT source, target FROM (
+        SELECT source, target FROM _codegraph_synthesis_edges
+        ORDER BY source, target LIMIT ?
+      ) ORDER BY source DESC, target DESC LIMIT 1
+    `);
+    const nextBoundStmt = this.db.prepare(`
+      SELECT source, target FROM (
+        SELECT source, target FROM _codegraph_synthesis_edges
+        WHERE (source, target) > (?, ?)
+        ORDER BY source, target LIMIT ?
+      ) ORDER BY source DESC, target DESC LIMIT 1
+    `);
+    const insertFirstSlice = this.db.transaction((endSource: string, endTarget: string) => {
+      this.db
+        .prepare(`
+          INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance)
+          SELECT s.source, s.target, s.kind, s.metadata, s.line, s.col, s.provenance
+          FROM _codegraph_synthesis_edges s
+          WHERE (s.source, s.target) <= (?, ?)
+            AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.source)
+            AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.target)
+          ORDER BY s.source, s.target
+        `)
+        .run(endSource, endTarget);
+    });
+    const insertNextSlice = this.db.transaction(
+      (afterSource: string, afterTarget: string, endSource: string, endTarget: string) => {
+        this.db
+          .prepare(`
+            INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance)
+            SELECT s.source, s.target, s.kind, s.metadata, s.line, s.col, s.provenance
+            FROM _codegraph_synthesis_edges s
+            WHERE (s.source, s.target) > (?, ?)
+              AND (s.source, s.target) <= (?, ?)
+              AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.source)
+              AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.target)
+            ORDER BY s.source, s.target
+          `)
+          .run(afterSource, afterTarget, endSource, endTarget);
+      }
+    );
+    return { firstBoundStmt, nextBoundStmt, insertFirstSlice, insertNextSlice };
+  }
+
+  /**
+   * Flush staged synthesis edges to the graph in bounded `(source, target)`-ordered
+   * keyset transactions. Preserves B-tree sequential locality without holding a
+   * single multi-dozen-second write lock.
+   */
+  flushSynthesisEdgeStaging(batchSize: number = 10_000): number {
     this.stageSynthBatchStmt = null;
+    const limit = Math.max(1, Math.floor(batchSize));
     const stats = this.db
       .prepare('SELECT COUNT(*) AS count FROM _codegraph_synthesis_edges')
       .get() as { count: number };
     const total = stats.count;
-    if (total > 0) {
-      // Every staged row has a unique (source, target) pair (UNIQUE constraint),
-      // so walking that covering index in (source, target) order produces the
-      // exact same edge set as seq order while turning nodes(id),
-      // idx_edges_identity(source, target, ...), and idx_edges_source_kind
-      // writes into sequential cache-coherent B-tree accesses inside one txn.
-      this.db.transaction(() => {
-        this.db.exec(`
-          INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance)
-          SELECT s.source, s.target, s.kind, s.metadata, s.line, s.col, s.provenance
-          FROM _codegraph_synthesis_edges s
-          WHERE EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.source)
-            AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.target)
-          ORDER BY s.source, s.target
-        `);
-      })();
+    try {
+      if (total > 0) {
+        const { firstBoundStmt, nextBoundStmt, insertFirstSlice, insertNextSlice } =
+          this.prepareSynthesisStagingSliceOps();
+        let after: { source: string; target: string } | undefined;
+        for (;;) {
+          const bound = (
+            after === undefined
+              ? firstBoundStmt.get(limit)
+              : nextBoundStmt.get(after.source, after.target, limit)
+          ) as { source: string; target: string } | undefined;
+          if (!bound) break;
+          if (after === undefined) {
+            insertFirstSlice(bound.source, bound.target);
+          } else {
+            insertNextSlice(after.source, after.target, bound.source, bound.target);
+          }
+          after = bound;
+        }
+      }
+    } finally {
+      this.db.exec('DROP TABLE IF EXISTS _codegraph_synthesis_edges');
+      try { this.db.pragma('temp_store = MEMORY'); } catch { /* best effort */ }
     }
-    this.db.exec('DROP TABLE IF EXISTS _codegraph_synthesis_edges');
-    try { this.db.pragma('temp_store = MEMORY'); } catch { /* best effort */ }
+    return total;
+  }
+
+  /**
+   * Cooperative async counterpart of `flushSynthesisEdgeStaging`: yields to the
+   * event loop between bounded `(source, target)` keyset transactions so large
+   * flushes on slow storage never starve heartbeats, signals, or WAL timers.
+   */
+  async flushSynthesisEdgeStagingCooperative(
+    batchSize: number = 10_000,
+    onYield?: () => Promise<void>
+  ): Promise<number> {
+    this.stageSynthBatchStmt = null;
+    const limit = Math.max(1, Math.floor(batchSize));
+    const stats = this.db
+      .prepare('SELECT COUNT(*) AS count FROM _codegraph_synthesis_edges')
+      .get() as { count: number };
+    const total = stats.count;
+    try {
+      if (total > 0) {
+        const { firstBoundStmt, nextBoundStmt, insertFirstSlice, insertNextSlice } =
+          this.prepareSynthesisStagingSliceOps();
+        let after: { source: string; target: string } | undefined;
+        for (;;) {
+          const bound = (
+            after === undefined
+              ? firstBoundStmt.get(limit)
+              : nextBoundStmt.get(after.source, after.target, limit)
+          ) as { source: string; target: string } | undefined;
+          if (!bound) break;
+          if (after === undefined) {
+            insertFirstSlice(bound.source, bound.target);
+          } else {
+            insertNextSlice(after.source, after.target, bound.source, bound.target);
+          }
+          after = bound;
+          if (onYield) await onYield();
+        }
+      }
+    } finally {
+      this.db.exec('DROP TABLE IF EXISTS _codegraph_synthesis_edges');
+      try { this.db.pragma('temp_store = MEMORY'); } catch { /* best effort */ }
+    }
     return total;
   }
 
@@ -3703,6 +3803,32 @@ WHERE e.kind = 'imports'
   }
 
   /**
+   * Narrow `(id, qualified_name)` lookup for incremental C++ decl-def synthesis:
+   * filters `kind = 'method' AND language = 'cpp'` in SQLite so common method
+   * names (`init`, `reset`, `read`, `write`) on header edits do not hydrate
+   * thousands of unrelated full `Node` rows into V8 heap.
+   */
+  getCppMethodStubsByNames(
+    names: readonly string[]
+  ): Array<{ id: string; qualifiedName: string }> {
+    const out: Array<{ id: string; qualifiedName: string }> = [];
+    if (names.length === 0) return out;
+    for (let i = 0; i < names.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = names.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT id, qualified_name FROM nodes WHERE name IN (${placeholders}) AND kind = 'method' AND language = 'cpp'`
+        )
+        .all(...chunk) as Array<{ id: string; qualified_name: string }>;
+      for (const row of rows) {
+        out.push({ id: row.id, qualifiedName: row.qualified_name });
+      }
+    }
+    return out;
+  }
+
+  /**
    * Narrow projection for struct/class definitions (cFnPtr Stage B).
    */
   *iterateStructBounds(
@@ -3987,56 +4113,79 @@ WHERE e.kind = 'imports'
     const CHUNK = 450; // 900 bind params < SQLite's 999 limit
     const fullPlaceholders = Array.from({ length: CHUNK }, () => '(?,?)').join(',');
     const params = new Array<string>(CHUNK * 2);
-    this.db.transaction(() => {
-      this.db.exec('DELETE FROM main.name_segment_vocab');
-      // Stage sequentially into an unindexed TEMP table, then let SQLite sort
-      // globally by (segment, name) in C before monotonic right-edge append into
-      // the WITHOUT ROWID clustered index — avoids JS tuple allocations and
-      // multi-GB random B-tree page splits.
-      this.db.exec('DROP TABLE IF EXISTS _codegraph_vocab_stage');
-      this.db.exec('CREATE TEMP TABLE _codegraph_vocab_stage (segment TEXT NOT NULL, name TEXT NOT NULL)');
-      const stageFullStmt = this.db.prepare(
-        `INSERT INTO _codegraph_vocab_stage (segment, name) VALUES ${fullPlaceholders}`
-      );
-      let pending = 0;
-      let after: string | undefined;
-      for (;;) {
-        const rawRows = (after === undefined
-          ? firstStmt.all(pageSize)
-          : nextStmt.all(after, pageSize)) as Array<{ name_bytes: Uint8Array }>;
-        if (rawRows.length === 0) break;
-        const pageNames = rawRows.map((row) => decoder.decode(row.name_bytes));
-        const next = pageNames[pageNames.length - 1]!;
-        if (next === after) {
-          throw new Error('Name segment vocabulary cursor did not advance');
-        }
-        for (const name of pageNames) {
-          if (!name) continue;
-          for (const seg of splitIdentifierSegments(name)) {
-            params[pending * 2] = seg;
-            params[pending * 2 + 1] = name;
-            totalPairs++;
-            if (++pending === CHUNK) {
-              stageFullStmt.run(...params);
-              pending = 0;
+    // Spill graph-sized vocab staging + ORDER BY B-tree to disk temp file rather
+    // than holding millions of pairs in SQLite's `temp_store = MEMORY` C heap.
+    let prevTempStore: number | null = null;
+    try {
+      const cur = Number(this.db.pragma('temp_store', { simple: true }));
+      if (Number.isFinite(cur)) prevTempStore = cur;
+      this.db.pragma('temp_store = FILE');
+    } catch {
+      /* best effort (e.g. inside an outer transaction) */
+    }
+    try {
+      this.db.transaction(() => {
+        this.db.exec('DELETE FROM main.name_segment_vocab');
+        // Stage sequentially into an unindexed TEMP table, then let SQLite sort
+        // globally by (segment, name) in C before monotonic right-edge append into
+        // the WITHOUT ROWID clustered index — avoids JS tuple allocations and
+        // multi-GB random B-tree page splits.
+        this.db.exec('DROP TABLE IF EXISTS _codegraph_vocab_stage');
+        this.db.exec('CREATE TEMP TABLE _codegraph_vocab_stage (segment TEXT NOT NULL, name TEXT NOT NULL)');
+        const stageFullStmt = this.db.prepare(
+          `INSERT INTO _codegraph_vocab_stage (segment, name) VALUES ${fullPlaceholders}`
+        );
+        let pending = 0;
+        let after: string | undefined;
+        for (;;) {
+          const rawRows = (after === undefined
+            ? firstStmt.all(pageSize)
+            : nextStmt.all(after, pageSize)) as Array<{ name_bytes: Uint8Array }>;
+          if (rawRows.length === 0) break;
+          const pageNames = rawRows.map((row) => decoder.decode(row.name_bytes));
+          const next = pageNames[pageNames.length - 1]!;
+          if (next === after) {
+            throw new Error('Name segment vocabulary cursor did not advance');
+          }
+          for (const name of pageNames) {
+            if (!name) continue;
+            for (const seg of splitIdentifierSegments(name)) {
+              params[pending * 2] = seg;
+              params[pending * 2 + 1] = name;
+              totalPairs++;
+              if (++pending === CHUNK) {
+                stageFullStmt.run(...params);
+                pending = 0;
+              }
             }
           }
+          after = next;
         }
-        after = next;
+        if (pending > 0) {
+          const tailPlaceholders = Array.from({ length: pending }, () => '(?,?)').join(',');
+          this.db
+            .prepare(`INSERT INTO _codegraph_vocab_stage (segment, name) VALUES ${tailPlaceholders}`)
+            .run(...params.slice(0, pending * 2));
+        }
+        if (totalPairs > 0) {
+          this.db.exec(
+            'INSERT OR IGNORE INTO main.name_segment_vocab (segment, name) SELECT segment, name FROM _codegraph_vocab_stage ORDER BY segment, name'
+          );
+        }
+        this.db.exec('DROP TABLE IF EXISTS _codegraph_vocab_stage');
+      })();
+    } finally {
+      try {
+        this.db.exec('DROP TABLE IF EXISTS _codegraph_vocab_stage');
+      } catch {
+        /* best effort */
       }
-      if (pending > 0) {
-        const tailPlaceholders = Array.from({ length: pending }, () => '(?,?)').join(',');
-        this.db
-          .prepare(`INSERT INTO _codegraph_vocab_stage (segment, name) VALUES ${tailPlaceholders}`)
-          .run(...params.slice(0, pending * 2));
+      try {
+        this.db.pragma(`temp_store = ${prevTempStore !== null ? prevTempStore : 'MEMORY'}`);
+      } catch {
+        /* best effort */
       }
-      if (totalPairs > 0) {
-        this.db.exec(
-          'INSERT OR IGNORE INTO main.name_segment_vocab (segment, name) SELECT segment, name FROM _codegraph_vocab_stage ORDER BY segment, name'
-        );
-      }
-      this.db.exec('DROP TABLE IF EXISTS _codegraph_vocab_stage');
-    })();
+    }
     return totalPairs;
   }
 

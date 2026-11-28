@@ -2084,6 +2084,9 @@ export class CodeGraph {
           }
 
           if (successfullyReindexedFiles.length > 0) {
+            // Drop any node/name/kind caches populated during the initial
+            // `referenceFiles` resolution pass before re-resolving replaced nodes.
+            this.resolver.clearCaches();
             await this.resolver.resolveFilesAndPersist(successfullyReindexedFiles, (current, total) => {
               options.onProgress?.({ phase: 'resolving', current, total });
             }, { batchSize: SYNC_REFERENCE_BATCH_SIZE, afterWrite });

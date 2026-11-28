@@ -280,4 +280,32 @@ int drive(const struct holder *h, int v) {
       cg.close();
     }
   });
+
+  it('still synthesizes fn-pointer dispatch inside multi-MiB C sources (> 2 MiB, e.g. ocl_CTRA.c)', async () => {
+    const padding = '/* ' + 'x'.repeat(2_300_000) + ' */\n';
+    const dir = makeRepo({
+      'src/ocl_CTRA.c': `${padding}typedef int (*ctra_fn)(int v);
+struct ctra_ops {
+  ctra_fn handle;
+};
+int ctra_impl(int v) { return v + 7; }
+static struct ctra_ops g_ctra = { .handle = ctra_impl };
+int ctra_entry(struct ctra_ops *ops, int v) { return ops->handle(v); }
+`,
+    });
+
+    const cg = await CodeGraph.init(dir);
+    try {
+      await cg.indexAll();
+      const entry = cg.getNodesByName('ctra_entry')[0]!;
+      const impl = cg.getNodesByName('ctra_impl')[0]!;
+      expect(
+        cg.getOutgoingEdges(entry.id).some(
+          (e) => e.target === impl.id && e.metadata?.synthesizedBy === 'fn-pointer-dispatch',
+        ),
+      ).toBe(true);
+    } finally {
+      cg.close();
+    }
+  });
 });

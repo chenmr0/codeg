@@ -205,6 +205,123 @@ describe('synthesis language gates in mixed projects', () => {
       );
       expect(endIdx.has('idx_edges_kind')).toBe(true);
       expect(endIdx.has('idx_unresolved_file_path')).toBe(true);
+
+      // Verify cooperative multi-slice staging flush, uppercase `.H` C decl-def,
+      // `rebuildNameSegmentVocab` temp_store restoration, and `getCppMethodStubsByNames`.
+      queries.insertNodes([
+        {
+          id: 'upper-decl', name: 'upper_fn', qualifiedName: 'upper_fn', language: 'c',
+          filePath: 'include/UPPER.H', kind: 'function', isDeclaration: true,
+          startLine: 1, endLine: 1, startColumn: 0, endColumn: 20, updatedAt: 1,
+        },
+        {
+          id: 'upper-def', name: 'upper_fn', qualifiedName: 'upper_fn', language: 'c',
+          filePath: 'src/api.c', kind: 'function', isDeclaration: false,
+          startLine: 50, endLine: 50, startColumn: 0, endColumn: 30, updatedAt: 1,
+        },
+        {
+          id: 'cpp-m1', name: 'init', qualifiedName: 'ns::Foo::init', language: 'cpp',
+          filePath: 'include/foo.hpp', kind: 'method', isDeclaration: true,
+          startLine: 3, endLine: 3, startColumn: 0, endColumn: 16, updatedAt: 1,
+        },
+      ]);
+      const stubs = queries.getCppMethodStubsByNames(['init', 'fn_0']);
+      expect(stubs).toEqual([{ id: 'cpp-m1', qualifiedName: 'ns::Foo::init' }]);
+
+      let yields = 0;
+      queries.beginSynthesisEdgeStaging();
+      queries.stageSynthesisEdges([
+        { source: 'def-1', target: 'def-2', kind: 'calls', line: 1, provenance: 'heuristic' },
+        { source: 'def-2', target: 'def-3', kind: 'calls', line: 2, provenance: 'heuristic' },
+        { source: 'def-3', target: 'def-4', kind: 'calls', line: 3, provenance: 'heuristic' },
+      ]);
+      const coopFlushed = await queries.flushSynthesisEdgeStagingCooperative(1, async () => {
+        yields++;
+      });
+      expect(coopFlushed).toBe(3);
+      expect(yields).toBe(3);
+
+      const tempBefore = Number(connection.getDb().pragma('temp_store', { simple: true }));
+      const vocabCount = queries.rebuildNameSegmentVocab(32);
+      const tempAfter = Number(connection.getDb().pragma('temp_store', { simple: true }));
+      expect(vocabCount).toBeGreaterThan(0);
+      expect(tempAfter).toBe(tempBefore);
+    } finally {
+      connection.close();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('skips C/C++ methods inside fieldEdges and emitterEdges even when Java/OOP files exist in a mixed repo', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-mixed-skip-'));
+    const connection = DatabaseConnection.initialize(path.join(directory, 'graph.db'));
+    const queries = new QueryBuilder(connection.getDb());
+    const cCppReadPaths: string[] = [];
+    queries.upsertFile({
+      path: 'tools/Ui.java', language: 'java', size: 20,
+      contentHash: 'j1', modifiedAt: 1, indexedAt: 1, nodeCount: 1,
+    });
+    queries.upsertFile({
+      path: 'src/core.cpp', language: 'cpp', size: 100,
+      contentHash: 'cpp1', modifiedAt: 1, indexedAt: 1, nodeCount: 2,
+    });
+    queries.upsertFile({
+      path: 'include/API.H', language: 'c', size: 30,
+      contentHash: 'ch1', modifiedAt: 1, indexedAt: 1, nodeCount: 1,
+    });
+    queries.upsertFile({
+      path: 'src/api.c', language: 'c', size: 40,
+      contentHash: 'cc1', modifiedAt: 1, indexedAt: 1, nodeCount: 1,
+    });
+    const nodes: Node[] = [
+      {
+        id: 'java-fn', name: 'register', qualifiedName: 'Ui.register', language: 'java',
+        filePath: 'tools/Ui.java', kind: 'method', startLine: 1, endLine: 1, startColumn: 0, endColumn: 20, updatedAt: 1,
+      },
+      {
+        id: 'cpp-cls', name: 'Registry', qualifiedName: 'Registry', language: 'cpp',
+        filePath: 'src/core.cpp', kind: 'class', startLine: 1, endLine: 10, startColumn: 0, endColumn: 1, updatedAt: 1,
+      },
+      {
+        id: 'cpp-reg', name: 'register', qualifiedName: 'Registry::register', language: 'cpp',
+        filePath: 'src/core.cpp', kind: 'method', startLine: 2, endLine: 4, startColumn: 0, endColumn: 1, updatedAt: 1,
+      },
+      {
+        id: 'c-hdr-decl', name: 'boot_hw', qualifiedName: 'boot_hw', language: 'c',
+        filePath: 'include/API.H', kind: 'function', isDeclaration: true,
+        startLine: 1, endLine: 1, startColumn: 0, endColumn: 20, updatedAt: 1,
+      },
+      {
+        id: 'c-src-def', name: 'boot_hw', qualifiedName: 'boot_hw', language: 'c',
+        filePath: 'src/api.c', kind: 'function', isDeclaration: false,
+        startLine: 1, endLine: 3, startColumn: 0, endColumn: 30, updatedAt: 1,
+      },
+    ];
+    queries.insertNodes(nodes);
+    const ctx: ResolutionContext = {
+      getNodesInFile: file => nodes.filter(n => n.filePath === file),
+      getNodesByName: name => nodes.filter(n => n.name === name),
+      getNodesByQualifiedName: name => nodes.filter(n => n.qualifiedName === name),
+      getNodesByKind: kind => nodes.filter(n => n.kind === kind),
+      getNodesByLowerName: name => nodes.filter(n => n.name.toLowerCase() === name),
+      getAllFiles: () => ['tools/Ui.java', 'src/core.cpp', 'include/API.H', 'src/api.c'],
+      getProjectRoot: () => directory,
+      getImportMappings: () => [],
+      fileExists: () => true,
+      readFile: file => {
+        if (file.endsWith('.cpp') || file.endsWith('.c') || file.endsWith('.H')) cCppReadPaths.push(file);
+        return '';
+      },
+      scanFile: () => '',
+    };
+    try {
+      const res = await synthesizeCallbackEdges(queries, ctx);
+      expect(res.complete).toBe(true);
+      expect(cCppReadPaths).toEqual([]);
+      const upperPaired = connection.getDb().prepare(
+        `SELECT source, target FROM edges WHERE json_extract(metadata, '$.synthesizedBy') = 'c-decl-def'`
+      ).all();
+      expect(upperPaired).toEqual([{ source: 'c-src-def', target: 'c-hdr-decl' }]);
     } finally {
       connection.close();
       fs.rmSync(directory, { recursive: true, force: true });

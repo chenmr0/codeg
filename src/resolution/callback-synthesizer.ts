@@ -243,10 +243,13 @@ function fieldChannelEdges(queries: QueryBuilder, ctx: ResolutionContext): Edge[
   const dispatchers: Array<{ node: Node; field: string }> = [];
 
   for (const m of methodAndFunctionNodes(queries)) {
+    // `this.<field>.add/push/set/forEach` is never valid in C/C++ (where `this` is a pointer),
+    // so skip C/C++ symbols even in mixed repos containing JS/TS/Java build or UI scripts.
+    if (m.language === 'c' || m.language === 'cpp') continue;
     const isReg = REGISTRAR_NAME.test(m.name);
     const isDisp = DISPATCHER_NAME.test(m.name);
     if (!isReg && !isDisp) continue;
-    const content = ctx.readFile(m.filePath);
+    const content = ctx.scanFile ? ctx.scanFile(m.filePath) : ctx.readFile(m.filePath);
     const src = content && sliceLines(content, m.startLine, m.endLine);
     if (!src) continue;
     if (isReg) { const f = registrarField(src); if (f) registrars.push({ node: m, field: f }); }
@@ -763,6 +766,7 @@ function* cDeclDefEdges(
 ): IterableIterator<Edge> {
   const seen = new Set<string>();
 
+  const isCHeader = (p: string): boolean => p.endsWith('.h') || p.endsWith('.H');
   type DeclDefNode = { id: string; name: string; filePath: string; startLine: number; isDeclaration?: boolean };
   // Group c function nodes by name (bare name, no '::').
   const funcsByName = new Map<string, DeclDefNode[]>();
@@ -782,7 +786,7 @@ function* cDeclDefEdges(
           }
         })();
     for (const f of iter) {
-      if (f.isDeclaration === true && !f.filePath.endsWith('.h')) continue;
+      if (f.isDeclaration === true && !isCHeader(f.filePath)) continue;
       const arr = funcsByName.get(f.name);
       if (arr) arr.push(f);
       else funcsByName.set(f.name, [f]);
@@ -805,7 +809,7 @@ function* cDeclDefEdges(
     for (const def of defs) {
       for (const decl of decls) {
         if (def.filePath === decl.filePath) continue;       // cross-file only
-        if (!decl.filePath.endsWith('.h')) continue;        // strict: decl in header
+        if (!isCHeader(decl.filePath)) continue;            // strict: decl in header
         const key = `${def.id}>${decl.id}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -2224,12 +2228,35 @@ export async function synthesizeIncrementalCCppEdges(
   // pairing. Re-querying all peers for every class made this phase quadratic.
   // Pre-seed the map to preserve the previous scoped-key/edge emission order.
   const methodGroups = new Map<string, Node[]>([...cppMethods.keys()].map(key => [key, []]));
-  for (const name of new Set(cppMethods.values())) {
-    for (const node of queries.getNodesByName(name)) {
-      if (node.kind !== 'method' || node.language !== 'cpp') continue;
-      methodGroups.get(cppLastTwoSegments(node.qualifiedName))?.push(node);
+  const uniqueMethodNames = [...new Set(cppMethods.values())];
+  if (
+    typeof queries.getCppMethodStubsByNames === 'function' &&
+    typeof queries.getNodesByIds === 'function'
+  ) {
+    const matchedStubs: Array<{ id: string; key: string }> = [];
+    for (let i = 0; i < uniqueMethodNames.length; i += 100) {
+      const stubs = queries.getCppMethodStubsByNames(uniqueMethodNames.slice(i, i + 100));
+      for (const stub of stubs) {
+        const key = cppLastTwoSegments(stub.qualifiedName);
+        if (methodGroups.has(key)) matchedStubs.push({ id: stub.id, key });
+      }
+      await yieldIfNeeded();
     }
-    await yieldIfNeeded();
+    if (matchedStubs.length > 0) {
+      const hydrated = queries.getNodesByIds(matchedStubs.map(s => s.id));
+      for (const { id, key } of matchedStubs) {
+        const node = hydrated.get(id);
+        if (node) methodGroups.get(key)?.push(node);
+      }
+    }
+  } else {
+    for (const name of uniqueMethodNames) {
+      for (const node of queries.getNodesByName(name)) {
+        if (node.kind !== 'method' || node.language !== 'cpp') continue;
+        methodGroups.get(cppLastTwoSegments(node.qualifiedName))?.push(node);
+      }
+      await yieldIfNeeded();
+    }
   }
 
   function* scopedEdges(): IterableIterator<Edge> {
@@ -2436,7 +2463,11 @@ export async function synthesizeCallbackEdges(
       }
     }
     const flushStartedAt = Date.now();
-    queries.flushSynthesisEdgeStaging(SYNTH_FLUSH_BATCH_SIZE);
+    if (typeof queries.flushSynthesisEdgeStagingCooperative === 'function') {
+      await queries.flushSynthesisEdgeStagingCooperative(SYNTH_FLUSH_BATCH_SIZE, yieldToEventLoop);
+    } else {
+      queries.flushSynthesisEdgeStaging(SYNTH_FLUSH_BATCH_SIZE);
+    }
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
       console.error(`[synth-timing] flushStaging: ${Date.now() - flushStartedAt}ms`);
     }

@@ -21,8 +21,10 @@ import { stripCommentsForRegex } from './strip-comments';
 const C_CPP_EXT = /\.(c|h|cc|cpp|cxx|hpp|hh|hxx|cppm|ipp|inl|tcc)$/i;
 const FN_KINDS = new Set(['function', 'method']);
 const FANOUT_CAP = 300;
-/** Skip generated mega-files (> 2 MiB, e.g. charset/schema tables) that stall regex sweeps. */
-const MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
+/** Skip extreme generated mega-blobs (> 16 MiB) while still covering 5–7 MiB telecom/emulator sources (e.g. ocl_CTRA.c). */
+const MAX_SCAN_FILE_BYTES = 16 * 1024 * 1024;
+/** Never retain multi-MiB stripped sources inside `srcCacheMap`; scan once and let V8 reclaim immediately. */
+const MAX_CACHED_FILE_CHARS = 512 * 1024;
 
 interface FieldInfo {
   name: string;
@@ -374,7 +376,14 @@ export async function cFnPointerDispatchEdges(
   const srcCacheMap = new Map<string, string>();
   let srcCacheBytes = 0;
   const putSrcCache = (file: string, s: string): void => {
-    if (srcByteBudget < 4 * 1024 * 1024 || s.length === 0 || s.length * 2 > srcByteBudget / 4) return;
+    if (
+      srcByteBudget < 4 * 1024 * 1024 ||
+      s.length === 0 ||
+      s.length > MAX_CACHED_FILE_CHARS ||
+      s.length * 2 > srcByteBudget / 4
+    ) {
+      return;
+    }
     const prev = srcCacheMap.get(file);
     if (prev !== undefined) {
       srcCacheBytes -= prev.length * 2;
