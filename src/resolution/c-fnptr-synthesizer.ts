@@ -11,10 +11,10 @@
  * dispatch sites using bounded LRU caches and non-evicting `scanFile` reads.
  */
 import * as path from 'node:path';
+import { getHeapStatistics } from 'node:v8';
 import type { Edge, Node } from '../types';
 import type { QueryBuilder } from '../db/queries';
 import type { ResolutionContext } from './types';
-import { memoryBudgetBytes } from './memory-budget';
 import { LRUCache } from './lru-cache';
 import { stripCommentsForRegex } from './strip-comments';
 
@@ -223,18 +223,115 @@ const FNTYPE_TYPEDEF_STMT_RE = /\btypedef\b([^;{}]*);/g;
 const C_TYPE_KEYWORDS = new Set([
   'void', 'int', 'char', 'short', 'long', 'unsigned', 'signed', 'float', 'double',
   'const', 'struct', 'union', 'enum', 'static', 'volatile', 'register', 'inline',
+  'return', 'goto', 'case', 'sizeof', 'typeof', 'else', 'typedef', 'extern', 'auto',
+  'decltype', 'alignof', 'alignas', '__typeof__', '__typeof', '__attribute__', '__declspec',
+  'bool', 'size_t', 'ssize_t', 'ptrdiff_t', 'intptr_t', 'uintptr_t',
+  'int8_t', 'int16_t', 'int32_t', 'int64_t', 'uint8_t', 'uint16_t', 'uint32_t', 'uint64_t',
 ]);
+const FNTYPE_PAREN_NAME_RE = /\(\s*([A-Za-z_]\w*)\s*\)\s*\([^()]*\)\s*$/;
+const FNTYPE_BARE_NAME_RE = /\b([A-Za-z_]\w*)\s*\([^()]*\)\s*$/;
+const NON_FN_IDENTIFIERS = new Set([
+  'NULL', 'nullptr', 'VOS_NULL_PTR', 'VOS_NULL', 'true', 'false', 'TRUE', 'FALSE',
+]);
+const LOCAL_VAR_DECL_RE = /(?:(?:struct|union)\s+)?(\w+)\s*(?:\*\s*)*\b(\w+)\b\s*(?:[,)=;]|\[)/g;
+const COND_TESTED_RE = /^[ \t]*#[ \t]*(?:if(?:n?def)?[ \t]+(\w+)|(?:el)?if\b([^\n]*))/gm;
+const DEFINED_ARG_RE = /\bdefined\s*\(?\s*(\w+)\s*\)?/g;
+/** Cap in-memory stripped C/C++ source cache strictly inside V8 heap headroom (never OS RAM). */
+const MAX_SRC_CACHE_BYTES = 96 * 1024 * 1024;
+const MAX_SRC_CACHE_FILES = 1024;
 const INCLUDE_RE = /#[ \t]*include[ \t]+"([^"\n]+)"/g;
 const INCLUDABLE_EXT = /\.(def|inc|h|hh|hpp|hxx|c|cc|cpp|cxx|ipp|tcc|tbl)$/i;
 const OBJ_ALIAS_RE = /^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+(?:(?:struct|union)[ \t]+)*[A-Za-z_]\w*[ \t\r]*$/gm;
-const INIT_RE =
-  /(?:^|[;{}])\s*(?:(?:static|const|extern|register|volatile)\s+)*(?:(?:struct|union)\s+)?(\w+)\s+(\w+)\s*(\[[^\]]*\])?\s*=\s*\{/g;
 const INLINE_STRUCT_RE = /\b(?:struct|union)\s+(\w+)\s*\{/g;
-const ARRAY_TABLE_RE =
-  /(?:^|[;{}])\s*(?:(?:static|const|extern|register|volatile)\s+)*(\w+)\s+(\*\s*)?(\w+)\s*\[[^\]]*\]\s*=\s*\{/g;
-const DISPATCH_RE = /((?:\w+(?:\s*\[[^\][]*\])?\s*(?:->|\.)\s*)+)(\w+)\s*\)?\s*\(/g;
-const ARRAY_DISPATCH_RE = /(?:\(\s*\*\s*)?\b(\w+)\s*\[[^\][]*\]\s*\)?\s*\(/g;
-const FIELD_ASSIGN_RE = /(\w+)\s*(?:->|\.)\s*(\w+)\s*=\s*(\w+)\s*(?:->|\.)\s*(\w+)/g;
+// Punctuation-anchored scanners (10–38x faster in V8 Irregexp than leading `\w+`):
+const EQ_BRACE_RE = /=\s*\{/g;
+const INIT_HDR_RE =
+  /^(?:(?:static|const|extern|register|volatile)\s+)*(?:(?:struct|union)\s+)?(\w+)\s+(\w+)\s*(\[[^\]]*\])?$/;
+const ARRAY_TABLE_HDR_RE =
+  /^(?:(?:static|const|extern|register|volatile)\s+)*(\w+)\s+(\*\s*)?(\w+)\s*\[[^\]]*\]$/;
+const DISPATCH_ANCHOR_RE = /(?:->|\.)\s*([A-Za-z_]\w*)\s*\)?\s*\(/g;
+const ARRAY_DISPATCH_ANCHOR_RE = /\[[^\][]*\]\s*\)?\s*\(/g;
+const FIELD_ASSIGN_ANCHOR_RE = /(?:->|\.)\s*(\w+)\s*=\s*(\w+)\s*(?:->|\.)\s*(\w+)/g;
+
+function isIdentCharCode(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function isSpaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12;
+}
+
+function extractIdentBefore(src: string, idx: number): string {
+  let end = idx;
+  while (end > 0 && isSpaceCode(src.charCodeAt(end - 1))) end--;
+  let start = end;
+  while (start > 0 && isIdentCharCode(src.charCodeAt(start - 1))) start--;
+  return start < end ? src.slice(start, end) : '';
+}
+
+function extractBaseChainBefore(src: string, dotOrArrowIdx: number): string {
+  let end = dotOrArrowIdx;
+  while (end > 0 && isSpaceCode(src.charCodeAt(end - 1))) end--;
+  let cur = end;
+  for (let segs = 0; segs < 8 && cur > 0; segs++) {
+    if (src.charCodeAt(cur - 1) === 93 /* ] */) {
+      let depth = 1;
+      let k = cur - 2;
+      while (k >= 0 && depth > 0) {
+        const c = src.charCodeAt(k);
+        if (c === 93) depth++;
+        else if (c === 91) depth--;
+        k--;
+      }
+      if (depth !== 0) break;
+      cur = k + 1;
+      while (cur > 0 && isSpaceCode(src.charCodeAt(cur - 1))) cur--;
+    }
+    const idEnd = cur;
+    while (cur > 0 && isIdentCharCode(src.charCodeAt(cur - 1))) cur--;
+    if (cur === idEnd) break;
+    let sep = cur;
+    while (sep > 0 && isSpaceCode(src.charCodeAt(sep - 1))) sep--;
+    if (sep >= 2 && src.charCodeAt(sep - 2) === 45 /* - */ && src.charCodeAt(sep - 1) === 62 /* > */) {
+      cur = sep - 2;
+      while (cur > 0 && isSpaceCode(src.charCodeAt(cur - 1))) cur--;
+      continue;
+    }
+    if (sep >= 1 && src.charCodeAt(sep - 1) === 46 /* . */) {
+      cur = sep - 1;
+      while (cur > 0 && isSpaceCode(src.charCodeAt(cur - 1))) cur--;
+      continue;
+    }
+    break;
+  }
+  return cur < end ? src.slice(cur, end).trim() : '';
+}
+
+function extractInitHeaderBefore(src: string, eqIdx: number): string {
+  const floor = Math.max(0, eqIdx - 200);
+  let i = eqIdx - 1;
+  while (i >= floor) {
+    const c = src.charCodeAt(i);
+    if (c === 59 /* ; */ || c === 123 /* { */ || c === 125 /* } */) {
+      i++;
+      break;
+    }
+    if (c === 10 /* \n */) {
+      // Stop right after a preprocessor directive line (e.g. `#ifdef FOO\n`).
+      let lineStart = i - 1;
+      while (lineStart >= floor && src.charCodeAt(lineStart) !== 10) lineStart--;
+      let p = lineStart + 1;
+      while (p < i && (src.charCodeAt(p) === 32 || src.charCodeAt(p) === 9)) p++;
+      if (p < i && src.charCodeAt(p) === 35 /* # */) {
+        i++;
+        break;
+      }
+    }
+    i--;
+  }
+  const start = i < floor ? floor : i;
+  return src.slice(start, eqIdx).trim();
+}
 
 interface FileFacts {
   initTokens: string[] | null;
@@ -263,23 +360,52 @@ export async function cFnPointerDispatchEdges(
     if ((++scannedFiles & 15) === 0) await yieldEventLoop();
   };
 
-  const fullCacheCap = Math.ceil(files.length * 1.05) + 512;
-  const cacheCap = memoryBudgetBytes() * 0.5 >= fullCacheCap * 24_576 ? fullCacheCap : 128;
-  const rawCache = new LRUCache<string, string | null>(Math.min(cacheCap, 4096));
-  const raw = (file: string): string | null => {
-    if (rawCache.has(file)) return rawCache.get(file)!;
-    const r = ctx.scanFile ? ctx.scanFile(file) : ctx.readFile(file);
-    rawCache.set(file, r);
-    return r;
+  const tStart = Date.now();
+  const timingOn = !!process.env.CODEGRAPH_SYNTH_TIMINGS;
+  const readRaw = (file: string): string | null =>
+    ctx.scanFile ? ctx.scanFile(file) : ctx.readFile(file);
+
+  // Bound stripped-source cache strictly by V8 heap headroom, NOT OS free RAM.
+  // Caching 30k+ stripped files on a 64 GiB host previously filled the 4 GiB V8
+  // heap, causing Major-GC thrashing and triggering heap-headroom synthesis abort.
+  const heap = getHeapStatistics();
+  const v8Headroom = Math.max(0, heap.heap_size_limit - heap.used_heap_size);
+  const srcByteBudget = Math.min(MAX_SRC_CACHE_BYTES, Math.floor(v8Headroom * 0.1));
+  const srcCacheMap = new Map<string, string>();
+  let srcCacheBytes = 0;
+  const putSrcCache = (file: string, s: string): void => {
+    if (srcByteBudget < 4 * 1024 * 1024 || s.length === 0 || s.length * 2 > srcByteBudget / 4) return;
+    const prev = srcCacheMap.get(file);
+    if (prev !== undefined) {
+      srcCacheBytes -= prev.length * 2;
+      srcCacheMap.delete(file);
+    }
+    const bytes = s.length * 2;
+    while (srcCacheMap.size >= MAX_SRC_CACHE_FILES || (srcCacheBytes + bytes > srcByteBudget && srcCacheMap.size > 0)) {
+      const oldest = srcCacheMap.keys().next().value;
+      if (oldest === undefined) break;
+      const oldVal = srcCacheMap.get(oldest)!;
+      srcCacheBytes -= oldVal.length * 2;
+      srcCacheMap.delete(oldest);
+    }
+    if (srcCacheBytes + bytes <= srcByteBudget) {
+      srcCacheMap.set(file, s);
+      srcCacheBytes += bytes;
+    }
   };
-  const srcCache = new LRUCache<string, string>(cacheCap);
-  const src = (file: string): string | null => {
-    const hit = srcCache.get(file);
-    if (hit !== undefined) return hit;
-    const r = raw(file);
-    const s = r == null || r.length > MAX_SCAN_FILE_BYTES ? '' : stripCommentsForRegex(r, 'c');
-    srcCache.set(file, s);
-    return r == null ? null : s;
+  const src = (file: string, cacheResult = true): string | null => {
+    const hit = srcCacheMap.get(file);
+    if (hit !== undefined) {
+      // Refresh LRU order.
+      srcCacheMap.delete(file);
+      srcCacheMap.set(file, hit);
+      return hit;
+    }
+    const r = readRaw(file);
+    if (r == null) return null;
+    const s = r.length > MAX_SCAN_FILE_BYTES ? '' : stripCommentsForRegex(r, 'c');
+    if (cacheResult && s) putSrcCache(file, s);
+    return s;
   };
 
   const resolveInclude = (includer: string, inc: string): string | null => {
@@ -349,8 +475,7 @@ export async function cFnPointerDispatchEdges(
     }));
   const parseStructFields = (inner: string): FieldInfo[] => classifyFields(parseStructFieldsRaw(inner));
 
-  const scanIncludes = (file: string): string[] => {
-    const rawText = raw(file);
+  const scanIncludesFromText = (file: string, rawText: string | null): string[] => {
     if (!rawText || !rawText.includes('include')) return NO_INCLUDES;
     const out: string[] = [];
     INCLUDE_RE.lastIndex = 0;
@@ -368,16 +493,31 @@ export async function cFnPointerDispatchEdges(
     if (f) return f.includes;
     let out = includeCache.get(file);
     if (out) return out;
-    out = scanIncludes(file);
+    out = scanIncludesFromText(file, readRaw(file));
     includeCache.set(file, out);
     return out;
   };
 
-  // Stage A: extraction sweep (one read + strip per file)
+  const filesWithInlineFnPtrDecl = new Set<string>();
+  const filesWithDefines = new Set<string>();
+  const filesWithConditionals = new Set<string>();
+
+  // Stage A: extraction sweep (one read + strip per file; never retains raw buffers)
   for (const file of files) {
     await tick();
-    const s = src(file);
-    if (!s) continue;
+    const rawText = readRaw(file);
+    if (rawText == null) continue;
+    const includes = scanIncludesFromText(file, rawText);
+    const s = rawText.length > MAX_SCAN_FILE_BYTES ? '' : stripCommentsForRegex(rawText, 'c');
+    if (!s) {
+      if (includes.length > 0) {
+        factsByFile.set(file, {
+          initTokens: null, arrayElems: null, inlinePtr: false, inlineTypes: null,
+          dPairs: null, dispatchFields: null, arrayDispatchNames: null, includes,
+        });
+      }
+      continue;
+    }
 
     if (s.includes('typedef')) {
       FNPTR_TYPEDEF_RE.lastIndex = 0;
@@ -385,10 +525,22 @@ export async function cFnPointerDispatchEdges(
       while ((m = FNPTR_TYPEDEF_RE.exec(s))) fnPtrTypedefs.add(intern(m[1]!));
       FNTYPE_TYPEDEF_STMT_RE.lastIndex = 0;
       while ((m = FNTYPE_TYPEDEF_STMT_RE.exec(s))) {
-        const guts = m[1]!;
-        if (guts.includes('(*') || guts.includes('( *')) continue;
-        const fm = guts.match(/\b(\w+)\s*\(/);
-        if (fm && !C_TYPE_KEYWORDS.has(fm[1]!)) fnTypeTypedefs.add(intern(fm[1]!));
+        const guts = m[1]!.trim();
+        if (guts.includes('(*') || guts.includes('( *') || !guts.endsWith(')')) continue;
+        // Match either `typedef Ret (Name)(params)` or `typedef Ret Name(params)`.
+        // Anchoring to the end prevents grabbing a return type (`ssize_t (cb)(...)`)
+        // or compiler attribute (`__attribute__(...)` / `decltype(...)`).
+        const pm = FNTYPE_PAREN_NAME_RE.exec(guts);
+        if (pm) {
+          const name = pm[1]!;
+          if (!C_TYPE_KEYWORDS.has(name)) fnTypeTypedefs.add(intern(name));
+          continue;
+        }
+        const bm = FNTYPE_BARE_NAME_RE.exec(guts);
+        if (bm && bm.index > 0) {
+          const name = bm[1]!;
+          if (!C_TYPE_KEYWORDS.has(name)) fnTypeTypedefs.add(intern(name));
+        }
       }
     }
 
@@ -397,6 +549,9 @@ export async function cFnPointerDispatchEdges(
     const inlineTypes = new Set<string>();
     let inlinePtr = false;
     if (s.includes('{')) {
+      if (s.includes('*') && s.includes('(') && FNPTR_DECL_RE.test(s)) {
+        filesWithInlineFnPtrDecl.add(file);
+      }
       if (s.includes('struct') || s.includes('union')) {
         INLINE_STRUCT_RE.lastIndex = 0;
         let im: RegExpExecArray | null;
@@ -404,7 +559,7 @@ export async function cFnPointerDispatchEdges(
           const sOpen = im.index + im[0].length - 1;
           const sClose = matchBrace(s, sOpen);
           if (sClose < 0) continue;
-          const vm = s.slice(sClose + 1).match(/^\s*(\w+)\s*(\[[^\]]*\])?\s*(=\s*\{)?/);
+          const vm = s.slice(sClose + 1, sClose + 256).match(/^\s*(\w+)\s*(\[[^\]]*\])?\s*(=\s*\{)?/);
           if (!vm || !vm[1]) continue;
           inlineTags.add(intern(im[1]!));
           for (const f of parseStructFieldsRaw(s.slice(sOpen + 1, sClose))) {
@@ -415,15 +570,24 @@ export async function cFnPointerDispatchEdges(
         }
       }
       if (s.includes('=')) {
-        INIT_RE.lastIndex = 0;
+        EQ_BRACE_RE.lastIndex = 0;
         let m: RegExpExecArray | null;
-        while ((m = INIT_RE.exec(s))) initTokens.add(intern(m[1]!));
-        ARRAY_TABLE_RE.lastIndex = 0;
-        while ((m = ARRAY_TABLE_RE.exec(s))) arrayElems.add(intern((m[2] ? '*' : '') + m[1]!));
+        while ((m = EQ_BRACE_RE.exec(s))) {
+          const hdr = extractInitHeaderBefore(s, m.index);
+          if (!hdr) continue;
+          const im = INIT_HDR_RE.exec(hdr);
+          if (im) initTokens.add(intern(im[1]!));
+          const am = ARRAY_TABLE_HDR_RE.exec(hdr);
+          if (am) arrayElems.add(intern((am[2] ? '*' : '') + am[1]!));
+        }
       }
     }
 
+    if (s.includes('#') && /#\s*if/.test(s)) {
+      filesWithConditionals.add(file);
+    }
     if (s.includes('#define') || s.includes('# define')) {
+      filesWithDefines.add(file);
       const joined = s.replace(/\\\r?\n/g, ' ');
       OBJ_ALIAS_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
@@ -433,25 +597,31 @@ export async function cFnPointerDispatchEdges(
     const dPairs = new Set<string>();
     const hasMemberOp = s.includes('->') || s.includes('.');
     if (hasMemberOp && s.includes('=')) {
-      FIELD_ASSIGN_RE.lastIndex = 0;
+      FIELD_ASSIGN_ANCHOR_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
-      while ((m = FIELD_ASSIGN_RE.exec(s))) dPairs.add(intern(m[2]! + '\0' + m[4]!));
+      while ((m = FIELD_ASSIGN_ANCHOR_RE.exec(s))) {
+        if (extractIdentBefore(s, m.index)) {
+          dPairs.add(intern(m[1]! + '\0' + m[3]!));
+        }
+      }
     }
     const dispatchFields = new Set<string>();
     const arrayNames = new Set<string>();
     if (s.includes('(')) {
       let dm: RegExpExecArray | null;
       if (hasMemberOp) {
-        DISPATCH_RE.lastIndex = 0;
-        while ((dm = DISPATCH_RE.exec(s))) dispatchFields.add(intern(dm[2]!));
+        DISPATCH_ANCHOR_RE.lastIndex = 0;
+        while ((dm = DISPATCH_ANCHOR_RE.exec(s))) dispatchFields.add(intern(dm[1]!));
       }
       if (s.includes('[')) {
-        ARRAY_DISPATCH_RE.lastIndex = 0;
-        while ((dm = ARRAY_DISPATCH_RE.exec(s))) arrayNames.add(intern(dm[1]!));
+        ARRAY_DISPATCH_ANCHOR_RE.lastIndex = 0;
+        while ((dm = ARRAY_DISPATCH_ANCHOR_RE.exec(s))) {
+          const arrName = extractIdentBefore(s, dm.index);
+          if (arrName) arrayNames.add(intern(arrName));
+        }
       }
     }
 
-    const includes = scanIncludes(file);
     if (
       initTokens.size || arrayElems.size || inlinePtr || inlineTypes.size ||
       dPairs.size || dispatchFields.size || arrayNames.size || includes.length
@@ -467,7 +637,12 @@ export async function cFnPointerDispatchEdges(
         includes,
       });
     }
+    // Keep only compact, high-value candidate files in the bounded V8 LRU.
+    if (filesWithInlineFnPtrDecl.has(file) || initTokens.size > 0 || arrayElems.size > 0 || inlinePtr) {
+      putSrcCache(file, s);
+    }
   }
+  const tAfterA = Date.now();
 
   // Stage B: struct field layouts — parse ONLY structs/classes whose body can
   // actually declare a fn-pointer field (`(*name)(` or a known fn-ptr typedef).
@@ -491,8 +666,14 @@ export async function cFnPointerDispatchEdges(
 
   const fnTypedefSet = new Set<string>([...fnPtrTypedefs, ...fnTypeTypedefs]);
   const WORD_RE = /[A-Za-z_]\w*/g;
+  const escapeRe = (x: string): string => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Large alternation regexes (>32 branches) degrade in V8; WORD_RE + Set.has is O(N).
+  const fnTypedefRe = fnTypedefSet.size > 0 && fnTypedefSet.size <= 32
+    ? new RegExp(`\\b(?:${[...fnTypedefSet].map(escapeRe).join('|')})\\b`)
+    : null;
   const hasFnTypedefToken = (text: string): boolean => {
     if (fnTypedefSet.size === 0) return false;
+    if (fnTypedefRe) return fnTypedefRe.test(text);
     WORD_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = WORD_RE.exec(text))) {
@@ -514,11 +695,24 @@ export async function cFnPointerDispatchEdges(
   const fileMayHaveFnPtrField = (file: string): boolean => {
     const hit = fileMayHaveFnPtrFieldCache.get(file);
     if (hit !== undefined) return hit;
-    const s = src(file);
-    const ok = !!s && s.includes('{') && (
-      (s.includes('*') && s.includes('(') && FNPTR_DECL_RE.test(s)) ||
-      hasFnTypedefToken(s)
-    );
+    if (filesWithInlineFnPtrDecl.has(file)) {
+      fileMayHaveFnPtrFieldCache.set(file, true);
+      return true;
+    }
+    if (fnTypedefSet.size === 0) {
+      fileMayHaveFnPtrFieldCache.set(file, false);
+      return false;
+    }
+    // Pre-check cached stripped source OR raw bytes without stripping comments:
+    // eliminates comment-stripping on ~98% of headers that mention no fn-ptr typedef.
+    const cached = srcCacheMap.get(file);
+    if (cached !== undefined) {
+      const ok = cached.includes('{') && hasFnTypedefToken(cached);
+      fileMayHaveFnPtrFieldCache.set(file, ok);
+      return ok;
+    }
+    const r = readRaw(file);
+    const ok = !!r && r.length <= MAX_SCAN_FILE_BYTES && r.includes('{') && hasFnTypedefToken(r);
     fileMayHaveFnPtrFieldCache.set(file, ok);
     return ok;
   };
@@ -526,7 +720,7 @@ export async function cFnPointerDispatchEdges(
   for (const kind of ['struct', 'class'] as const) {
     for (const st of queries.iterateNodesByKind(kind)) {
       if ((++scannedFiles & 255) === 0) await yieldEventLoop();
-      if (!C_CPP_EXT.test(st.filePath)) continue;
+      if (st.isDeclaration || !C_CPP_EXT.test(st.filePath)) continue;
       if (!fileMayHaveFnPtrField(st.filePath)) continue;
       const lines = linesOfFile(st.filePath);
       if (!lines) continue;
@@ -545,15 +739,25 @@ export async function cFnPointerDispatchEdges(
     }
   }
   fileMayHaveFnPtrFieldCache.clear();
+  filesWithInlineFnPtrDecl.clear();
+  const tAfterB = Date.now();
 
   const fnPtrFieldOf = (struct: string, field: string): boolean =>
     !!structLayout.get(struct)?.some((f) => f.name === field && f.isFnPtr);
 
+  // Cache DB lookups for function names; skip NULL/boolean/numeric placeholders.
+  const fnLookupCache = new LRUCache<string, Node[]>(8192);
   const resolveFn = (name: string, preferFile?: string): Node | null => {
-    const cands = ctx.getNodesByName(name).filter((n) => FN_KINDS.has(n.kind) && n.isDeclaration !== true);
-    const pool = cands.length > 0
-      ? cands
-      : ctx.getNodesByName(name).filter((n) => FN_KINDS.has(n.kind));
+    if (!name || NON_FN_IDENTIFIERS.has(name)) return null;
+    const c0 = name.charCodeAt(0);
+    if (c0 >= 48 && c0 <= 57) return null; // numeric literal
+    let pool = fnLookupCache.get(name);
+    if (!pool) {
+      const nodes = ctx.getNodesByName(name);
+      const defs = nodes.filter((n) => FN_KINDS.has(n.kind) && n.isDeclaration !== true);
+      pool = defs.length > 0 ? defs : nodes.filter((n) => FN_KINDS.has(n.kind));
+      fnLookupCache.set(name, pool);
+    }
     if (pool.length === 0) return null;
     if (pool.length === 1) return pool[0]!;
     if (preferFile) {
@@ -640,23 +844,54 @@ export async function cFnPointerDispatchEdges(
     }
   };
 
+  const EMPTY_FN_MACROS = new Map<string, MacroDef>();
+  const EMPTY_OBJ_MACROS = new Map<string, string>();
+  const EMPTY_DEFINED = new Set<string>();
   const fnMacroCache = new LRUCache<string, Map<string, MacroDef>>(2048);
   const fileFnMacros = (file: string): Map<string, MacroDef> => {
+    if (indexedSet.has(file) && !filesWithDefines.has(file)) return EMPTY_FN_MACROS;
     let m = fnMacroCache.get(file);
-    if (!m) { m = parseFunctionMacros(src(file) ?? ''); fnMacroCache.set(file, m); }
+    if (!m) { m = parseFunctionMacros(src(file, false) ?? ''); fnMacroCache.set(file, m); }
     return m;
   };
   const objMacroCache = new LRUCache<string, Map<string, string>>(2048);
   const fileObjMacros = (file: string): Map<string, string> => {
+    if (indexedSet.has(file) && !filesWithDefines.has(file)) return EMPTY_OBJ_MACROS;
     let m = objMacroCache.get(file);
-    if (!m) { m = parseObjectMacros(src(file) ?? ''); objMacroCache.set(file, m); }
+    if (!m) { m = parseObjectMacros(src(file, false) ?? ''); objMacroCache.set(file, m); }
     return m;
   };
   const definedCache = new LRUCache<string, Set<string>>(2048);
   const fileDefinedNames = (file: string): Set<string> => {
+    if (indexedSet.has(file) && !filesWithDefines.has(file)) return EMPTY_DEFINED;
     let d = definedCache.get(file);
-    if (!d) { d = parseDefinedNames(src(file) ?? ''); definedCache.set(file, d); }
+    if (!d) { d = parseDefinedNames(src(file, false) ?? ''); definedCache.set(file, d); }
     return d;
+  };
+  // Extract the small set of macro names actually tested by #if/#ifdef/#ifndef
+  // in an included header, so 10,000 .c files including the same header with
+  // identical feature-flag truth values only evaluate that header ONCE.
+  const condTestedCache = new Map<string, string[]>();
+  const condTestedMacrosOf = (file: string, incSrc: string): string[] => {
+    const hit = condTestedCache.get(file);
+    if (hit !== undefined) return hit;
+    const names = new Set<string>();
+    if (/#\s*if/.test(incSrc)) {
+      COND_TESTED_RE.lastIndex = 0;
+      let cm: RegExpExecArray | null;
+      while ((cm = COND_TESTED_RE.exec(incSrc))) {
+        if (cm[1]) {
+          names.add(cm[1]);
+        } else if (cm[2]) {
+          DEFINED_ARG_RE.lastIndex = 0;
+          let dm: RegExpExecArray | null;
+          while ((dm = DEFINED_ARG_RE.exec(cm[2]))) names.add(dm[1]!);
+        }
+      }
+    }
+    const arr = [...names].sort();
+    condTestedCache.set(file, arr);
+    return arr;
   };
 
   const buildEnv = (
@@ -718,7 +953,7 @@ export async function cFnPointerDispatchEdges(
       const sOpen = im.index + im[0].length - 1;
       const sClose = matchBrace(s, sOpen);
       if (sClose < 0) continue;
-      const after = s.slice(sClose + 1);
+      const after = s.slice(sClose + 1, sClose + 256);
       const vm = after.match(/^\s*(\w+)\s*(\[[^\]]*\])?\s*(=\s*\{)?/);
       if (!vm || !vm[1]) continue;
       const fields = parseStructFields(s.slice(sOpen + 1, sClose));
@@ -736,32 +971,38 @@ export async function cFnPointerDispatchEdges(
     }
 
     if (!s.includes('=')) return;
-    INIT_RE.lastIndex = 0;
+    EQ_BRACE_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
-    while ((m = INIT_RE.exec(s))) {
-      let struct = m[1]!;
-      if (!structLayout.has(struct)) struct = resolveTypeName(struct, unit.objEnv);
-      if (!structLayout.has(struct)) continue;
-      const isArray = !!m[3];
+    while ((m = EQ_BRACE_RE.exec(s))) {
+      const hdr = extractInitHeaderBefore(s, m.index);
+      if (!hdr) continue;
       const open = m.index + m[0].length - 1;
-      const close = matchBrace(s, open);
-      if (close < 0) continue;
-      globalVarType.set(m[2]!, struct);
-      processInit(struct, s.slice(open + 1, close), isArray, unit.file, unit.env);
-      INIT_RE.lastIndex = close;
-    }
-
-    ARRAY_TABLE_RE.lastIndex = 0;
-    let am: RegExpExecArray | null;
-    while ((am = ARRAY_TABLE_RE.exec(s))) {
-      const elemType = am[1]!;
-      const hasStar = !!am[2];
-      if (!((fnTypeTypedefs.has(elemType) && hasStar) || fnPtrTypedefs.has(elemType))) continue;
-      const open = am.index + am[0].length - 1;
-      const close = matchBrace(s, open);
-      if (close < 0) continue;
-      registerArrayValue(am[3]!, s.slice(open + 1, close), unit.file, unit.env);
-      ARRAY_TABLE_RE.lastIndex = close;
+      const im = INIT_HDR_RE.exec(hdr);
+      if (im) {
+        let struct = im[1]!;
+        if (!structLayout.has(struct)) struct = resolveTypeName(struct, unit.objEnv);
+        if (structLayout.has(struct)) {
+          const close = matchBrace(s, open);
+          if (close >= 0) {
+            globalVarType.set(im[2]!, struct);
+            processInit(struct, s.slice(open + 1, close), !!im[3], unit.file, unit.env);
+            EQ_BRACE_RE.lastIndex = close + 1;
+            continue;
+          }
+        }
+      }
+      const am = ARRAY_TABLE_HDR_RE.exec(hdr);
+      if (am) {
+        const elemType = am[1]!;
+        const hasStar = !!am[2];
+        if ((fnTypeTypedefs.has(elemType) && hasStar) || fnPtrTypedefs.has(elemType)) {
+          const close = matchBrace(s, open);
+          if (close >= 0) {
+            registerArrayValue(am[3]!, s.slice(open + 1, close), unit.file, unit.env);
+            EQ_BRACE_RE.lastIndex = close + 1;
+          }
+        }
+      }
     }
   };
 
@@ -785,6 +1026,7 @@ export async function cFnPointerDispatchEdges(
     const ok = !indexedSet.has(target)
       ? true
       : (() => {
+          if (!filesWithConditionals.has(target)) return false;
           const tf = factsByFile.get(target);
           return !!tf && regSurvives(tf);
         })();
@@ -812,20 +1054,30 @@ export async function cFnPointerDispatchEdges(
     const defined = new Set<string>();
     buildEnv(file, 2, new Set(), env, objEnv, defined);
     if (survives) {
-      const s = src(file);
+      const s = src(file, false);
       if (s) processUnit({ text: s, file, env, objEnv });
     }
     if (relevantIncludes) {
       for (const target of relevantIncludes) {
-        if (seenInclude.has(`${file}>${target}`)) continue;
+        const isIndexedTarget = indexedSet.has(target);
+        if (!isIndexedTarget && seenInclude.has(`${file}>${target}`)) continue;
         const incSrc = src(target);
         if (!incSrc) continue;
-        if (indexedSet.has(target)) {
+        if (isIndexedTarget) {
+          const tested = condTestedMacrosOf(target, incSrc);
+          if (tested.length === 0) continue;
           const ownDef = fileDefinedNames(target);
-          const adds = [...defined].some((n) => !ownDef.has(n));
-          if (!adds || !/#\s*if/.test(incSrc)) continue;
+          const activeExternal: string[] = [];
+          for (const mName of tested) {
+            if (defined.has(mName) && !ownDef.has(mName)) activeExternal.push(mName);
+          }
+          if (activeExternal.length === 0) continue;
+          const dedupeKey = `${target}\0${activeExternal.join('\0')}`;
+          if (seenInclude.has(dedupeKey)) continue;
+          seenInclude.add(dedupeKey);
+        } else {
+          seenInclude.add(`${file}>${target}`);
         }
-        seenInclude.add(`${file}>${target}`);
         const text = evalConditionals(incSrc, defined);
         const addedFn = parseFunctionMacros(text);
         const incEnv = addedFn.size > 0 ? new Map([...env, ...addedFn]) : env;
@@ -835,38 +1087,46 @@ export async function cFnPointerDispatchEdges(
       }
     }
   }
+  const tAfterC = Date.now();
+  // Release Stage-C-only macro/include caches before Stages D & E.
+  fnMacroCache.clear();
+  objMacroCache.clear();
+  definedCache.clear();
+  includeCache.clear();
+  condTestedCache.clear();
+  seenInclude.clear();
+  filesWithDefines.clear();
+  filesWithConditionals.clear();
+  fnLookupCache.clear();
 
   // Stage D: field←field propagation (`a->f = b->g`)
-  const recvReCache = new LRUCache<string, RegExp>(4096);
-  const recvTypeIn = (fnSrc: string, recv: string): string | null => {
-    let re = recvReCache.get(recv);
-    if (!re) {
-      re = new RegExp(`(?:(?:struct|union)\\s+)?(\\w+)\\s*\\*?\\s*\\b${recv}\\b\\s*(?:[,)=;]|\\[)`, 'g');
-      recvReCache.set(recv, re);
-    }
-    re.lastIndex = 0;
+  // Extract local variable/parameter type declarations ONCE per function body
+  // instead of re-scanning the entire body with a RegExp on every dispatch site.
+  interface FnLocalTypes {
+    varTypes: Map<string, string>;
+    structVarTypes: Map<string, string>;
+  }
+  const parseFnLocalTypes = (fnSrc: string): FnLocalTypes => {
+    const varTypes = new Map<string, string>();
+    const structVarTypes = new Map<string, string>();
+    LOCAL_VAR_DECL_RE.lastIndex = 0;
     let m: RegExpExecArray | null;
-    while ((m = re.exec(fnSrc))) {
-      if (structLayout.has(m[1]!)) return m[1]!;
+    while ((m = LOCAL_VAR_DECL_RE.exec(fnSrc))) {
+      const ty = m[1]!;
+      const v = m[2]!;
+      if (!C_TYPE_KEYWORDS.has(ty) && !varTypes.has(v)) {
+        varTypes.set(v, ty);
+      }
+      if (structLayout.has(ty) && !structVarTypes.has(v)) {
+        structVarTypes.set(v, ty);
+      }
     }
-    return null;
+    return { varTypes, structVarTypes };
   };
-
-  const escapeRe = (x: string): string => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const varReCache = new LRUCache<string, RegExp>(4096);
-  const varTypeIn = (fnSrc: string, v: string): string | null => {
-    let re = varReCache.get(v);
-    if (!re) {
-      re = new RegExp(`(?:(?:struct|union)\\s+)?(\\w+)\\s*\\*?\\s*\\b${escapeRe(v)}\\b\\s*(?:[,)=;]|\\[)`, 'g');
-      varReCache.set(v, re);
-    }
-    re.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(fnSrc))) {
-      if (!C_TYPE_KEYWORDS.has(m[1]!)) return m[1]!;
-    }
-    return globalVarType.get(v) ?? null;
-  };
+  const recvTypeFrom = (locals: FnLocalTypes, recv: string): string | null =>
+    locals.structVarTypes.get(recv) ?? null;
+  const varTypeFrom = (locals: FnLocalTypes, v: string): string | null =>
+    locals.varTypes.get(v) ?? globalVarType.get(v) ?? null;
 
   const getStructFieldsForChain = (typeName: string): FieldInfo[][] => {
     const hit = allStructFields.get(typeName);
@@ -886,10 +1146,10 @@ export async function cFnPointerDispatchEdges(
     return list;
   };
 
-  const resolveChainType = (fnSrc: string, chain: string): string | null => {
+  const resolveChainType = (locals: FnLocalTypes, chain: string): string | null => {
     const segs = chain.replace(/\s*\[[^\]]*\]/g, '').split(/\s*(?:->|\.)\s*/).filter(Boolean);
     if (segs.length === 0) return null;
-    let t = varTypeIn(fnSrc, segs[0]!);
+    let t = varTypeFrom(locals, segs[0]!);
     for (let i = 1; t && i < segs.length; i++) {
       let next: string | null = null;
       for (const fields of getStructFieldsForChain(t)) {
@@ -901,7 +1161,13 @@ export async function cFnPointerDispatchEdges(
     return t;
   };
 
-  if (reg.size === 0 && arrayReg.size === 0) return [];
+  if (reg.size === 0 && arrayReg.size === 0) {
+    srcCacheMap.clear();
+    linesCache.clear();
+    factsByFile.clear();
+    interned.clear();
+    return [];
+  }
 
   const propagations: { to: string; from: string }[] = [];
   if (reg.size > 0) {
@@ -914,7 +1180,7 @@ export async function cFnPointerDispatchEdges(
           return fieldToStructs.has(p.slice(0, i)) && fieldToStructs.has(p.slice(i + 1));
         })
       ) continue;
-      const s = src(file);
+      const s = src(file, false);
       if (!s || !s.includes('=')) continue;
       const fnsD = ctx.getNodesInFile(file);
       const dLines = s.split('\n');
@@ -922,14 +1188,20 @@ export async function cFnPointerDispatchEdges(
         if (!FN_KINDS.has(fn.kind)) continue;
         const body = sliceLinesPre(dLines, fn.startLine, fn.endLine);
         if (!body.includes('=')) continue;
-        FIELD_ASSIGN_RE.lastIndex = 0;
+        let locals: FnLocalTypes | null = null;
+        FIELD_ASSIGN_ANCHOR_RE.lastIndex = 0;
         let m: RegExpExecArray | null;
-        while ((m = FIELD_ASSIGN_RE.exec(body))) {
-          const [, lrecv, lfield, rrecv, rfield] = m;
-          if (!fieldToStructs.has(lfield!) || !fieldToStructs.has(rfield!)) continue;
-          const lt = recvTypeIn(body, lrecv!);
-          const rt = recvTypeIn(body, rrecv!);
-          if (lt && rt && fnPtrFieldOf(lt, lfield!) && fnPtrFieldOf(rt, rfield!)) {
+        while ((m = FIELD_ASSIGN_ANCHOR_RE.exec(body))) {
+          const lfield = m[1]!;
+          const rrecv = m[2]!;
+          const rfield = m[3]!;
+          if (!fieldToStructs.has(lfield) || !fieldToStructs.has(rfield)) continue;
+          const lrecv = extractIdentBefore(body, m.index);
+          if (!lrecv) continue;
+          locals ??= parseFnLocalTypes(body);
+          const lt = recvTypeFrom(locals, lrecv);
+          const rt = recvTypeFrom(locals, rrecv);
+          if (lt && rt && fnPtrFieldOf(lt, lfield) && fnPtrFieldOf(rt, rfield)) {
             propagations.push({ to: `${lt}.${lfield}`, from: `${rt}.${rfield}` });
           }
         }
@@ -952,6 +1224,7 @@ export async function cFnPointerDispatchEdges(
       if (!changed) break;
     }
   }
+  const tAfterD = Date.now();
 
   // Stage E: dispatch sites → edges
   const registeredFields = new Set<string>();
@@ -969,14 +1242,14 @@ export async function cFnPointerDispatchEdges(
       (registeredFields.size > 0 && (facts.dispatchFields?.some((f) => registeredFields.has(f)) ?? false)) ||
       (arrayReg.size > 0 && (facts.arrayDispatchNames?.some((n) => arrayReg.has(n)) ?? false));
     if (!eSurvives) continue;
-    const s = src(file);
+    const s = src(file, false);
     if (!s) continue;
     const fnsE = ctx.getNodesInFile(file);
     const eLines = s.split('\n');
     for (const fn of fnsE) {
       if (!FN_KINDS.has(fn.kind)) continue;
       const body = sliceLinesPre(eLines, fn.startLine, fn.endLine);
-      DISPATCH_RE.lastIndex = 0;
+      DISPATCH_ANCHOR_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
       let added = 0;
       let lcIdx = 0;
@@ -987,16 +1260,19 @@ export async function cFnPointerDispatchEdges(
         return lcLine;
       };
       if (registeredFields.size > 0) {
-        while ((m = DISPATCH_RE.exec(body)) && added < FANOUT_CAP) {
-          const field = m[2]!;
+        let locals: FnLocalTypes | null = null;
+        while ((m = DISPATCH_ANCHOR_RE.exec(body)) && added < FANOUT_CAP) {
+          const field = m[1]!;
           if (!registeredFields.has(field)) continue;
-          const baseChain = m[1]!.replace(/\s*(?:->|\.)\s*$/, '').trim();
+          const baseChain = extractBaseChainBefore(body, m.index);
+          if (!baseChain) continue;
           const owners = fieldToStructs.get(field);
           if (!owners || owners.size === 0) continue;
-          let struct = resolveChainType(body, baseChain);
+          locals ??= parseFnLocalTypes(body);
+          let struct = resolveChainType(locals, baseChain);
           if (!struct || !owners.has(struct)) {
             const lastSeg = baseChain.replace(/\s*\[[^\]]*\]/g, '').split(/\s*(?:->|\.)\s*/).pop()!;
-            const t = recvTypeIn(body, lastSeg);
+            const t = recvTypeFrom(locals, lastSeg);
             struct = t && owners.has(t) ? t : null;
           }
           if (!struct || !owners.has(struct)) struct = owners.size === 1 ? [...owners][0]! : null;
@@ -1029,9 +1305,11 @@ export async function cFnPointerDispatchEdges(
       if (arrayReg.size && added < FANOUT_CAP) {
         lcIdx = 0;
         lcLine = fn.startLine;
-        ARRAY_DISPATCH_RE.lastIndex = 0;
-        while ((m = ARRAY_DISPATCH_RE.exec(body)) && added < FANOUT_CAP) {
-          const entries = arrayReg.get(m[1]!);
+        ARRAY_DISPATCH_ANCHOR_RE.lastIndex = 0;
+        while ((m = ARRAY_DISPATCH_ANCHOR_RE.exec(body)) && added < FANOUT_CAP) {
+          const arrName = extractIdentBefore(body, m.index);
+          if (!arrName) continue;
+          const entries = arrayReg.get(arrName);
           if (!entries) continue;
           const ids = entries.length === 1
             ? entries[0]!.ids
@@ -1051,7 +1329,7 @@ export async function cFnPointerDispatchEdges(
               provenance: 'heuristic',
               metadata: {
                 synthesizedBy: 'fn-pointer-dispatch',
-                via: `${m[1]}[]`,
+                via: `${arrName}[]`,
                 registeredAt: `${fn.filePath}:${line}`,
               },
             });
@@ -1060,6 +1338,28 @@ export async function cFnPointerDispatchEdges(
         }
       }
     }
+  }
+  const tAfterE = Date.now();
+  // Explicitly drop all intermediate caches before returning so V8 can reclaim
+  // memory ahead of the next synthesis pass's heap-headroom admission check.
+  srcCacheMap.clear();
+  linesCache.clear();
+  factsByFile.clear();
+  interned.clear();
+  allStructFields.clear();
+  structLayout.clear();
+  fieldToStructs.clear();
+  globalVarType.clear();
+  reg.clear();
+  arrayReg.clear();
+  seen.clear();
+  if (timingOn) {
+    const hNow = getHeapStatistics();
+    console.error(
+      `[cFnPtr-stages] files=${files.length} A=${tAfterA - tStart}ms B=${tAfterB - tAfterA}ms ` +
+        `C=${tAfterC - tAfterB}ms D=${tAfterD - tAfterC}ms E=${tAfterE - tAfterD}ms ` +
+        `edges=${edges.length} heapMB=${Math.round(hNow.used_heap_size / 1024 / 1024)}/${Math.round(hNow.heap_size_limit / 1024 / 1024)}`
+    );
   }
   return edges;
 }

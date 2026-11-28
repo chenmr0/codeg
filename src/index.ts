@@ -991,6 +991,7 @@ export class CodeGraph {
           let parseIndexesDeferred = false;
           let result: IndexResult;
           let resolutionDiagnostics: NonNullable<ResolutionResult['diagnostics']> = [];
+          const parseStartedAt = Date.now();
           try {
             if (bulkFts) {
               this.db.beginBulkNodeLoad();
@@ -1036,6 +1037,9 @@ export class CodeGraph {
                 this.db.endBulkNodeLoad();
               }
             }
+          }
+          if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+            console.error(`[phase-timing] parse-and-bulk-indexes=${Date.now() - parseStartedAt}ms`);
           }
 
           // A successful derived tail cannot certify extraction failures from
@@ -1113,10 +1117,15 @@ export class CodeGraph {
 
           }
 
+          const vocabStartedAt = Date.now();
           if (result.success && (result.filesIndexed > 0 || scopeChanged || extractionChanged || semanticChanged || this.queries.isNameSegmentVocabEmpty())) {
             this.queries.rebuildNameSegmentVocab();
           }
+          if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+            console.error(`[phase-timing] rebuild-vocab=${Date.now() - vocabStartedAt}ms`);
+          }
 
+          const maintStartedAt = Date.now();
           if (walValve) await walValve.foldNow();
           if (result.success && resolutionDiagnostics.length === 0 &&
               !options.signal?.aborted) this.publishRelationshipsReady();
@@ -1128,6 +1137,9 @@ export class CodeGraph {
           if (walValve) { walValve.stop(); await walValve.drain(); }
           if (result.success && result.filesIndexed > 0) {
             await this.db.runMaintenance();
+          }
+          if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+            console.error(`[phase-timing] wal-and-maintenance=${Date.now() - maintStartedAt}ms`);
           }
 
           // The orchestrator only sees extraction-phase counts; resolution and

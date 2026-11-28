@@ -238,4 +238,46 @@ void setup_sync(void) { reg(cb_v2); }
       cg.close();
     }
   });
+
+  it('handles #ifdef-guarded included registrations, chained struct dispatch, and NULL placeholders', async () => {
+    const dir = makeRepo({
+      'src/ops.h': `typedef int (*step_fn)(int v);
+struct vtable {
+  step_fn init;
+  step_fn run;
+};
+struct holder {
+  struct vtable *ops;
+};
+int fast_run(int v);
+#ifdef ENABLE_FAST_TABLE
+static struct vtable fast_vt = { .init = NULL, .run = fast_run };
+#endif
+`,
+      'src/driver.c': `#define ENABLE_FAST_TABLE 1
+#include "ops.h"
+
+int fast_run(int v) {
+  return v * 2;
+}
+
+int drive(const struct holder *h, int v) {
+  return h->ops->run(v);
+}
+`,
+    });
+
+    const cg = await CodeGraph.init(dir);
+    try {
+      await cg.indexAll();
+      const drive = cg.getNodesByName('drive').find((n) => n.filePath.endsWith('driver.c'))!;
+      const fastRun = cg.getNodesByName('fast_run').find((n) => n.filePath.endsWith('driver.c'))!;
+      const edges = cg
+        .getOutgoingEdges(drive.id)
+        .filter((e) => e.target === fastRun.id && e.metadata?.synthesizedBy === 'fn-pointer-dispatch');
+      expect(edges.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      cg.close();
+    }
+  });
 });
