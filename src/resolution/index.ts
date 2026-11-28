@@ -1622,7 +1622,7 @@ export class ReferenceResolver {
    */
   async resolveAndPersistBatched(
     onProgress?: (current: number, total: number) => void,
-    batchSize: number = 5000,
+    batchSize: number = 8000,
     options?: {
       dbPath?: string;
       bulkEdgeLoad?: { begin: () => void; end: () => void | Promise<void> };
@@ -1707,7 +1707,7 @@ export class ReferenceResolver {
     // already resolving batch k+1. Every RECYCLE_EVERY_BATCHES parallel batches
     // we pause prefetch for 1 step so the pool goes idle and releases its WAL
     // read marks via `recycleWorkers()` without dropping in-memory caches.
-    const RECYCLE_EVERY_BATCHES = 32;
+    const RECYCLE_EVERY_BATCHES = 20;
     let batchesSinceRecycle = 0;
     let workerWaitMs = 0;
     let createEdgesMs = 0;

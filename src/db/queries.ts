@@ -459,19 +459,21 @@ export class QueryBuilder {
     return stmt;
   }
   private static readonly BATCH_SIZES: readonly number[] = [32, 8, 1];
+  private static readonly EDGE_BATCH_SIZES: readonly number[] = [128, 32, 8, 1];
 
   private runBatched(
     kind: string,
     head: string,
     tuple: string,
-    rows: unknown[][]
+    rows: unknown[][],
+    sizes: readonly number[] = QueryBuilder.BATCH_SIZES
   ): void {
     if (rows.length === 0) return;
     let offset = 0;
     const batchSizes =
       process.env.CODEGRAPH_NO_BATCH_WRITES === '1'
         ? ([1] as const)
-        : QueryBuilder.BATCH_SIZES;
+        : sizes;
     for (const size of batchSizes) {
       while (rows.length - offset >= size) {
         const key = `${kind}:${size}`;
@@ -2313,7 +2315,8 @@ export class QueryBuilder {
       'insertEdges',
       'INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance) VALUES ',
       '(?,?,?,?,?,?,?)',
-      rows
+      rows,
+      QueryBuilder.EDGE_BATCH_SIZES
     );
   }
 
@@ -3466,7 +3469,7 @@ WHERE e.kind = 'imports'
    * original reference. A crash either leaves pending work or repeats this
    * invalidation; it cannot certify an unvisited edge as current.
    */
-  async invalidateCppMacroCalls(): Promise<string[]> {
+  async invalidateCppMacroCalls(options: { baselineOnly?: boolean } = {}): Promise<string[]> {
     const key = 'resolution:cpp-macro-evidence-v1';
     const cleanKey = 'resolution:cpp-macro-evidence-clean-v1';
     const previous = this.getMetadata(key);
@@ -3489,9 +3492,11 @@ WHERE e.kind = 'imports'
       publishClean();
       return [];
     }
-    if (previous === null) {
-      // Establish a pre-extraction baseline. Old content is upgraded through
-      // EXTRACTION_VERSION, not silently migrated by a no-change sync.
+    if (previous === null || options.baselineOnly) {
+      // Establish a pre-extraction or fresh-index post-parse baseline. A fresh
+      // database has no previously resolved `calls` edges to invalidate, and
+      // scanning `edges` before `idx_edges_kind` is built would full-scan all
+      // parse-time `contains` edges for zero matches.
       this.db.transaction(() => {
         this.setMetadata(key, fingerprint);
         publishClean();

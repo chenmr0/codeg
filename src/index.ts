@@ -1060,6 +1060,7 @@ export class CodeGraph {
 
           let needsResolution = false;
           try {
+            const postParsePrepStartedAt = Date.now();
             // A successful derived tail cannot certify extraction failures from
             // this same run, even if the process stops before final bookkeeping.
             if (result.filesErrored > 0 || result.errors.some(diagnostic =>
@@ -1074,7 +1075,7 @@ export class CodeGraph {
               });
             }
 
-            await this.queries.invalidateCppMacroCalls();
+            await this.queries.invalidateCppMacroCalls({ baselineOnly: freshDb });
             needsResolution = result.filesIndexed > 0 || scopeChanged || semanticChanged ||
               this.queries.getUnresolvedReferencesCount() > 0 || this.needsSynthesisRetry() ||
               this.queries.getMetadata(SYNTHESIS_COMPLETED_VERSION) !== SYNTHESIS_VERSION;
@@ -1102,6 +1103,9 @@ export class CodeGraph {
             this.publishSymbolsReady(result.success && !options.signal?.aborted &&
               result.filesErrored === 0 && !result.errors.some(error =>
                 error.severity === 'error' || isDeclarationMacroRecoverySkipped(error)));
+            if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+              console.error(`[phase-timing] post-parse-prep=${Date.now() - postParsePrepStartedAt}ms`);
+            }
 
             // Resolve references to create call/import/extends edges
             if (result.success && needsResolution) {

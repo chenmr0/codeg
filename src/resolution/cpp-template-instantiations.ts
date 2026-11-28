@@ -56,7 +56,9 @@ const DECLARATION_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 // Exclude lowercase `.c` files (pure C translation units cannot hold C++ templates or instantiations).
-const CPP_FILE = /\.C$|\.(?:h|cc|cpp|cxx|hpp|hh|hxx|cppm|ipp|inl|tcc)$/i;
+// Note: `.C` (uppercase, Unix C++) is checked case-sensitively so `/i` cannot match `.c`.
+const CPP_EXT_CI = /\.(?:h|cc|cpp|cxx|hpp|hh|hxx|cppm|ipp|inl|tcc)$/i;
+const isCppTemplateFile = (file: string): boolean => file.endsWith('.C') || CPP_EXT_CI.test(file);
 const IDENTIFIER = /^[A-Za-z_]\w*$/;
 const VALUE_CALL = /^([A-Za-z_]\w*)\.([A-Za-z_]\w*)$/;
 const CV_QUALIFIER = /\b(?:const|volatile|typename|mutable|static)\b/g;
@@ -378,6 +380,8 @@ class TemplateInstantiations {
   private blanked: { file: string; line: number; text: string } | null = null;
   private scanned = 0;
   private scannedFiles = new Set<string>();
+  private cppFilesRead = 0;
+  private finishFilesRead = 0;
   private aliasesWalk: ReturnType<typeof cppNamespaceAliasWalk> = null;
 
   constructor(
@@ -414,11 +418,12 @@ class TemplateInstantiations {
       this.queries.getFileCount() > 0;
     const candidateFiles = hasTrackedFiles
       ? this.queries.getFilePathsByLanguage('cpp')
-      : this.ctx.getAllFiles().filter((f) => CPP_FILE.test(f));
+      : this.ctx.getAllFiles().filter(isCppTemplateFile);
 
     for (const file of candidateFiles) {
-      if (!CPP_FILE.test(file)) continue;
+      if (!isCppTemplateFile(file)) continue;
       this.scannedFiles.add(file);
+      this.cppFilesRead++;
       if ((++this.scanned & 63) === 0) await this.onYield();
       const text = this.ctx.scanFile ? this.ctx.scanFile(file) : this.ctx.readFile(file);
       if (!text) continue;
@@ -435,7 +440,11 @@ class TemplateInstantiations {
   }
 
   get scannedCppCount(): number {
-    return this.scannedFiles.size;
+    return this.cppFilesRead;
+  }
+
+  get finishedHeaderCount(): number {
+    return this.finishFilesRead;
   }
 
   /**
@@ -444,8 +453,9 @@ class TemplateInstantiations {
    */
   async finishScan(): Promise<void> {
     for (const file of this.ctx.getAllFiles()) {
-      if (!CPP_FILE.test(file) || this.scannedFiles.has(file)) continue;
+      if (!isCppTemplateFile(file) || this.scannedFiles.has(file)) continue;
       this.scannedFiles.add(file);
+      this.finishFilesRead++;
       if ((++this.scanned & 63) === 0) await this.onYield();
       const text = this.ctx.scanFile ? this.ctx.scanFile(file) : this.ctx.readFile(file);
       if (!text) continue;
@@ -1239,8 +1249,8 @@ export async function cppTemplateArgumentEdges(
   }
   if (timingOn) {
     console.error(
-      `[cppTemplateArgs-stages] cppFiles=${reader.scannedCppCount} declared=${declared.size} ` +
-        `refs=${refs.length} groups=${groups.size} edges=${edges.length} ` +
+      `[cppTemplateArgs-stages] cppFiles=${reader.scannedCppCount} finishFiles=${reader.finishedHeaderCount} ` +
+        `declared=${declared.size} refs=${refs.length} groups=${groups.size} edges=${edges.length} ` +
         `readMs=${tRead - t0} refsMs=${tRefs - tRead} throughMs=${tThrough - tRefs} ` +
         `finishMs=${tFinishMs} resolveMs=${Date.now() - tResolve0}`
     );
