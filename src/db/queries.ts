@@ -2264,27 +2264,29 @@ export class QueryBuilder {
     })();
   }
 
-  /** Flush staged synthesis edges to the graph in bounded in-SQLite batches. */
-  flushSynthesisEdgeStaging(batchSize: number = 10_000): number {
+  /** Flush staged synthesis edges to the graph in (source, target) index order. */
+  flushSynthesisEdgeStaging(_batchSize: number = 10_000): number {
     this.stageSynthBatchStmt = null;
     const stats = this.db
-      .prepare('SELECT COUNT(*) AS count, COALESCE(MAX(seq), 0) AS maxSeq FROM _codegraph_synthesis_edges')
-      .get() as { count: number; maxSeq: number };
+      .prepare('SELECT COUNT(*) AS count FROM _codegraph_synthesis_edges')
+      .get() as { count: number };
     const total = stats.count;
     if (total > 0) {
-      const step = Math.max(1, Math.floor(batchSize));
-      const flushStmt = this.db.prepare(`
-        INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance)
-        SELECT s.source, s.target, s.kind, s.metadata, s.line, s.col, s.provenance
-        FROM _codegraph_synthesis_edges s
-        WHERE s.seq > ? AND s.seq <= ?
-          AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.source)
-          AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.target)
-        ORDER BY s.seq
-      `);
-      for (let lo = 0; lo < stats.maxSeq; lo += step) {
-        flushStmt.run(lo, lo + step);
-      }
+      // Every staged row has a unique (source, target) pair (UNIQUE constraint),
+      // so walking that covering index in (source, target) order produces the
+      // exact same edge set as seq order while turning nodes(id),
+      // idx_edges_identity(source, target, ...), and idx_edges_source_kind
+      // writes into sequential cache-coherent B-tree accesses inside one txn.
+      this.db.transaction(() => {
+        this.db.exec(`
+          INSERT OR IGNORE INTO edges (source, target, kind, metadata, line, col, provenance)
+          SELECT s.source, s.target, s.kind, s.metadata, s.line, s.col, s.provenance
+          FROM _codegraph_synthesis_edges s
+          WHERE EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.source)
+            AND EXISTS (SELECT 1 FROM nodes n WHERE n.id = s.target)
+          ORDER BY s.source, s.target
+        `);
+      })();
     }
     this.db.exec('DROP TABLE IF EXISTS _codegraph_synthesis_edges');
     try { this.db.pragma('temp_store = MEMORY'); } catch { /* best effort */ }
@@ -3633,6 +3635,18 @@ WHERE e.kind = 'imports'
     return this.db
       .prepare('SELECT (SELECT COUNT(*) FROM nodes) AS nodes, (SELECT COUNT(*) FROM edges) AS edges')
       .get() as { nodes: number; edges: number };
+  }
+
+  /** Lightweight node count (avoids scanning millions of edges). */
+  getNodeCount(): number {
+    const row = this.db.prepare('SELECT COUNT(*) AS count FROM nodes').get() as { count: number } | undefined;
+    return row?.count ?? 0;
+  }
+
+  /** O(threshold) check whether `nodes` has at least `threshold` rows (<1ms on multi-GB DBs). */
+  hasAtLeastNodes(threshold: number): boolean {
+    if (threshold <= 0) return true;
+    return this.db.prepare('SELECT 1 FROM nodes LIMIT 1 OFFSET ?').get(threshold - 1) !== undefined;
   }
 
   /**

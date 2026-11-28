@@ -2181,7 +2181,7 @@ export class CodeGraph {
             reextract ||
             this.queries.isNameSegmentVocabEmpty() ||
             changed.length > 200 ||
-            this.queries.getNodeAndEdgeCount().nodes < 20_000;
+            !this.queries.hasAtLeastNodes(20_000);
           if (shouldFullRebuild) this.queries.rebuildNameSegmentVocab();
           else if (changed.length > 0) this.queries.insertNameSegmentsForFiles(changed);
           if (this.queries.hasNullGeneratedFiles()) this.queries.backfillGeneratedFlags(this.projectRoot);

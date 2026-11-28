@@ -42,8 +42,10 @@ export const CPP_TEMPLATE_SITE_CAP = 1024;
 const MAX_TEMPLATE_HOPS = 4;
 const MAX_ARGUMENT_LIST = 64 * 1024;
 const HEAD_WINDOW = 400;
-const MAX_FILES_HELD = 4096;
-const MAX_TEMPLATES_HELD = 1024;
+const MAX_FILES_HELD = 512;
+const MAX_TEMPLATES_HELD = 512;
+const MAX_INCLUDERS_HELD = 256;
+const MAX_SEEN_HELD = 65_536;
 
 const CLASS_KINDS: ReadonlySet<string> = new Set(['class', 'struct', 'union']);
 const FUNCTION_KINDS: ReadonlySet<string> = new Set(['function', 'method']);
@@ -370,9 +372,9 @@ class TemplateInstantiations {
   private readonly templates = new Map<string, readonly Template[]>();
   private readonly written = new LRUCache<string, WrittenTemplate>(MAX_TEMPLATES_HELD);
   private readonly calls = new Map<string, readonly Call[] | null>();
-  private readonly seen = new Map<string, boolean>();
+  private readonly seen = new LRUCache<string, boolean>(MAX_SEEN_HELD);
   private includedBy: Map<string, string[]> | null = null;
-  private readonly includers = new Map<string, ReadonlySet<string>>();
+  private readonly includers = new LRUCache<string, ReadonlySet<string>>(MAX_INCLUDERS_HELD);
   private readonly values = new Map<string, ReadonlySet<string>>();
   private readonly filesNaming = new Map<string, string[]>();
   private readonly typedFiles: string[] = [];
@@ -773,12 +775,26 @@ class TemplateInstantiations {
     let seen = this.seen.get(key);
     if (seen === undefined) {
       const includers = this.includersOf(decl.filePath);
-      seen = includers.has(file) || this.includersOf(file).has(decl.filePath);
-      if (!seen) {
-        for (const unit of this.includersOf(file)) {
-          if (includers.has(unit)) {
-            seen = true;
-            break;
+      if (includers.has(file)) {
+        seen = true;
+      } else {
+        const fileIncluders = this.includersOf(file);
+        if (fileIncluders.has(decl.filePath)) {
+          seen = true;
+        } else if (includers.size === 0 || fileIncluders.size === 0) {
+          seen = false;
+        } else {
+          // Always iterate the smaller includer set when checking shared TUs.
+          const [smaller, larger] =
+            fileIncluders.size <= includers.size
+              ? [fileIncluders, includers]
+              : [includers, fileIncluders];
+          seen = false;
+          for (const unit of smaller) {
+            if (larger.has(unit)) {
+              seen = true;
+              break;
+            }
           }
         }
       }
@@ -813,6 +829,10 @@ class TemplateInstantiations {
     this.written.set(template.key, out);
     const { name } = template;
     for (const file of this.filesNaming.get(name) ?? []) {
+      // Visibility gate BEFORE reading/stripping/parsing the candidate file:
+      // `isTemplate()` below requires `this.sees(file, template.node)`, so a
+      // file that cannot see the template declaration can never contribute.
+      if (!this.sees(file, template.node)) continue;
       if ((++this.scanned & 15) === 0) await this.onYield();
       const source = this.source(file);
       if (!source) continue;

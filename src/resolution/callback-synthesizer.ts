@@ -2254,7 +2254,9 @@ export async function synthesizeCallbackEdges(
   ctx: ResolutionContext,
   options: { replaceExisting?: boolean } = {},
 ): Promise<SynthesisResult> {
-  const graphNodes = queries.getNodeAndEdgeCount().nodes;
+  const graphNodes = typeof queries.getNodeCount === 'function'
+    ? queries.getNodeCount()
+    : queries.getNodeAndEdgeCount().nodes;
   const diagnostics: ResolutionDiagnostic[] = [];
   const report = (diagnostic: ResolutionDiagnostic): void => {
     diagnostics.push(diagnostic);
