@@ -46,7 +46,7 @@ port.on('message', (message: WorkerMessage) => {
       db = opened.db;
       db.pragma('busy_timeout = 30000');
       db.pragma('query_only = ON');
-      db.pragma('cache_size = -64000');
+      db.pragma('cache_size = -32000');
       queries = new QueryBuilder(db);
       resolver = new ReferenceResolver(message.projectRoot, queries);
       resolver.initialize();
@@ -68,7 +68,7 @@ port.on('message', (message: WorkerMessage) => {
       db = reopened.db;
       db.pragma('busy_timeout = 30000');
       db.pragma('query_only = ON');
-      db.pragma('cache_size = -64000');
+      db.pragma('cache_size = -32000');
       queries.rebind(db);
       port.postMessage({ type: 'recycled', id: message.id });
       return;

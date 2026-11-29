@@ -100,7 +100,14 @@ export function resolveResolverPoolSize(options: {
     1.5 * 1024 * 1024 * 1024
   );
   const memoryCap = Math.floor((options.availableMemoryBytes * 0.7) / perWorker);
-  const size = Math.min(cpuCap, memoryCap);
+  // On 8+ GiB Chromium-class databases without generous RAM headroom (< 2.5× DB),
+  // cap automatic workers at 4 so workers do not evict the DB from OS page cache.
+  const pageCacheCap =
+    options.databaseSizeBytes >= 8 * 1024 ** 3 &&
+    options.availableMemoryBytes < options.databaseSizeBytes * 2.5
+      ? 4
+      : MAX_AUTOMATIC_WORKERS;
+  const size = Math.min(cpuCap, memoryCap, pageCacheCap);
   return size >= 2 ? size : null;
 }
 

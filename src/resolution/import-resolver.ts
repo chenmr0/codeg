@@ -48,9 +48,17 @@ const CPP_EXPLICIT_EXT = /\.(?:h|hh|hpp|hxx|h\+\+|c|cc|cpp|cxx|inl|ipp|tcc|inc|d
  */
 const NON_RELATIVE_CPP_IMPORT_CACHE = new WeakMap<ResolutionContext, Map<string, string | null>>();
 const NON_RELATIVE_CPP_IMPORT_CAP = 262_144;
+/**
+ * Per-context map of normalized C/C++ include directory -> lowercased immediate
+ * child entry names (from both `fs.readdirSync` and indexed `getAllFiles()`).
+ * Lets `resolveCppIncludePath` skip impossible `dir/importPath` probes in O(1)
+ * without millions of Windows NTFS `existsSync` syscalls on missing headers.
+ */
+const CPP_INCLUDE_DIR_CHILDREN = new WeakMap<ResolutionContext, Map<string, ReadonlySet<string>>>();
 
 export function clearImportPathCache(context: ResolutionContext): void {
   NON_RELATIVE_CPP_IMPORT_CACHE.delete(context);
+  CPP_INCLUDE_DIR_CHILDREN.delete(context);
 }
 
 /**
@@ -548,6 +556,52 @@ function loadCppIncludeDirsHeuristic(projectRoot: string): string[] {
   return dirs;
 }
 
+function cppIncludeDirChildren(
+  includeDirs: readonly string[],
+  context: ResolutionContext,
+): Map<string, ReadonlySet<string>> {
+  let cached = CPP_INCLUDE_DIR_CHILDREN.get(context);
+  if (cached) return cached;
+  const projectRoot = context.getProjectRoot();
+  const map = new Map<string, Set<string>>();
+  const normalizedDirs: string[] = [];
+  for (const dir of includeDirs) {
+    const norm = (dir.includes('\\') ? dir.replace(/\\/g, '/') : dir).replace(/\/+$/, '');
+    if (map.has(norm)) continue;
+    const set = new Set<string>();
+    try {
+      const full = norm === '' || norm === '.' ? projectRoot : path.join(projectRoot, norm);
+      for (const entry of fs.readdirSync(full)) {
+        set.add(entry.toLowerCase());
+      }
+    } catch {
+      // Directory may only exist virtually in DB-backed tests.
+    }
+    map.set(norm, set);
+    normalizedDirs.push(norm);
+  }
+  // Union immediate children from indexed files so DB-only unit tests without
+  // on-disk directories still resolve identically.
+  if (normalizedDirs.length > 0) {
+    for (const rawFile of context.getAllFiles()) {
+      const f = rawFile.includes('\\') ? rawFile.replace(/\\/g, '/') : rawFile;
+      for (let i = 0; i < normalizedDirs.length; i++) {
+        const dir = normalizedDirs[i]!;
+        if (dir === '' || dir === '.') {
+          const slash = f.indexOf('/');
+          map.get(dir)!.add((slash >= 0 ? f.slice(0, slash) : f).toLowerCase());
+        } else if (f.length > dir.length && f.startsWith(dir) && f.charCodeAt(dir.length) === 47) {
+          const restStart = dir.length + 1;
+          const slash = f.indexOf('/', restStart);
+          map.get(dir)!.add((slash >= 0 ? f.slice(restStart, slash) : f.slice(restStart)).toLowerCase());
+        }
+      }
+    }
+  }
+  CPP_INCLUDE_DIR_CHILDREN.set(context, map);
+  return map;
+}
+
 /**
  * Resolve a C/C++ include path by searching include directories.
  * Called as a fallback after relative and aliased resolution fail.
@@ -561,11 +615,30 @@ function resolveCppIncludePath(
   if (includeDirs.length === 0) return null;
   const hasExplicitExt = CPP_EXPLICIT_EXT.test(importPath);
   const extensions = hasExplicitExt ? [] : (EXTENSION_RESOLUTION[language] ?? []);
+  const canFilterByChild = !importPath.includes('..');
+  const slashIdx = importPath.indexOf('/');
+  const firstSegLower = (slashIdx > 0 ? importPath.slice(0, slashIdx) : importPath).toLowerCase();
+  const childrenByDir = canFilterByChild ? cppIncludeDirChildren(includeDirs, context) : null;
 
   for (const dir of includeDirs) {
-    const normalizedDir = dir.includes('\\') ? dir.replace(/\\/g, '/') : dir;
+    const normalizedDir = (dir.includes('\\') ? dir.replace(/\\/g, '/') : dir).replace(/\/+$/, '');
+    if (childrenByDir) {
+      const children = childrenByDir.get(normalizedDir);
+      if (children) {
+        if (slashIdx > 0) {
+          if (!children.has(firstSegLower)) continue;
+        } else if (hasExplicitExt) {
+          if (!children.has(firstSegLower)) continue;
+        } else if (
+          !children.has(firstSegLower) &&
+          !extensions.some((ext) => children.has(firstSegLower + ext))
+        ) {
+          continue;
+        }
+      }
+    }
     // Try as-is first (99.9% of C/C++ `#include`s already include their extension).
-    const direct = normalizedDir + '/' + importPath;
+    const direct = normalizedDir ? normalizedDir + '/' + importPath : importPath;
     if (context.fileExists(direct)) return direct;
     for (const ext of extensions) {
       const candidate = direct + ext;

@@ -17,16 +17,18 @@ const CPP_NS_MACROS = new WeakMap<
     closers: Map<string, number>;
     aliases: Map<string, string>;
     heads: Set<string>;
-    openerRegex: RegExp | null;
+    openerRegexes: RegExp[];
   }
 >();
-const CPP_NS_FRAMES = new WeakMap<ResolutionContext, LRUCache<string, Array<{ start: number; end: number; path: string[] }>>>();
+const EMPTY_FRAMES: ReadonlyArray<{ start: number; end: number; path: string[] }> = [];
+/** Per-file namespace macro frames (~99%+ share `EMPTY_FRAMES`; uncapped Map avoids disk re-reads on 150k-file repos). */
+const CPP_NS_FRAMES = new WeakMap<ResolutionContext, Map<string, ReadonlyArray<{ start: number; end: number; path: string[] }>>>();
 /** A closing macro's body: `}` / `} }`, maybe beside a pragma macro (`PYBIND11_WARNING_POP }`). */
 const CPP_CLOSER_BODY = /^(?:[A-Za-z_]\w*\s+)*\}(?:\s*\})*\s*;?$/;
 const CPP_NS_ALIASES = new WeakMap<ResolutionContext, Map<string, string>>();
 const FILE_NS_ALIASES = new WeakMap<ResolutionContext, Map<string, ReadonlyMap<string, string>>>();
 const TRANSITIVE_NS_ALIASES = new WeakMap<ResolutionContext, LRUCache<string, ReadonlyMap<string, string>>>();
-const NS_FRAMES_CAP = 4_096;
+const IS_SMALL_REPO = new WeakMap<ResolutionContext, boolean>();
 const TRANSITIVE_NS_ALIASES_CAP = 16_384;
 const EMPTY_ALIAS_MAP: ReadonlyMap<string, string> = new Map();
 const HEADER_EXT = /\.(?:h|hh|hpp|hxx|h\+\+|inl|ipp|tcc)$/i;
@@ -126,7 +128,12 @@ export function cppNamespaceAliasesForFile(
 
   // Small repos (unit tests / tiny projects): keep whole-project visibility so
   // synthetic tests without explicit `#include` wiring still match.
-  if (context.getAllFiles().length <= 64) {
+  let isSmall = IS_SMALL_REPO.get(context);
+  if (isSmall === undefined) {
+    isSmall = context.getAllFiles().length <= 64;
+    IS_SMALL_REPO.set(context, isSmall);
+  }
+  if (isSmall) {
     const all = cppNamespaceAliases(context);
     memo.set(filePath, all);
     return all;
@@ -214,7 +221,7 @@ function cppNamespaceMacros(context: ResolutionContext): {
   closers: Map<string, number>;
   aliases: Map<string, string>;
   heads: Set<string>;
-  openerRegex: RegExp | null;
+  openerRegexes: RegExp[];
 } {
   const hit = CPP_NS_MACROS.get(context);
   if (hit) return hit;
@@ -271,11 +278,13 @@ function cppNamespaceMacros(context: ResolutionContext): {
     if (path[0]) heads.add(path[0]);
   }
   const allOpenerNames = [...openers.keys(), ...openerFns];
-  const openerRegex =
-    allOpenerNames.length > 0 && allOpenerNames.length <= 64
-      ? new RegExp(`\\b(?:${allOpenerNames.join('|')})\\b`)
-      : null;
-  const macros = { openers, openerFns, closers, aliases, heads, openerRegex };
+  // Chunk into regexes of 64 names so even repos with >64 namespace-opening
+  // macros (e.g. Chromium) still skip splitting files that mention none of them.
+  const openerRegexes: RegExp[] = [];
+  for (let i = 0; i < allOpenerNames.length; i += 64) {
+    openerRegexes.push(new RegExp(`\\b(?:${allOpenerNames.slice(i, i + 64).join('|')})\\b`));
+  }
+  const macros = { openers, openerFns, closers, aliases, heads, openerRegexes };
   CPP_NS_MACROS.set(context, macros);
   return macros;
 }
@@ -307,37 +316,45 @@ export function cppNameMacros(context: ResolutionContext): ReadonlyMap<string, s
 }
 
 /** The line ranges of a C / C++ file each namespace macro opens, with the namespace path it opens. */
-export function cppMacroNamespaceFrames(file: string, context: ResolutionContext): Array<{ start: number; end: number; path: string[] }> {
+export function cppMacroNamespaceFrames(file: string, context: ResolutionContext): ReadonlyArray<{ start: number; end: number; path: string[] }> {
   let memo = CPP_NS_FRAMES.get(context);
   if (!memo) {
-    memo = new LRUCache(NS_FRAMES_CAP);
+    memo = new Map();
     CPP_NS_FRAMES.set(context, memo);
   }
   const hit = memo.get(file);
   if (hit) return hit;
-  const frames: Array<{ start: number; end: number; path: string[] }> = [];
-  const { openers, openerFns, closers, aliases, openerRegex } = cppNamespaceMacros(context);
-  if (openers.size > 0 || openerFns.size > 0) {
+  const { openers, openerFns, closers, aliases, openerRegexes } = cppNamespaceMacros(context);
+  let frames: Array<{ start: number; end: number; path: string[] }> | null = null;
+  if (openerRegexes.length > 0) {
     // Use non-evicting `readForScan` so scanning candidate files does not thrash
     // the hot `fileCache` LRU during qualified-name resolution.
     const source = readForScan(file, context);
-    if (source && (!openerRegex || openerRegex.test(source))) {
+    if (source && openerRegexes.some((re) => re.test(source))) {
       const lines = source.split(/\r?\n/);
       const open: Array<{ start: number; path: string[] }> = [];
-      lines.forEach((text, i) => {
+      for (let i = 0; i < lines.length; i++) {
+        const text = lines[i]!;
         const m = /^[ \t]*([A-Z_][A-Z0-9_]*)(?:\(\s*([A-Za-z_]\w*)?\s*\))?[ \t]*;?[ \t]*(?:\/\/.*|\/\*.*\*\/[ \t]*)?\r?$/.exec(text);
         const token = m?.[1];
-        if (!token) return;
+        if (!token) continue;
         const arg = m[2];
         const path = arg !== undefined && openerFns.has(token) ? [aliases.get(arg) ?? arg] : arg === undefined ? openers.get(token) : undefined;
         if (path) open.push({ start: i + 1, path });
-        else if (closers.has(token) && open.length > 0) frames.push({ ...open.pop()!, end: i + 1 });
-      });
-      for (const frame of open) frames.push({ ...frame, end: lines.length });
+        else if (closers.has(token) && open.length > 0) {
+          frames ??= [];
+          frames.push({ ...open.pop()!, end: i + 1 });
+        }
+      }
+      for (const frame of open) {
+        frames ??= [];
+        frames.push({ ...frame, end: lines.length });
+      }
     }
   }
-  memo.set(file, frames);
-  return frames;
+  const result = frames ?? EMPTY_FRAMES;
+  memo.set(file, result);
+  return result;
 }
 
 /** Drop the per-context namespace memos (see ReferenceResolver.clearCaches). */
@@ -347,4 +364,5 @@ export function clearCppNamespaceMemos(context: ResolutionContext): void {
   CPP_NS_ALIASES.delete(context);
   FILE_NS_ALIASES.delete(context);
   TRANSITIVE_NS_ALIASES.delete(context);
+  IS_SMALL_REPO.delete(context);
 }

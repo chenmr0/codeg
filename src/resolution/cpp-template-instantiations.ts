@@ -376,7 +376,7 @@ class TemplateInstantiations {
   private fileToId: Map<string, number> | null = null;
   private includeWordCount = 0;
   private includedByIds: Map<number, number[]> | null = null;
-  private readonly includerBits = new LRUCache<number, Uint32Array>(4096);
+  private readonly includerBits = new LRUCache<number, Uint32Array>(8192);
   private readonly values = new Map<string, ReadonlySet<string>>();
   /** `null` sentinel marks names exceeding `CPP_TEMPLATE_SITE_CAP` so hot names (`vector`, `static_cast`) don't retain 100k+ file lists. */
   private readonly filesNaming = new Map<string, string[] | null>();
@@ -803,13 +803,14 @@ class TemplateInstantiations {
   }
 
   private includersBitsOf(fileId: number): Uint32Array {
-    const hit = this.includerBits.get(fileId);
-    if (hit !== undefined) return hit;
     const direct = this.includedByIds!.get(fileId);
     if (!direct || direct.length === 0) {
-      this.includerBits.set(fileId, EMPTY_BITS);
+      // Never insert EMPTY_BITS into the LRU: 100k+ `.cc` translation units have
+      // no includers and would evict hot header bitsets on Chromium-scale repos.
       return EMPTY_BITS;
     }
+    const hit = this.includerBits.get(fileId);
+    if (hit !== undefined) return hit;
     const words = this.includeWordCount;
     const bits = new Uint32Array(words);
     const queue: number[] = [fileId];

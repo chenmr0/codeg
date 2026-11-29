@@ -37,6 +37,99 @@ import { cppIncluderChecker, cppTransitiveIncludes, isCppReachableViaInclude } f
 import { isTestFile } from '../search/query-utils';
 
 /**
+ * Per-`lines` array index of line numbers containing `receiverName`.
+ * Keyed by the immutable `lines` array from `ResolutionTextCache` via WeakMap,
+ * so entries are GC'd automatically on eviction and can never serve stale lines
+ * even if a caller replaces file contents without clearing resolver caches.
+ */
+const CPP_FILE_RECEIVER_LINES = new WeakMap<readonly string[], Map<string, readonly number[]>>();
+/**
+ * Per-`headerLines` memo of the first non-auto raw declarator type for
+ * `receiverName` in a companion header. Keyed on the immutable `headerLines`
+ * array so deletion or edits to a header immediately invalidate naturally.
+ */
+const CPP_HEADER_RECEIVER_MEMO = new WeakMap<readonly string[], Map<string, string | null>>();
+
+function receiverMatchingLines(lines: readonly string[], receiverName: string): readonly number[] {
+  let byReceiver = CPP_FILE_RECEIVER_LINES.get(lines);
+  if (!byReceiver) {
+    byReceiver = new Map();
+    CPP_FILE_RECEIVER_LINES.set(lines, byReceiver);
+  }
+  const hit = byReceiver.get(receiverName);
+  if (hit !== undefined) return hit;
+  const matched: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i]!.indexOf(receiverName) >= 0) matched.push(i);
+  }
+  if (byReceiver.size < 256) byReceiver.set(receiverName, matched);
+  return matched;
+}
+
+function lastIndexAtOrBefore(sorted: readonly number[], target: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid]! <= target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
+function headerReceiverRawType(
+  headerPath: string,
+  receiverName: string,
+  context: ResolutionContext,
+): string | null {
+  const headerIndex = context.getCppReceiverDeclarations?.(headerPath, receiverName);
+  if (headerIndex) {
+    for (const declaration of headerIndex.declarations) {
+      const normalized = normalizeCppTypeName(declaration.rawType);
+      if (normalized && normalized !== 'auto') {
+        return declaration.rawType.trim();
+      }
+    }
+    return null;
+  }
+
+  const headerLines = context.getFileLines
+    ? context.getFileLines(headerPath)
+    : context.readFile(headerPath)?.split(/\r?\n/);
+  if (!headerLines || headerLines.length === 0) return null;
+
+  let byReceiver = CPP_HEADER_RECEIVER_MEMO.get(headerLines);
+  if (!byReceiver) {
+    byReceiver = new Map();
+    CPP_HEADER_RECEIVER_MEMO.set(headerLines, byReceiver);
+  }
+  const hit = byReceiver.get(receiverName);
+  if (hit !== undefined) return hit;
+
+  let found: string | null = null;
+  const matched = receiverMatchingLines(headerLines, receiverName);
+  if (matched.length > 0) {
+    const regexes = getCppReceiverRegexes(receiverName);
+    const headerNonCode = cppNonCodeLines(headerPath, context);
+    for (let m = 0; m < matched.length; m++) {
+      const h = matched[m]!;
+      const rawLine = headerLines[h]!;
+      if (!regexes.receiverPattern.test(rawLine)) continue;
+      const line = maybeBlankCppLiterals(rawLine, h + 1, headerNonCode);
+      const rawHeaderType = line.match(regexes.declaratorRegex)?.[1] ?? matchMultiDeclarator(line, receiverName);
+      if (!rawHeaderType) continue;
+      const normalized = normalizeCppTypeName(rawHeaderType);
+      if (normalized && normalized !== 'auto') {
+        found = rawHeaderType.trim();
+        break;
+      }
+    }
+  }
+  if (byReceiver.size < 256) byReceiver.set(receiverName, found);
+  return found;
+}
+
+/**
  * Try to resolve a path-like reference (e.g., "snippets/drawer-menu.liquid")
  * by matching the filename against file nodes.
  */
@@ -1080,83 +1173,63 @@ function inferCppReceiverRawType(
   const lineCount = indexed?.lineCount ?? lines!.length;
   if (indexed && lineCount === 1 && indexed.lineText(0) === '') return null;
   const callLineIndex = Math.max(0, Math.min(lineCount - 1, ref.line - 1));
-  let regexes: CppReceiverRegexes | null = indexed ? null : getCppReceiverRegexes(receiverName);
-  const nonCode = indexed ? null : cppNonCodeLines(ref.filePath, context);
+  const matchingLines = indexed ? null : receiverMatchingLines(lines!, receiverName);
+  const start = indexed
+    ? lastDeclarationBefore(indexed.declarations, callLineIndex)
+    : lastIndexAtOrBefore(matchingLines!, callLineIndex);
+  if (start >= 0) {
+    const regexes: CppReceiverRegexes | null = indexed ? null : getCppReceiverRegexes(receiverName);
+    const nonCode = indexed ? null : cppNonCodeLines(ref.filePath, context);
+    for (let k = start; k >= 0; k--) {
+      const declaration = indexed?.declarations[k];
+      const lineIdx = indexed ? declaration!.line : matchingLines![k]!;
+      const rawLine = indexed ? indexed.lineText(lineIdx) : lines![lineIdx];
+      if (!rawLine) continue;
+      if (!indexed && !regexes!.receiverPattern.test(rawLine)) continue;
+      const line = nonCode ? maybeBlankCppLiterals(rawLine, lineIdx + 1, nonCode) : rawLine;
+      if (!line.trim()) continue;
 
-  const start = indexed ? lastDeclarationBefore(indexed.declarations, callLineIndex) : callLineIndex;
-  for (let i = start; i >= 0; i--) {
-    const declaration = indexed?.declarations[i];
-    const rawLine = indexed ? indexed.lineText(declaration!.line) : lines![i];
-    if (!rawLine) continue;
-    if (!indexed) {
-      if (rawLine.indexOf(receiverName) < 0 || !regexes!.receiverPattern.test(rawLine)) continue;
-    }
-    const line = nonCode ? maybeBlankCppLiterals(rawLine, i + 1, nonCode) : rawLine;
-    if (!line.trim()) continue;
-
-    // Range-based for: `for (const auto& item : items)`
-    if (!indexed && line.includes('for') && line.includes('auto') && line.includes(':')) {
-      const rf = line.match(regexes!.rangeForRegex);
-      if (rf && rf[1] && rf[1] !== receiverName) {
-        const containerType = inferCppReceiverRawType(rf[1], ref, context, depth + 1);
-        const elem = containerType ? unwrapCppContainerElement(containerType) : null;
-        if (elem) return elem;
+      // Range-based for: `for (const auto& item : items)`
+      if (!indexed && line.includes('for') && line.includes('auto') && line.includes(':')) {
+        const rf = line.match(regexes!.rangeForRegex);
+        if (rf && rf[1] && rf[1] !== receiverName) {
+          const containerType = inferCppReceiverRawType(rf[1], ref, context, depth + 1);
+          const elem = containerType ? unwrapCppContainerElement(containerType) : null;
+          if (elem) return elem;
+        }
       }
-    }
 
-    let rawType = declaration
-      ? declaration.rawType
-      : line.match(regexes!.declaratorRegex)?.[1] ?? matchMultiDeclarator(line, receiverName) ?? undefined;
+      let rawType = declaration
+        ? declaration.rawType
+        : line.match(regexes!.declaratorRegex)?.[1] ?? matchMultiDeclarator(line, receiverName) ?? undefined;
 
-    // Multi-line declaration: type on line `i - 1`, declarator on line `i`.
-    if (rawType === undefined && !indexed && i > 0 && regexes!.bareDeclaratorLineRegex.test(line)) {
-      const prevLine = nonCode ? maybeBlankCppLiterals(lines![i - 1]!, i, nonCode) : lines![i - 1]!;
-      const prevType = prevLine.match(/([A-Za-z_][\w:]*(?:\s*<[^;=(){}]+>)?(?:\s*[*&]+)?)\s*$/)?.[1];
-      if (prevType && normalizeCppTypeName(prevType)) rawType = prevType;
-    }
+      // Multi-line declaration: type on line `lineIdx - 1`, declarator on line `lineIdx`.
+      if (rawType === undefined && !indexed && lineIdx > 0 && regexes!.bareDeclaratorLineRegex.test(line)) {
+        const prevLine = nonCode ? maybeBlankCppLiterals(lines![lineIdx - 1]!, lineIdx, nonCode) : lines![lineIdx - 1]!;
+        const prevType = prevLine.match(/([A-Za-z_][\w:]*(?:\s*<[^;=(){}]+>)?(?:\s*[*&]+)?)\s*$/)?.[1];
+        if (prevType && normalizeCppTypeName(prevType)) rawType = prevType;
+      }
 
-    if (rawType !== undefined) {
-      const normalized = normalizeCppTypeName(rawType);
-      if (normalized === 'auto') {
-        const initType = inferCppAutoInitializerType(line, receiverName, ref, context, depth);
-        if (initType) return initType;
-      } else if (normalized) {
-        return rawType.trim();
+      if (rawType !== undefined) {
+        const normalized = normalizeCppTypeName(rawType);
+        if (normalized === 'auto') {
+          const initType = inferCppAutoInitializerType(line, receiverName, ref, context, depth);
+          if (initType) return initType;
+        } else if (normalized) {
+          return rawType.trim();
+        }
       }
     }
   }
 
-  const headerCandidates = [
-    ref.filePath.replace(/\.(?:c|cc|cpp|cxx)$/i, '.h'),
-    ref.filePath.replace(/\.(?:c|cc|cpp|cxx)$/i, '.hpp'),
-    ref.filePath.replace(/\.(?:c|cc|cpp|cxx)$/i, '.hxx'),
-  ].filter((candidate, index, arr) => arr.indexOf(candidate) === index && candidate !== ref.filePath);
-
-  for (const headerPath of headerCandidates) {
-    if (!context.fileExists(headerPath)) continue;
-    const headerIndex = context.getCppReceiverDeclarations?.(headerPath, receiverName);
-    if (headerIndex) {
-      for (const declaration of headerIndex.declarations) {
-        const normalized = normalizeCppTypeName(declaration.rawType);
-        if (normalized && normalized !== 'auto') return declaration.rawType.trim();
-      }
-      continue;
-    }
-    const headerLines = context.getFileLines
-      ? context.getFileLines(headerPath)
-      : context.readFile(headerPath)?.split(/\r?\n/);
-    if (!headerLines) continue;
-    regexes ??= getCppReceiverRegexes(receiverName);
-    const headerNonCode = cppNonCodeLines(headerPath, context);
-
-    for (let h = 0; h < headerLines.length; h++) {
-      const rawLine = headerLines[h]!;
-      if (rawLine.indexOf(receiverName) < 0 || !regexes.receiverPattern.test(rawLine)) continue;
-      const line = maybeBlankCppLiterals(rawLine, h + 1, headerNonCode);
-      const rawHeaderType = line.match(regexes.declaratorRegex)?.[1] ?? matchMultiDeclarator(line, receiverName);
-      if (!rawHeaderType) continue;
-      const normalized = normalizeCppTypeName(rawHeaderType);
-      if (normalized && normalized !== 'auto') return rawHeaderType.trim();
+  const dotExt = ref.filePath.match(/\.(?:c|cc|cpp|cxx)$/i);
+  if (dotExt) {
+    const stem = ref.filePath.slice(0, ref.filePath.length - dotExt[0].length);
+    for (const ext of ['.h', '.hpp', '.hxx']) {
+      const headerPath = stem + ext;
+      if (!context.fileExists(headerPath)) continue;
+      const found = headerReceiverRawType(headerPath, receiverName, context);
+      if (found) return found;
     }
   }
 

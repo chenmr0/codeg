@@ -354,11 +354,20 @@ function collectTemplateHeader(lines: readonly string[], startLine: number, star
   }
 }
 
+const EMPTY_TEMPLATE_PARAMS: ReadonlySet<string> = new Set();
+
 function templateParametersAround(node: Node, context: ResolutionContext): ReadonlySet<string> {
   let memo = TEMPLATE_PARAMETERS.get(context);
   if (!memo) TEMPLATE_PARAMETERS.set(context, (memo = new LRUCache(16_384)));
   const hit = memo.get(node.id);
   if (hit) return hit;
+  // Fast skip: if the file does not contain `template` anywhere, neither `node`
+  // nor any enclosing class in the same file can have a `template<...>` header.
+  const source = context.readFile(node.filePath);
+  if (!source || !source.includes('template')) {
+    memo.set(node.id, EMPTY_TEMPLATE_PARAMS);
+    return EMPTY_TEMPLATE_PARAMS;
+  }
   const names = new Set<string>();
   const lines = linesOf(node.filePath, context);
   if (lines) {
@@ -371,8 +380,9 @@ function templateParametersAround(node: Node, context: ResolutionContext): Reado
       }
     }
   }
-  memo.set(node.id, names);
-  return names;
+  const result: ReadonlySet<string> = names.size > 0 ? names : EMPTY_TEMPLATE_PARAMS;
+  memo.set(node.id, result);
+  return result;
 }
 
 function baseClassesOf(cls: string, context: ResolutionContext): string[] {

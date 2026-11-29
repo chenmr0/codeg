@@ -96,6 +96,9 @@ function isFunctionLikeMacroNode(n: { kind: string; signature?: string }): boole
 export function isVisibleCppMacro(ref: UnresolvedRef, context: ResolutionContext): boolean {
   if (ref.language !== 'c' && ref.language !== 'cpp') return false;
   if (ref.referenceKind !== 'calls' || !/^\w+$/.test(ref.referenceName)) return false;
+  if (context.hasCppFunctionMacroName && !context.hasCppFunctionMacroName(ref.referenceName)) {
+    return false;
+  }
 
   const sameName = context.getNodesByName(ref.referenceName);
   const fnMacros = sameName.filter(isFunctionLikeMacroNode);

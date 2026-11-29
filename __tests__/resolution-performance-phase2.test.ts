@@ -376,6 +376,7 @@ describe('phase 2 resolver pool policy', () => {
     [4, 64, 3],
     [16, 5, 2],
     [16, 7, 3],
+    [16, 15, 4],
     [16, 64, 6],
   ])('retains CPU/memory downscaling (%i CPUs, %i GiB)', (cpus, memoryGiB, expected) => {
     expect(resolveResolverPoolSize({

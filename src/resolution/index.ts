@@ -273,8 +273,10 @@ export class ReferenceResolver {
   private readonly equivalenceCachesEnabled =
     process.env.CODEGRAPH_NO_RESOLVE_EQUIVALENCE_CACHE !== '1';
   private knownNames: Set<string> | null = null; // all known symbol names for fast pre-filtering
+  private knownLowerNames: Set<string> | null = null; // lazy lowercased knownNames for O(1) fuzzy miss skip
   private indexedNames: IndexedNameLookup | null = null;
   private knownFiles: Set<string> | null = null;
+  private allFilesCache: string[] | null = null;
   private cachesWarmed = false;
   // tsconfig/jsconfig path-alias map. `undefined` = not yet computed,
   // `null` = computed and absent. Treated as immutable for the
@@ -293,13 +295,13 @@ export class ReferenceResolver {
     // The content cache is heavier (full file text), so we give it a
     // smaller budget than the metadata caches.
     const contentLimit = Math.max(64, Math.floor(limit / 5));
-    this.nodeCache = new LRUCache(limit);
+    this.nodeCache = new LRUCache(Math.min(limit, 2_000));
     this.nodeByIdCache = new LRUCache(Math.max(limit * 4, 20_000));
-    this.fileCache = new LRUCache(contentLimit);
+    this.fileCache = new LRUCache(Math.min(contentLimit, 256));
     this.importMappingCache = new LRUCache(limit);
     this.reExportCache = new LRUCache(limit);
     this.nameCache = new LRUCache(limit);
-    this.lowerNameCache = new LRUCache(limit);
+    this.lowerNameCache = new LRUCache(Math.min(limit, 1_000));
     this.qualifiedNameCache = new LRUCache(limit);
     this.supertypeNodeCache = new LRUCache(limit);
     this.methodMatchCache = new LRUCache(limit);
@@ -412,6 +414,7 @@ export class ReferenceResolver {
     // Only cache the set of known file paths (lightweight string set)
     if (this.knownFiles === null) {
       const files = measureResolution(diagnostics, 'fileNamesLoadMs', () => this.queries.getAllFilePaths());
+      this.allFilesCache = files;
       this.knownFiles = measureResolution(diagnostics, 'fileNamesSetMs', () => new Set(files));
     }
     if (diagnostics) diagnostics.knownFiles = this.knownFiles.size;
@@ -463,8 +466,10 @@ export class ReferenceResolver {
     this.supertypeMemo.clear();
     this.supertypeGeneration++;
     this.knownNames = null;
+    this.knownLowerNames = null;
     this.indexedNames = null;
     this.knownFiles = null;
+    this.allFilesCache = null;
     this.cachesWarmed = false;
     // Drop the canonical-path (realpath) cache so a repointed symlink is
     // reflected on the next resolve pass rather than serving a stale canonical.
@@ -481,6 +486,11 @@ export class ReferenceResolver {
     }
   }
 
+  /** Fast canonical path: indexed paths in `knownFiles` are already canonical POSIX paths. */
+  private canonicalIndexedPath(filePath: string): string {
+    return this.knownFiles?.has(filePath) ? filePath : canonicalFilePath(this.projectRoot, filePath);
+  }
+
   /**
    * Create the resolution context
    */
@@ -489,9 +499,8 @@ export class ReferenceResolver {
       getNodesInFile: (filePath: string) => {
         // Canonicalize so a path reaching the file via a symlink resolves to
         // the same canonical (realpath-relative) key the file was indexed under.
-        // Main defense: framework resolvers and every file-level lookup funnel
-        // through here, so they get canonical consistency for free.
-        const c = canonicalFilePath(this.projectRoot, filePath);
+        // Indexed paths already in `knownFiles` skip `canonicalFilePath` (`fs.realpathSync`).
+        const c = this.canonicalIndexedPath(filePath);
         if (!this.nodeCache.has(c)) {
           this.nodeCache.set(c, this.queries.getNodesByFile(c));
         }
@@ -605,23 +614,26 @@ export class ReferenceResolver {
         (ref.referenceKind === 'imports' ? matchByFilePath(ref, this.context) : null),
 
       fileExists: (filePath: string) => {
-        // Fast path 1: most internal callers pass already-canonical POSIX paths
-        // present in `knownFiles` — skip `canonicalFilePath` (`fs.realpathSync`).
+        // Fast path 1: already-canonical indexed path in `knownFiles`.
         if (this.knownFiles?.has(filePath)) return true;
-        // Fast path 2: memoized negative/positive lookup avoids hammering disk
-        // with repeated `fs.realpathSync` + `fs.existsSync` on missing `#include` probes.
+        // Fast path 2: memoized negative/positive lookup.
         const memoHit = this.fileExistsMemo.get(filePath);
         if (memoHit !== undefined) return memoHit;
 
-        // Canonicalize so a symlink path hits the canonical (realpath-relative)
-        // entry in knownFiles; otherwise the disk fallback could say "true"
-        // while no stored node matches that logical path (silent resolution miss).
-        const c = canonicalFilePath(this.projectRoot, filePath);
+        // Fast path 3: pure in-memory POSIX normalization against `knownFiles`
+        // (covers virtual DB-only tests without disk I/O).
+        let normalized = filePath.includes('\\') ? filePath.replace(/\\/g, '/') : filePath;
+        if (normalized.includes('..') || normalized.includes('./') || normalized.includes('//')) {
+          normalized = path.posix.normalize(normalized);
+        }
         let exists = false;
-        if (this.knownFiles?.has(c)) {
+        if (normalized !== filePath && this.knownFiles?.has(normalized)) {
           exists = true;
         } else {
-          const fullPath = path.join(this.projectRoot, c);
+          // Check `fs.existsSync` directly instead of calling `canonicalFilePath`
+          // (`fs.realpathSync`): `existsSync` follows symlinks and avoids throwing
+          // ENOENT exceptions + polluting `canonicalCache` on missing `#include`s.
+          const fullPath = path.resolve(this.projectRoot, normalized);
           try {
             exists = fs.existsSync(fullPath);
           } catch (error) {
@@ -635,7 +647,7 @@ export class ReferenceResolver {
       },
 
       readFile: (filePath: string) => {
-        const c = canonicalFilePath(this.projectRoot, filePath);
+        const c = this.canonicalIndexedPath(filePath);
         if (this.fileCache.has(c)) {
           return this.fileCache.get(c)!;
         }
@@ -653,7 +665,7 @@ export class ReferenceResolver {
       },
 
       scanFile: (filePath: string) => {
-        const c = canonicalFilePath(this.projectRoot, filePath);
+        const c = this.canonicalIndexedPath(filePath);
         if (this.fileCache.has(c)) {
           return this.fileCache.get(c)!;
         }
@@ -683,7 +695,13 @@ export class ReferenceResolver {
       getProjectRoot: () => this.projectRoot,
 
       getAllFiles: () => {
-        return this.queries.getAllFilePaths();
+        if (this.allFilesCache === null) {
+          this.allFilesCache = this.queries.getAllFilePaths();
+          if (this.knownFiles === null) {
+            this.knownFiles = new Set(this.allFilesCache);
+          }
+        }
+        return this.allFilesCache;
       },
 
       listDirectories: (relativePath: string) => {
@@ -705,6 +723,14 @@ export class ReferenceResolver {
       },
 
       getNodesByLowerName: (lowerName: string) => {
+        if (this.knownNames !== null) {
+          if (this.knownLowerNames === null) {
+            const lower = new Set<string>();
+            for (const name of this.knownNames) lower.add(name.toLowerCase());
+            this.knownLowerNames = lower;
+          }
+          if (!this.knownLowerNames.has(lowerName)) return [];
+        }
         const cached = this.lowerNameCache.get(lowerName);
         if (cached !== undefined) return cached;
         const result = this.queries.getNodesByLowerName(lowerName);
@@ -833,7 +859,7 @@ export class ReferenceResolver {
       },
 
       getReExports: (filePath: string, language) => {
-        const c = canonicalFilePath(this.projectRoot, filePath);
+        const c = this.canonicalIndexedPath(filePath);
         const cached = this.reExportCache.get(c);
         if (cached) return cached;
         const content = this.context.readFile(c);
