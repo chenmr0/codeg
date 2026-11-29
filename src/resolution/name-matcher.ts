@@ -33,7 +33,7 @@ import {
 } from './cpp-templates';
 import { cppLiteralsBlanked, cppNonCodeLines } from './cpp-raw-strings';
 import { isCppMacroNode, isVisibleCppMacro } from './cpp-macro-visibility';
-import { cppIncluders, cppIncluderChecker, isCppReachableViaInclude } from './cpp-includers';
+import { cppIncluderChecker, cppTransitiveIncludes, isCppReachableViaInclude } from './cpp-includers';
 import { isTestFile } from '../search/query-utils';
 
 /**
@@ -2210,15 +2210,13 @@ function findBestMatch(
   // any definition `.cpp` that ALSO `#include`s that same header (even with a
   // different stem like `middle.cpp` implementing `api.h`) is reachable through
   // that shared declaration header and should beat the header prototype.
-  let sharedDeclIncluders: ReadonlySet<string>[] | null = null;
-  if (checkCppInclude && ref.referenceKind === 'calls') {
+  const callerIncludes = checkCppInclude ? cppTransitiveIncludes(ref.filePath, context) : null;
+  let sharedDeclHeaders: string[] | null = null;
+  if (checkCppInclude && ref.referenceKind === 'calls' && callerIncludes && callerIncludes.size > 0) {
     for (const c of candidates) {
-      if (c.isDeclaration === true && c.filePath !== ref.filePath) {
-        const inc = cppIncluders(c.filePath, context);
-        if (inc.has(ref.filePath)) {
-          sharedDeclIncluders ??= [];
-          sharedDeclIncluders.push(inc);
-        }
+      if (c.isDeclaration === true && c.filePath !== ref.filePath && callerIncludes.has(c.filePath)) {
+        sharedDeclHeaders ??= [];
+        if (!sharedDeclHeaders.includes(c.filePath)) sharedDeclHeaders.push(c.filePath);
       }
     }
   }
@@ -2231,11 +2229,11 @@ function findBestMatch(
       score += 100;
     } else if (
       checkCppInclude &&
-      (cppIncluders(candidate.filePath, context).has(ref.filePath) ||
+      ((callerIncludes !== null && callerIncludes.has(candidate.filePath)) ||
         (candidates.length <= 16 && isCppReachableViaInclude(candidate.filePath, ref.filePath, context)) ||
         (candidate.isDeclaration !== true &&
-          sharedDeclIncluders !== null &&
-          sharedDeclIncluders.some((inc) => inc.has(candidate.filePath))))
+          sharedDeclHeaders !== null &&
+          sharedDeclHeaders.some((hdr) => cppTransitiveIncludes(candidate.filePath, context).has(hdr))))
     ) {
       score += 60;
     }

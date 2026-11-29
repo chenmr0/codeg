@@ -24,11 +24,10 @@ const CPP_NS_FRAMES = new WeakMap<ResolutionContext, LRUCache<string, Array<{ st
 /** A closing macro's body: `}` / `} }`, maybe beside a pragma macro (`PYBIND11_WARNING_POP }`). */
 const CPP_CLOSER_BODY = /^(?:[A-Za-z_]\w*\s+)*\}(?:\s*\})*\s*;?$/;
 const CPP_NS_ALIASES = new WeakMap<ResolutionContext, Map<string, string>>();
-const FILE_NS_ALIASES = new WeakMap<ResolutionContext, LRUCache<string, ReadonlyMap<string, string>>>();
+const FILE_NS_ALIASES = new WeakMap<ResolutionContext, Map<string, ReadonlyMap<string, string>>>();
 const TRANSITIVE_NS_ALIASES = new WeakMap<ResolutionContext, LRUCache<string, ReadonlyMap<string, string>>>();
 const NS_FRAMES_CAP = 4_096;
-const FILE_NS_ALIASES_CAP = 16_384;
-const TRANSITIVE_NS_ALIASES_CAP = 4_096;
+const TRANSITIVE_NS_ALIASES_CAP = 16_384;
 const EMPTY_ALIAS_MAP: ReadonlyMap<string, string> = new Map();
 const HEADER_EXT = /\.(?:h|hh|hpp|hxx|h\+\+|inl|ipp|tcc)$/i;
 const NS_ALIAS_RE = /^[ \t]*namespace[ \t]+([A-Za-z_]\w*)[ \t]*=[ \t]*(?:::)?([A-Za-z_][\w:]*)[ \t]*;/gm;
@@ -46,7 +45,7 @@ function directNamespaceAliases(
 ): ReadonlyMap<string, string> {
   let memo = FILE_NS_ALIASES.get(context);
   if (!memo) {
-    memo = new LRUCache(FILE_NS_ALIASES_CAP);
+    memo = new Map();
     FILE_NS_ALIASES.set(context, memo);
   }
   const hit = memo.get(file);

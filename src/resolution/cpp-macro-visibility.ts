@@ -15,7 +15,7 @@
 import * as path from 'path';
 import type { ResolutionContext, UnresolvedRef } from './types';
 import { resolveImportPath } from './import-resolver';
-import { cppDirectIncludedFiles, cppIncluders } from './cpp-includers';
+import { cppDirectIncludedFiles, cppTransitiveIncludes } from './cpp-includers';
 import { LRUCache } from './lru-cache';
 
 type Truth = boolean | undefined;
@@ -41,8 +41,8 @@ type FileSummary = {
 };
 type Cache = {
   summaries: LRUCache<string, FileSummary>;
-  /** Lightweight per-file `#undef` sets (avoids full `summarize` parse when checking `transitiveUndefsOf`). */
-  fileUndefs: LRUCache<string, ReadonlySet<string>>;
+  /** Lightweight per-file `#undef` sets (~99.8% share `EMPTY_STRING_SET`; keep uncapped to avoid disk re-reads). */
+  fileUndefs: Map<string, ReadonlySet<string>>;
   includes: LRUCache<string, string | null>;
   /** `${language}\0${normalizedSpec}` -> resolved indexed file path (or null) for dir-independent `#include`s. */
   specIncludes: LRUCache<string, string | null>;
@@ -104,9 +104,10 @@ export function isVisibleCppMacro(ref: UnresolvedRef, context: ResolutionContext
   // Fast skip: if none of the files declaring this function-like macro are
   // `ref.filePath` itself or transitively `#include`d by `ref.filePath`, the
   // macro cannot be visible here — skip the expensive preprocessor TU walk.
+  const callerIncludes = cppTransitiveIncludes(ref.filePath, context);
   let reachable = false;
   for (const m of fnMacros) {
-    if (m.filePath === ref.filePath || cppIncluders(m.filePath, context).has(ref.filePath)) {
+    if (m.filePath === ref.filePath || callerIncludes.has(m.filePath)) {
       reachable = true;
       break;
     }
@@ -128,7 +129,7 @@ export function isVisibleCppMacro(ref: UnresolvedRef, context: ResolutionContext
     let unconditionallyDefined = false;
     for (const m of fnMacros) {
       if (m.filePath === ref.filePath) continue;
-      if (!cppIncluders(m.filePath, context).has(ref.filePath)) continue;
+      if (!callerIncludes.has(m.filePath)) continue;
       if (summarize(m.filePath, context, cache).unconditionalFnMacros.has(ref.referenceName)) {
         unconditionallyDefined = true;
         break;
@@ -161,12 +162,12 @@ function cacheFor(context: ResolutionContext): Cache {
   if (!cache) {
     cache = {
       summaries: new LRUCache<string, FileSummary>(1024),
-      fileUndefs: new LRUCache<string, ReadonlySet<string>>(16_384),
+      fileUndefs: new Map(),
       includes: new LRUCache<string, string | null>(32_768),
       specIncludes: new LRUCache<string, string | null>(32_768),
       indexedFiles: null,
       byBasename: null,
-      transitiveUndefs: new LRUCache<string, ReadonlySet<string>>(2048),
+      transitiveUndefs: new LRUCache<string, ReadonlySet<string>>(16_384),
       roots: new Map(),
     };
     memo.set(context, cache);
