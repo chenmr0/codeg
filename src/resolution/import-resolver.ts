@@ -37,6 +37,22 @@ const EXTENSION_RESOLUTION: Record<string, string[]> = {
   objc: ['.h', '.m', '.mm'],
 };
 
+const CPP_EXPLICIT_EXT = /\.(?:h|hh|hpp|hxx|h\+\+|c|cc|cpp|cxx|inl|ipp|tcc|inc|def)$/i;
+
+/**
+ * Memoize non-relative C/C++ `resolveImportPath(importPath, *, language, context)`
+ * results per context. Neither `resolveAliasedImport` nor `resolveCppIncludePath`
+ * depends on `fromFile`, so caching by `${language}\0${importPath}` avoids
+ * repeating hundreds of `fileExists`/`realpathSync` probes for every duplicate
+ * `#include "base/check.h"` or system header across 150k+ files.
+ */
+const NON_RELATIVE_CPP_IMPORT_CACHE = new WeakMap<ResolutionContext, Map<string, string | null>>();
+const NON_RELATIVE_CPP_IMPORT_CAP = 262_144;
+
+export function clearImportPathCache(context: ResolutionContext): void {
+  NON_RELATIVE_CPP_IMPORT_CACHE.delete(context);
+}
+
 /**
  * Resolve an import path to an actual file
  */
@@ -55,25 +71,39 @@ export function resolveImportPath(
   }
 
   const projectRoot = context.getProjectRoot();
-  const fromDir = path.dirname(path.join(projectRoot, fromFile));
 
   // Handle relative imports
   if (importPath.startsWith('.')) {
+    const fromDir = path.dirname(path.join(projectRoot, fromFile));
     const r = resolveRelativeImport(importPath, fromDir, language, context);
     return r ? canonicalFilePath(projectRoot, r) : null;
+  }
+
+  if (language === 'c' || language === 'cpp') {
+    let cache = NON_RELATIVE_CPP_IMPORT_CACHE.get(context);
+    if (!cache) {
+      cache = new Map();
+      NON_RELATIVE_CPP_IMPORT_CACHE.set(context, cache);
+    }
+    const cacheKey = `${language}\0${importPath}`;
+    const hit = cache.get(cacheKey);
+    if (hit !== undefined) return hit;
+
+    const aliased = resolveAliasedImport(importPath, projectRoot, language, context);
+    const resolved = aliased
+      ? canonicalFilePath(projectRoot, aliased)
+      : (() => {
+          const r = resolveCppIncludePath(importPath, language, context);
+          return r ? canonicalFilePath(projectRoot, r) : null;
+        })();
+    if (cache.size >= NON_RELATIVE_CPP_IMPORT_CAP) cache.clear();
+    cache.set(cacheKey, resolved);
+    return resolved;
   }
 
   // Handle absolute/aliased imports (like @/ or src/)
   const aliased = resolveAliasedImport(importPath, projectRoot, language, context);
   if (aliased) return canonicalFilePath(projectRoot, aliased);
-
-  // C/C++ include directory search: when neither relative nor aliased
-  // resolution found a match, search -I directories from
-  // compile_commands.json or heuristic probing.
-  if (language === 'c' || language === 'cpp') {
-    const r = resolveCppIncludePath(importPath, language, context);
-    return r ? canonicalFilePath(projectRoot, r) : null;
-  }
 
   return null;
 }
@@ -272,7 +302,19 @@ function resolveAliasedImport(
   context: ResolutionContext
 ): string | null {
   const extensions = EXTENSION_RESOLUTION[language] || [];
+  const isCppFamily = language === 'c' || language === 'cpp';
   const tryWithExt = (basePath: string): string | null => {
+    // C/C++ `#include` paths almost always spell their extension (`.h`, `.hpp`,
+    // `.inc`). Probe as-is first and skip nonsense `.h.hpp`/`.h.cc` probes.
+    if (isCppFamily) {
+      if (context.fileExists(basePath)) return basePath;
+      if (CPP_EXPLICIT_EXT.test(basePath)) return null;
+      for (const ext of extensions) {
+        const candidate = basePath + ext;
+        if (context.fileExists(candidate)) return candidate;
+      }
+      return null;
+    }
     for (const ext of extensions) {
       const candidate = basePath + ext;
       if (context.fileExists(candidate)) return candidate;
@@ -516,17 +558,19 @@ function resolveCppIncludePath(
   context: ResolutionContext
 ): string | null {
   const includeDirs = context.getCppIncludeDirs?.() ?? [];
-  const extensions = EXTENSION_RESOLUTION[language] ?? [];
+  if (includeDirs.length === 0) return null;
+  const hasExplicitExt = CPP_EXPLICIT_EXT.test(importPath);
+  const extensions = hasExplicitExt ? [] : (EXTENSION_RESOLUTION[language] ?? []);
 
   for (const dir of includeDirs) {
-    const normalizedDir = dir.replace(/\\/g, '/');
+    const normalizedDir = dir.includes('\\') ? dir.replace(/\\/g, '/') : dir;
+    // Try as-is first (99.9% of C/C++ `#include`s already include their extension).
+    const direct = normalizedDir + '/' + importPath;
+    if (context.fileExists(direct)) return direct;
     for (const ext of extensions) {
-      const candidate = normalizedDir + '/' + importPath + ext;
+      const candidate = direct + ext;
       if (context.fileExists(candidate)) return candidate;
     }
-    // Try as-is (already has extension)
-    const candidate = normalizedDir + '/' + importPath;
-    if (context.fileExists(candidate)) return candidate;
   }
 
   return null;
@@ -1143,13 +1187,18 @@ export function resolveViaImport(
     const slash = ref.filePath.lastIndexOf('/');
     const fromDir = slash >= 0 ? ref.filePath.slice(0, slash) : '';
     const siblingPath = path.posix.normalize(fromDir ? `${fromDir}/${ref.referenceName}` : ref.referenceName);
-    // Canonicalize so a quoted include reaching a sibling through a symlink
-    // matches the file's canonical (realpath-relative) filePath.
-    const canonSibling = canonicalFilePath(context.getProjectRoot(), siblingPath);
     const siblingBase = siblingPath.split('/').pop()!;
-    const sibling = context
-      .getNodesByName(siblingBase)
-      .find((n) => n.kind === 'file' && n.filePath === canonSibling);
+    const siblingCandidates = context.getNodesByName(siblingBase);
+    let sibling = siblingCandidates.find((n) => n.kind === 'file' && n.filePath === siblingPath);
+    if (!sibling && siblingCandidates.some((n) => n.kind === 'file')) {
+      // Canonicalize only when a same-basename indexed file exists so a quoted
+      // include reaching a sibling through a symlink still matches, without
+      // hitting disk (`fs.realpathSync`) on every missing/system header.
+      const canonSibling = canonicalFilePath(context.getProjectRoot(), siblingPath);
+      if (canonSibling !== siblingPath) {
+        sibling = siblingCandidates.find((n) => n.kind === 'file' && n.filePath === canonSibling);
+      }
+    }
     if (sibling) {
       return { original: ref, targetNodeId: sibling.id, confidence: 0.92, resolvedBy: 'import' };
     }

@@ -27,7 +27,7 @@ import {
   crossesKnownFamily,
   isValidInstantiationTarget,
 } from './name-matcher';
-import { resolveViaImport, resolveJvmImport, extractImportMappings, extractReExports, loadCppIncludeDirs, clearImportMappingCache, isPhpIncludePathRef } from './import-resolver';
+import { resolveViaImport, resolveJvmImport, extractImportMappings, extractReExports, loadCppIncludeDirs, clearImportMappingCache, clearImportPathCache, isPhpIncludePathRef } from './import-resolver';
 import { detectFrameworks, isFrameworkEnabled } from './frameworks';
 import { getLanguageScopeKey, isLanguageEnabled } from '../extraction/language-scope';
 import {
@@ -477,6 +477,7 @@ export class ReferenceResolver {
       clearCppRawStringMemos(this.context);
       clearCppMacroVisibility(this.context);
       clearCppIncluderMemos(this.context);
+      clearImportPathCache(this.context);
     }
   }
 
