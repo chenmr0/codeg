@@ -327,6 +327,14 @@ function ensureIncludeGraph(context: ResolutionContext, memo: Memo): {
   }
   memo.directIncluded = directIncluded;
   memo.targetsByDirStem = targetsByDirStem;
+  // Release temporary basename/spec lookup tables used only while constructing
+  // the include graph (~120 MB/worker on 150k-file repos). They rebuild lazily
+  // only if `cppIncludedFile()` is invoked directly afterwards.
+  memo.indexedFiles = null;
+  memo.filesByName = null;
+  memo.filesByLowerName = null;
+  memo.specTargets.clear();
+  memo.targets.clear();
   return { directIncluded, targetsByDirStem };
 }
 
