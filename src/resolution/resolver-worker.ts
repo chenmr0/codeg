@@ -44,7 +44,7 @@ port.on('message', (message: WorkerMessage) => {
         throw new Error('parallel resolution requires node:sqlite');
       }
       db = opened.db;
-      db.pragma('busy_timeout = 5000');
+      db.pragma('busy_timeout = 30000');
       db.pragma('query_only = ON');
       db.pragma('cache_size = -64000');
       queries = new QueryBuilder(db);
@@ -66,7 +66,7 @@ port.on('message', (message: WorkerMessage) => {
         throw new Error('parallel resolution requires node:sqlite');
       }
       db = reopened.db;
-      db.pragma('busy_timeout = 5000');
+      db.pragma('busy_timeout = 30000');
       db.pragma('query_only = ON');
       db.pragma('cache_size = -64000');
       queries.rebind(db);

@@ -1703,11 +1703,14 @@ export class ReferenceResolver {
     }
 
     let afterRowId = 0;
-    // Double-buffered pipelining: while the main thread persists batch k
-    // (createEdges + insertEdges + delete/mark cleanup), the worker pool is
-    // already resolving batch k+1. Every RECYCLE_EVERY_BATCHES parallel batches
-    // we pause prefetch for 1 step so the pool goes idle and releases its WAL
-    // read marks via `recycleWorkers()` without dropping in-memory caches.
+    // Double-buffered pipelining (workers reading batch k+1 while the main
+    // thread persists batch k) and periodic WAL-read-mark recycling are ONLY
+    // safe in WAL mode. Under `fastInit` (`journal_mode = MEMORY`, a rollback
+    // journal mode), concurrent reads + writes serialize on exclusive file
+    // locks and trigger `database is locked` failures that destroy the pool.
+    const isWalMode = typeof this.queries.getJournalMode === 'function'
+      ? this.queries.getJournalMode() === 'wal'
+      : false;
     const RECYCLE_EVERY_BATCHES = 20;
     let batchesSinceRecycle = 0;
     let workerWaitMs = 0;
@@ -1796,11 +1799,12 @@ export class ReferenceResolver {
           result = this.resolveAll(batch);
         }
 
-        // Prefetch and fan out batch k+1 BEFORE persisting batch k so workers
-        // stay busy during SQLite edge inserts & row cleanups. Skip prefetch on
-        // recycle boundaries so workers go idle for WAL checkpoint advancement.
-        const shouldRecycle = ranParallel && pool !== null && batchesSinceRecycle >= RECYCLE_EVERY_BATCHES;
+        // Prefetch and fan out batch k+1 BEFORE persisting batch k ONLY in WAL
+        // mode where readers and the writer never block each other. Skip
+        // prefetch on recycle boundaries so workers go idle for WAL checkpoints.
+        const shouldRecycle = isWalMode && ranParallel && pool !== null && batchesSinceRecycle >= RECYCLE_EVERY_BATCHES;
         if (
+          isWalMode &&
           !shouldRecycle &&
           pool &&
           poolReady &&
@@ -1929,7 +1933,7 @@ export class ReferenceResolver {
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
       console.error(
         `[phase-timing] reference-batches=${Date.now() - resolutionStartedAt}ms ` +
-          `(parallel=${parallelBatches}, sequential=${sequentialBatches}, ` +
+          `(parallel=${parallelBatches}, sequential=${sequentialBatches}, walPipeline=${isWalMode}, ` +
           `workerWait=${workerWaitMs}ms, createEdges=${createEdgesMs}ms, commit=${commitMs}ms, ` +
           `recycle=${recycleMs}ms, walWait=${walWaitMs}ms, bulkEnd=${bulkEndMs}ms, rssMB=${Math.round(process.memoryUsage().rss / 1048576)})`
       );

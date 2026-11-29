@@ -1222,6 +1222,16 @@ export class QueryBuilder {
     }));
   }
 
+  /** Current SQLite journal mode (lowercased, e.g. `'wal'` or `'memory'`). */
+  getJournalMode(): string {
+    try {
+      const mode = this.db.pragma('journal_mode', { simple: true });
+      return typeof mode === 'string' ? mode.toLowerCase() : '';
+    } catch {
+      return '';
+    }
+  }
+
   /**
    * Stream lightweight C/C++ `#include` import rows one-by-one without
    * materializing multi-million-row `.all()` + `.map()` arrays on huge repos.
