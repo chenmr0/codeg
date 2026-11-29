@@ -1263,10 +1263,10 @@ export function resolveViaImport(
     const siblingBase = siblingPath.split('/').pop()!;
     const siblingCandidates = context.getNodesByName(siblingBase);
     let sibling = siblingCandidates.find((n) => n.kind === 'file' && n.filePath === siblingPath);
-    if (!sibling && siblingCandidates.some((n) => n.kind === 'file')) {
-      // Canonicalize only when a same-basename indexed file exists so a quoted
-      // include reaching a sibling through a symlink still matches, without
-      // hitting disk (`fs.realpathSync`) on every missing/system header.
+    if (!sibling && siblingCandidates.some((n) => n.kind === 'file') && context.fileExists(siblingPath)) {
+      // Canonicalize only when a same-basename indexed file exists AND `siblingPath`
+      // actually exists on disk (e.g. via symlink), avoiding `fs.realpathSync`
+      // ENOENT throws on non-sibling `-I`-rooted `#include`s like `base/check.h`.
       const canonSibling = canonicalFilePath(context.getProjectRoot(), siblingPath);
       if (canonSibling !== siblingPath) {
         sibling = siblingCandidates.find((n) => n.kind === 'file' && n.filePath === canonSibling);

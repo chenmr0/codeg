@@ -332,10 +332,12 @@ function pickAlias(aliases: Node[], ref: UnresolvedRef, context: ResolutionConte
 
 const BASES = new WeakMap<ResolutionContext, LRUCache<string, string[]>>();
 const TEMPLATE_PARAMETERS = new WeakMap<ResolutionContext, LRUCache<string, ReadonlySet<string>>>();
+const FILE_HAS_TEMPLATE = new WeakMap<ResolutionContext, LRUCache<string, boolean>>();
 
 export function clearCppTypeAliasMemos(context: ResolutionContext): void {
   BASES.delete(context);
   TEMPLATE_PARAMETERS.delete(context);
+  FILE_HAS_TEMPLATE.delete(context);
   LOCAL_ALIAS_LINES.delete(context);
   FILE_HAS_LOCAL_ALIAS.delete(context);
   KNOWN_ALIAS_NAMES.delete(context);
@@ -356,6 +358,17 @@ function collectTemplateHeader(lines: readonly string[], startLine: number, star
 
 const EMPTY_TEMPLATE_PARAMS: ReadonlySet<string> = new Set();
 
+function fileHasTemplateKeyword(filePath: string, context: ResolutionContext): boolean {
+  let memo = FILE_HAS_TEMPLATE.get(context);
+  if (!memo) FILE_HAS_TEMPLATE.set(context, (memo = new LRUCache(16_384)));
+  const hit = memo.get(filePath);
+  if (hit !== undefined) return hit;
+  const source = context.readFile(filePath);
+  const has = source !== null && source.includes('template');
+  memo.set(filePath, has);
+  return has;
+}
+
 function templateParametersAround(node: Node, context: ResolutionContext): ReadonlySet<string> {
   let memo = TEMPLATE_PARAMETERS.get(context);
   if (!memo) TEMPLATE_PARAMETERS.set(context, (memo = new LRUCache(16_384)));
@@ -363,8 +376,7 @@ function templateParametersAround(node: Node, context: ResolutionContext): Reado
   if (hit) return hit;
   // Fast skip: if the file does not contain `template` anywhere, neither `node`
   // nor any enclosing class in the same file can have a `template<...>` header.
-  const source = context.readFile(node.filePath);
-  if (!source || !source.includes('template')) {
+  if (!fileHasTemplateKeyword(node.filePath, context)) {
     memo.set(node.id, EMPTY_TEMPLATE_PARAMS);
     return EMPTY_TEMPLATE_PARAMS;
   }

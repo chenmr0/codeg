@@ -54,7 +54,7 @@ export class CppReceiverDeclarationCache {
   constructor(
     private readonly maxBytes = 32 * 1024 * 1024,
     private readonly maxSources = 16,
-    private readonly maxReceivers = 64,
+    private readonly maxReceivers = 256,
     private readonly minSourceLength = 128 * 1024,
   ) {
     if (![maxBytes, maxSources, maxReceivers].every(value => Number.isSafeInteger(value) && value > 0) ||
