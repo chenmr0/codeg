@@ -1223,6 +1223,40 @@ export class QueryBuilder {
   }
 
   /**
+   * Stream lightweight C/C++ `#include` import rows one-by-one without
+   * materializing multi-million-row `.all()` + `.map()` arrays on huge repos.
+   */
+  *iterateCppIncludeNodes(): IterableIterator<{
+    id: string;
+    name: string;
+    filePath: string;
+    language: Language;
+    startLine: number;
+    startColumn: number;
+  }> {
+    const stmt = this.db.prepare(
+      "SELECT id, name, file_path, language, start_line, start_column FROM nodes WHERE kind = 'import' AND language IN ('c', 'cpp')"
+    );
+    for (const r of stmt.iterate() as IterableIterator<{
+      id: string;
+      name: string;
+      file_path: string;
+      language: Language;
+      start_line: number;
+      start_column: number;
+    }>) {
+      yield {
+        id: r.id,
+        name: r.name,
+        filePath: r.file_path,
+        language: r.language,
+        startLine: r.start_line,
+        startColumn: r.start_column,
+      };
+    }
+  }
+
+  /**
    * Stream every node of a kind one at a time (lazy) instead of materializing
    * them all like {@link getNodesByKind}. For unbounded kinds (`function`,
    * `method`) on a symbol-dense project the full array is gigabytes; the

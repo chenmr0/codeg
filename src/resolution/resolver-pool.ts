@@ -35,6 +35,12 @@ interface Waiter {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface QueuedTask {
+  chunk: UnresolvedReference[];
+  resolve: (result: ResolverAdmissionResult) => void;
+  reject: (error: Error) => void;
+}
+
 const MAX_AUTOMATIC_WORKERS = 6;
 const MAX_EXPLICIT_WORKERS = 16;
 const MIN_PARALLEL_BATCH = 1_000;
@@ -102,6 +108,7 @@ export class ResolverPool {
   private readonly workers: PoolWorker[] = [];
   /** File-affinity map: keep a file's chunks on the worker that already cached its reads (#3183). */
   private readonly fileWorkers = new Map<string | undefined, PoolWorker>();
+  private readonly taskQueue: QueuedTask[] = [];
   private readonly waiters = new Map<number, Waiter>();
   private readonly recycleWaiters = new Map<number, () => void>();
   private nextId = 1;
@@ -191,10 +198,12 @@ export class ResolverPool {
         if (message.type === 'result' && message.id !== undefined && message.result) {
           member.busy = Math.max(0, member.busy - 1);
           const waiter = this.waiters.get(message.id);
-          if (!waiter) return;
-          this.waiters.delete(message.id);
-          clearTimeout(waiter.timer);
-          waiter.resolve(message.result);
+          if (waiter) {
+            this.waiters.delete(message.id);
+            clearTimeout(waiter.timer);
+            waiter.resolve(message.result);
+          }
+          this.pump();
           return;
         }
         if (message.type === 'recycled' && message.id !== undefined) {
@@ -231,6 +240,40 @@ export class ResolverPool {
   }
 
   /**
+   * Dispatch at most one in-flight chunk per idle worker from `taskQueue`,
+   * preferring a queued chunk whose leading file already has warm caches on
+   * that worker. Starting each chunk's timeout only upon actual dispatch avoids
+   * false queue-wait timeouts during cold worker warmup and dynamically balances
+   * slow C++ chunks across all workers.
+   */
+  private pump(): void {
+    if (this.failed || this.taskQueue.length === 0) return;
+    for (const member of this.workers) {
+      if (member.busy > 0 || this.taskQueue.length === 0 || this.failed) continue;
+      let pick = this.taskQueue.findIndex(
+        (task) => this.fileWorkers.get(task.chunk[0]?.filePath) === member
+      );
+      if (pick < 0) pick = 0;
+      const task = this.taskQueue.splice(pick, 1)[0]!;
+      const id = this.nextId++;
+      if (this.fileWorkers.size > 4096) this.fileWorkers.clear();
+      this.fileWorkers.set(task.chunk[task.chunk.length - 1]?.filePath, member);
+      member.busy++;
+
+      const timer = setTimeout(() => {
+        if (!this.waiters.delete(id)) return;
+        const error = new Error(`resolver worker task timed out after ${resolverTaskTimeoutMs()}ms`);
+        this.fail(error);
+        task.reject(error);
+      }, resolverTaskTimeoutMs());
+      timer.unref?.();
+
+      this.waiters.set(id, { resolve: task.resolve, reject: task.reject, timer });
+      member.worker.postMessage({ type: 'resolve', id, refs: task.chunk });
+    }
+  }
+
+  /**
    * Resolve one database batch without side effects.
    *
    * Promise.all preserves the order of the chunk promise array, independent of
@@ -242,31 +285,11 @@ export class ResolverPool {
     const chunks: Promise<ResolverAdmissionResult>[] = [];
     for (let offset = 0; offset < refs.length; offset += RESOLUTION_CHUNK_SIZE) {
       const chunk = refs.slice(offset, offset + RESOLUTION_CHUNK_SIZE);
-      const id = this.nextId++;
-      // File-affinity dispatch: keep chunks of the same file on the worker that
-      // already holds its file lines, nodes, and macro/namespace scans, unless
-      // that worker is already more than 1 chunk ahead of the least-busy worker.
-      const least = this.workers.reduce((best, candidate) =>
-        candidate.busy < best.busy ? candidate : best
-      );
-      const holder = this.fileWorkers.get(chunk[0]?.filePath);
-      const member = holder && holder.busy <= least.busy + 1 ? holder : least;
-      if (this.fileWorkers.size > 4096) this.fileWorkers.clear();
-      this.fileWorkers.set(chunk[chunk.length - 1]?.filePath, member);
-      member.busy++;
-
       chunks.push(new Promise<ResolverAdmissionResult>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          if (!this.waiters.delete(id)) return;
-          const error = new Error(`resolver worker task timed out after ${resolverTaskTimeoutMs()}ms`);
-          this.fail(error);
-          reject(error);
-        }, resolverTaskTimeoutMs());
-        timer.unref?.();
-        this.waiters.set(id, { resolve, reject, timer });
-        member.worker.postMessage({ type: 'resolve', id, refs: chunk });
+        this.taskQueue.push({ chunk, resolve, reject });
       }));
     }
+    this.pump();
 
     const settled = await Promise.all(chunks);
     const combined: ResolverAdmissionResult = {
@@ -322,6 +345,9 @@ export class ResolverPool {
       waiter.reject(this.failed);
     }
     this.waiters.clear();
+    for (const task of this.taskQueue.splice(0)) {
+      task.reject(this.failed);
+    }
     for (const done of this.recycleWaiters.values()) done();
     this.recycleWaiters.clear();
   }

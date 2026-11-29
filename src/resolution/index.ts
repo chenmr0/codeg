@@ -597,6 +597,7 @@ export class ReferenceResolver {
 
       iterateNodesByKind: (kind: Node['kind']) => this.queries.iterateNodesByKind(kind),
       getCppIncludeNodes: () => this.queries.getCppIncludeNodes(),
+      iterateCppIncludeNodes: () => this.queries.iterateCppIncludeNodes(),
 
       resolveImport: (ref: UnresolvedRef) =>
         resolveViaImport(ref, this.context) ??
@@ -1776,9 +1777,13 @@ export class ReferenceResolver {
               },
             };
           } else {
+            const errMsg = settled.err instanceof Error ? settled.err.message : String(settled.err);
             logDebug('Parallel resolution failed; retrying the batch sequentially', {
-              error: settled.err instanceof Error ? settled.err.message : String(settled.err),
+              error: errMsg,
             });
+            if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+              console.error(`[resolve-pool] fallback to sequential: ${errMsg}`);
+            }
             const failedPool = pool;
             pool = null;
             poolReady = false;
@@ -1863,9 +1868,13 @@ export class ReferenceResolver {
           try {
             await pool.recycleWorkers();
           } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
             logDebug('Parallel worker recycle failed; falling back to sequential', {
-              error: err instanceof Error ? err.message : String(err),
+              error: errMsg,
             });
+            if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+              console.error(`[resolve-pool] recycle fallback to sequential: ${errMsg}`);
+            }
             const failedPool = pool;
             pool = null;
             poolReady = false;

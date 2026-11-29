@@ -104,6 +104,15 @@ export interface ResolutionContext {
     startLine: number;
     startColumn: number;
   }>;
+  /** Stream lightweight C/C++ `#include` import rows in O(1) memory. */
+  iterateCppIncludeNodes?(): IterableIterator<{
+    id: string;
+    name: string;
+    filePath: string;
+    language: Language;
+    startLine: number;
+    startColumn: number;
+  }>;
   /** Resolve an import / #include reference to its target file node */
   resolveImport?(ref: UnresolvedRef): ResolvedRef | null;
   /** Check if a file exists */

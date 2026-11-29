@@ -23,6 +23,8 @@ interface Include {
 const TARGET_CACHE_CAP = 32_768;
 const INCLUDER_CACHE_CAP = 8_192;
 const SAME_STEM_CACHE_CAP = 8_192;
+/** Sentinel in `specTargets` for ambiguous specs (multiple matching paths) so we skip rescanning `byName`. */
+const AMBIGUOUS_SPEC = '\0ambiguous';
 
 interface Memo {
   indexedFiles: Set<string> | null;
@@ -218,37 +220,42 @@ function includedFile(include: Include, context: ResolutionContext, memo: Memo):
     // hundreds of caller directories for `-I`-rooted specs like `share/ob_define.h`.
     const specKey = `${include.language}\0${normalizedSpec}`;
     const specHit = memo.specTargets.get(specKey);
-    if (specHit !== undefined) return specHit;
+    if (specHit !== undefined && specHit !== AMBIGUOUS_SPEC) return specHit;
 
-    if (hasIndexed ? indexedFiles.has(normalizedSpec) : context.fileExists(normalizedSpec)) {
-      memo.specTargets.set(specKey, normalizedSpec);
-      return normalizedSpec;
-    }
-
-    if (byName.size > 0) {
-      const base = fileName(normalizedSpec);
-      const exactPool = byName.get(base);
-      const suffix = '/' + normalizedSpec;
-      const matches = exactPool
-        ? exactPool.filter((f) => f === normalizedSpec || f.endsWith(suffix))
-        : [];
-      if (matches.length === 1) {
-        memo.specTargets.set(specKey, matches[0]!);
-        return matches[0]!;
+    if (specHit === undefined) {
+      if (hasIndexed ? indexedFiles.has(normalizedSpec) : context.fileExists(normalizedSpec)) {
+        memo.specTargets.set(specKey, normalizedSpec);
+        return normalizedSpec;
       }
-      if (matches.length === 0) {
-        const lowerPool = byLowerName.get(base.toLowerCase());
-        const lowerSpec = normalizedSpec.toLowerCase();
-        const lowerSuffix = '/' + lowerSpec;
-        const lowerMatches = lowerPool
-          ? lowerPool.filter((f) => {
-              const lf = f.toLowerCase();
-              return lf === lowerSpec || lf.endsWith(lowerSuffix);
-            })
+
+      if (byName.size > 0) {
+        const base = fileName(normalizedSpec);
+        const exactPool = byName.get(base);
+        const suffix = '/' + normalizedSpec;
+        const matches = exactPool
+          ? exactPool.filter((f) => f === normalizedSpec || f.endsWith(suffix))
           : [];
-        if (lowerMatches.length === 0) {
-          memo.specTargets.set(specKey, null);
-          return null;
+        if (matches.length === 1) {
+          memo.specTargets.set(specKey, matches[0]!);
+          return matches[0]!;
+        }
+        if (matches.length > 1) {
+          memo.specTargets.set(specKey, AMBIGUOUS_SPEC);
+        } else {
+          const lowerPool = byLowerName.get(base.toLowerCase());
+          const lowerSpec = normalizedSpec.toLowerCase();
+          const lowerSuffix = '/' + lowerSpec;
+          const lowerMatches = lowerPool
+            ? lowerPool.filter((f) => {
+                const lf = f.toLowerCase();
+                return lf === lowerSpec || lf.endsWith(lowerSuffix);
+              })
+            : [];
+          if (lowerMatches.length === 0) {
+            memo.specTargets.set(specKey, null);
+            return null;
+          }
+          memo.specTargets.set(specKey, AMBIGUOUS_SPEC);
         }
       }
     }
@@ -294,6 +301,7 @@ function ensureIncludeGraph(context: ResolutionContext, memo: Memo): {
   const directIncluders = new Map<string, string[]>();
   const targetsByDirStem = new Map<string, string[]>();
   const nodes =
+    context.iterateCppIncludeNodes?.() ??
     context.getCppIncludeNodes?.() ??
     context.iterateNodesByKind?.('import') ??
     context.getNodesByKind('import');
@@ -309,12 +317,20 @@ function ensureIncludeGraph(context: ResolutionContext, memo: Memo): {
 
     if (target === inc.file) continue;
     let fwd = directIncluded.get(inc.file);
-    if (!fwd) directIncluded.set(inc.file, (fwd = [target]));
-    else if (!fwd.includes(target)) fwd.push(target);
+    if (!fwd) {
+      directIncluded.set(inc.file, [target]);
+    } else if (fwd.includes(target)) {
+      // (inc.file -> target) was already recorded in both directIncluded and
+      // directIncluders; skip to avoid an O(deg^2) `rev.includes(inc.file)`
+      // linear scan over 50k+ includers of popular core headers.
+      continue;
+    } else {
+      fwd.push(target);
+    }
 
     let rev = directIncluders.get(target);
-    if (!rev) directIncluders.set(target, (rev = [inc.file]));
-    else if (!rev.includes(inc.file)) rev.push(inc.file);
+    if (!rev) directIncluders.set(target, [inc.file]);
+    else rev.push(inc.file);
   }
   memo.directIncluded = directIncluded;
   memo.directIncluders = directIncluders;
