@@ -351,7 +351,7 @@ describe('phase 2 resolver pool policy', () => {
       availableMemoryBytes: 64 * 1024 ** 3,
       databaseSizeBytes: 1024 ** 3,
     });
-    expect(automatic).toBe(4);
+    expect(automatic).toBe(6);
 
     expect(
       resolveResolverPoolSize({
@@ -376,7 +376,7 @@ describe('phase 2 resolver pool policy', () => {
     [4, 64, 3],
     [16, 5, 2],
     [16, 7, 3],
-    [16, 64, 4],
+    [16, 64, 6],
   ])('retains CPU/memory downscaling (%i CPUs, %i GiB)', (cpus, memoryGiB, expected) => {
     expect(resolveResolverPoolSize({
       availableParallelism: cpus,
@@ -402,7 +402,7 @@ describe('phase 2 resolver pool policy', () => {
       availableParallelism: 16,
       availableMemoryBytes: 64 * 1024 ** 3,
       databaseSizeBytes: 15 * 1024 ** 3,
-    })).toBe(4);
+    })).toBe(6);
   });
 
   it('uses a conservative default threshold with an explicit override', () => {

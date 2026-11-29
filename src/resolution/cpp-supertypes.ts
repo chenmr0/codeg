@@ -28,6 +28,7 @@ import {
 } from './cpp-type-aliases';
 import { cppMacroNamespaceFrames, cppNamespaceAliasesForFile, hasCppMacroNamespaces } from './cpp-namespaces';
 import { stripCommentsForRegex } from './strip-comments';
+import { LRUCache } from './lru-cache';
 
 const CLASS_KINDS: ReadonlySet<string> = new Set(['class', 'struct', 'union']);
 const SOURCE_FILE = /\.(?:c|cc|cpp|cxx|c\+\+|cu|metal)$/i;
@@ -52,11 +53,11 @@ function seenFrom(site: CppNameSite, context: ResolutionContext): (n: Node) => b
   };
 }
 
-const LOCAL_TO = new WeakMap<ResolutionContext, Map<string, Node | null>>();
+const LOCAL_TO = new WeakMap<ResolutionContext, LRUCache<string, Node | null>>();
 
 function cppFunctionAround(cls: Node, context: ResolutionContext): Node | null {
   let memo = LOCAL_TO.get(context);
-  if (!memo) LOCAL_TO.set(context, (memo = new Map()));
+  if (!memo) LOCAL_TO.set(context, (memo = new LRUCache(16_384)));
   const hit = memo.get(cls.id);
   if (hit !== undefined) return hit;
   const scope = cppParentScope(cls.qualifiedName);
@@ -238,7 +239,7 @@ interface CppUsing {
   path: string;
 }
 
-const USINGS = new WeakMap<ResolutionContext, Map<string, CppUsing[]>>();
+const USINGS = new WeakMap<ResolutionContext, LRUCache<string, CppUsing[]>>();
 
 export function clearCppSupertypeMemos(context: ResolutionContext): void {
   USINGS.delete(context);
@@ -255,7 +256,7 @@ const USING = new RegExp(
 
 function usingsIn(file: string, context: ResolutionContext): CppUsing[] {
   let memo = USINGS.get(context);
-  if (!memo) USINGS.set(context, (memo = new Map()));
+  if (!memo) USINGS.set(context, (memo = new LRUCache(4_096)));
   const hit = memo.get(file);
   if (hit) return hit;
   const found: CppUsing[] = [];

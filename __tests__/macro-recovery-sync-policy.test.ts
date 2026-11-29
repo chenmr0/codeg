@@ -269,3 +269,58 @@ it.each([false, true])('does not fabricate catch-up after a failed private candi
   expect(graph.getPortableCatchup()).toBeNull();
   expect(graph.getNodesByName('changed')).toHaveLength(1);
 });
+
+it('stamps policy metadata on a fresh init even when one file errors, keeping subsequent sync incremental', async () => {
+  const orchestrator = internal().orchestrator;
+  const original = orchestrator.indexAll.bind(orchestrator);
+  const injection = vi.spyOn(orchestrator, 'indexAll').mockImplementationOnce(async (...args) => {
+    const result = await original(...args);
+    // Simulate 1 file failing to parse (e.g. parse timeout) on an otherwise
+    // fresh database: remove its `files` row so sync sees it as an added file.
+    queries().deleteFile('recovery.cpp');
+    return {
+      ...result,
+      filesIndexed: Math.max(1, result.filesIndexed - 1),
+      filesErrored: 1,
+      errors: [
+        ...result.errors,
+        { filePath: 'recovery.cpp', message: 'Parse timed out after 120000ms', severity: 'error' as const },
+      ],
+    };
+  });
+  try {
+    const initResult = await graph.indexAll();
+    expect(initResult.success).toBe(true);
+    expect(initResult.complete).toBe(false);
+    expect(initResult.filesErrored).toBe(1);
+  } finally {
+    injection.mockRestore();
+  }
+
+  // Coverage remains incomplete, but policy stamps must be written because
+  // zero stale older-version rows exist in a fresh DB.
+  expect(graph.getIndexCompleteness().status).toBe('incomplete');
+  expect(graph.isIndexStale()).toBe(false);
+  expect(queries().getMetadata('indexed_with_extraction_version')).toBe(String(EXTRACTION_VERSION));
+  expect(queries().getMetadata(SEMANTIC_CONFIG_KEY)).not.toBeNull();
+  expect(queries().getMetadata('adaptive:index-config-v1')).not.toBeNull();
+
+  // Subsequent sync must see only the 1 missing file (not 100% rebuild).
+  const evaluation = await planning.runAdaptiveReadWorker<{ plan: AdaptivePlan; decision: AdaptiveDecision }>({
+    type: 'evaluate', root, databasePath: graph.getDatabaseFilePath(), portable: true,
+    eligibility: { upgradeRequired: graph.isIndexStale() },
+  });
+  expect(evaluation.plan.added).toEqual(['recovery.cpp']);
+  expect(evaluation.plan.modified).toEqual([]);
+  expect(evaluation.decision.strategy).toBe('incremental');
+
+  // Incremental sync retries only the missing file without triggering rebuild,
+  // while preserving the initial whole-file coverage warning until a full index.
+  await openFacade();
+  const rebuild = vi.spyOn(publisher, 'runPortableRebuild');
+  const syncResult = await graph.sync();
+  expect(rebuild).not.toHaveBeenCalled();
+  expect(syncResult).toMatchObject({ filesAdded: 1, filesModified: 0 });
+  expect(graph.getNodesByName('ordinary')).toHaveLength(1);
+  expect(graph.getIndexCompleteness().status).toBe('incomplete');
+});

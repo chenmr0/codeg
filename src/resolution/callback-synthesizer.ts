@@ -626,15 +626,20 @@ function* cppDeclDefEdges(
   // Full initialization prefetches receiver names once. Incremental sync
   // verifies only receivers touched by changed files using indexed name
   // lookups, so a one-file save never scans every class/struct in the graph.
-  const classNames = scopedMethods ? null : new Set<string>();
-  if (classNames) {
-    for (const cls of queries.iterateNodesByKind('class')) {
-      if (cls.language === 'cpp') classNames.add(cls.name);
-    }
-    for (const cls of queries.iterateNodesByKind('struct')) {
-      if (cls.language === 'cpp') classNames.add(cls.name);
-    }
-  }
+  const classNames = scopedMethods
+    ? null
+    : typeof queries.getCppClassStructNames === 'function'
+      ? queries.getCppClassStructNames()
+      : (() => {
+          const names = new Set<string>();
+          for (const cls of queries.iterateNodesByKind('class')) {
+            if (cls.language === 'cpp') names.add(cls.name);
+          }
+          for (const cls of queries.iterateNodesByKind('struct')) {
+            if (cls.language === 'cpp') names.add(cls.name);
+          }
+          return names;
+        })();
   const receiverCache = new Map<string, boolean>();
   const receiverExists = (receiver: string): boolean => {
     if (classNames) return classNames.has(receiver);
@@ -658,8 +663,39 @@ function* cppDeclDefEdges(
   // (src/index.ts) keys its ownerIndex. The receiver check below then matches
   // the class segment (everything before the last `::`) against the
   // simple-name class set.
-  const methodsByQn = preparedMethods ?? new Map<string, Node[]>();
-  if (scopedMethods && !preparedMethods) {
+  interface CppDeclDefEntry {
+    id: string;
+    qualifiedName: string;
+    filePath: string;
+    startLine: number;
+    isDeclaration: boolean;
+    paramKey: string | null;
+  }
+  const toEntry = (m: {
+    id: string;
+    name: string;
+    qualifiedName: string;
+    filePath: string;
+    startLine: number;
+    isDeclaration?: boolean;
+    signature?: string;
+  }): CppDeclDefEntry => ({
+    id: m.id,
+    qualifiedName: m.qualifiedName,
+    filePath: m.filePath,
+    startLine: m.startLine,
+    isDeclaration: m.isDeclaration === true,
+    // Precompute parameter identity immediately so raw `signature` strings are
+    // not retained across millions of C++ methods on large codebases.
+    paramKey: cppParameterKey(m),
+  });
+
+  const methodsByQn = new Map<string, CppDeclDefEntry[]>();
+  if (preparedMethods) {
+    for (const [key, nodes] of preparedMethods) {
+      if (nodes.length > 0) methodsByQn.set(key, nodes.map(toEntry));
+    }
+  } else if (scopedMethods) {
     for (const [key, methodName] of scopedMethods) {
       const nodes = queries
         .getNodesByName(methodName)
@@ -669,16 +705,28 @@ function* cppDeclDefEdges(
             node.language === 'cpp' &&
             cppLastTwoSegments(node.qualifiedName) === key
         );
-      if (nodes.length > 0) methodsByQn.set(key, nodes);
+      if (nodes.length > 0) methodsByQn.set(key, nodes.map(toEntry));
     }
-  } else if (!scopedMethods) {
-    for (const m of queries.iterateNodesByKind('method')) {
-      if (m.language !== 'cpp' || !m.qualifiedName || !m.qualifiedName.includes('::')) continue;
+  } else {
+    const iter =
+      typeof queries.iterateCppMethodDeclDefNodes === 'function'
+        ? queries.iterateCppMethodDeclDefNodes()
+        : (function* () {
+            for (const m of queries.iterateNodesByKind('method')) {
+              if (m.language === 'cpp' && m.qualifiedName && m.qualifiedName.includes('::')) yield m;
+            }
+          })();
+    for (const m of iter) {
       const key = cppLastTwoSegments(m.qualifiedName);
       if (!key) continue;
+      // Check receiver class upfront so methods on unindexed/external classes
+      // are dropped immediately instead of retained in `methodsByQn`.
+      const sep = key.lastIndexOf('::');
+      if (sep < 0 || !receiverExists(key.slice(0, sep))) continue;
+      const entry = toEntry(m);
       const arr = methodsByQn.get(key);
-      if (arr) arr.push(m);
-      else methodsByQn.set(key, [m]);
+      if (arr) arr.push(entry);
+      else methodsByQn.set(key, [entry]);
     }
   }
 
@@ -686,9 +734,11 @@ function* cppDeclDefEdges(
     if (nodes.length === 0) continue;
     // Verify receiver class is indexed (strict mode). qn is `Class::method`;
     // the receiver is the class segment (everything before the last `::`).
-    const sep = qn.lastIndexOf('::');
-    const receiver = qn.slice(0, sep);
-    if (!receiverExists(receiver)) continue;
+    if (scopedMethods) {
+      const sep = qn.lastIndexOf('::');
+      const receiver = qn.slice(0, sep);
+      if (!receiverExists(receiver)) continue;
+    }
 
     // Use the explicit isDeclaration flag set at extraction time: a class
     // member function declaration (`void foo();` inside the class body, parsed
@@ -698,8 +748,8 @@ function* cppDeclDefEdges(
     // declarations — `void foo(\n  int a,\n  int b);` — as definitions.
     // Requires a re-index to populate the flag on existing databases
     // (migration v6 only adds the column; it does not backfill).
-    const decls = nodes.filter((n) => n.isDeclaration === true);
-    const defs = nodes.filter((n) => n.isDeclaration !== true);
+    const decls = nodes.filter((n) => n.isDeclaration);
+    const defs = nodes.filter((n) => !n.isDeclaration);
     if (defs.length === 0 || decls.length === 0) continue;
     const overloaded = defs.length > 1 || decls.length > 1;
 
@@ -711,8 +761,8 @@ function* cppDeclDefEdges(
         // below `class Foo` in the same `.h` file).
         if (def.filePath === decl.filePath && def.startLine === decl.startLine) continue;
         if (!cppCallableOwnersMatch(def, decl)) continue;
-        const defParams = cppParameterKey(def);
-        const declParams = cppParameterKey(decl);
+        const defParams = def.paramKey;
+        const declParams = decl.paramKey;
         // A parsed mismatch is definitive even when only one declaration and
         // one definition survived extraction: they may still be two different
         // overloads. Missing signatures are tolerated only for an unambiguous
@@ -2279,7 +2329,7 @@ export async function synthesizeIncrementalCCppEdges(
 export async function synthesizeCallbackEdges(
   queries: QueryBuilder,
   ctx: ResolutionContext,
-  options: { replaceExisting?: boolean } = {},
+  options: { replaceExisting?: boolean; onPassComplete?: (passName: string) => void } = {},
 ): Promise<SynthesisResult> {
   const graphNodes = typeof queries.getNodeCount === 'function'
     ? queries.getNodeCount()
@@ -2449,6 +2499,11 @@ export async function synthesizeCallbackEdges(
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
         console.error(`[synth-timing] ${pass.name}: ${Date.now() - startedAt}ms`);
       }
+
+      // Release per-context resolver/file/symbol caches populated by heavy passes
+      // (notably `cppTemplateArgs`) BEFORE evaluating heap headroom for the
+      // next pass so transient caches never trigger premature synthesis aborts.
+      options.onPassComplete?.(pass.name);
 
       const admission = admissionNow();
       if (!admission.run) {

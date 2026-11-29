@@ -13,6 +13,7 @@
  */
 import type { Node } from '../types';
 import type { ResolutionContext, UnresolvedRef } from './types';
+import { LRUCache } from './lru-cache';
 
 /** Kinds that declare a type name in a scope, besides an alias. */
 const DECLARING_KINDS: ReadonlySet<string> = new Set([
@@ -196,8 +197,8 @@ function isAliasTemplate(alias: Node, context: ResolutionContext): boolean {
   return /\btemplate\s*<[^;{}]*>\s*$/.test(before);
 }
 
-const LOCAL_ALIAS_LINES = new WeakMap<ResolutionContext, Map<string, number[]>>();
-const FILE_HAS_LOCAL_ALIAS = new WeakMap<ResolutionContext, Map<string, boolean>>();
+const LOCAL_ALIAS_LINES = new WeakMap<ResolutionContext, LRUCache<string, number[]>>();
+const FILE_HAS_LOCAL_ALIAS = new WeakMap<ResolutionContext, LRUCache<string, boolean>>();
 const KNOWN_ALIAS_NAMES = new WeakMap<ResolutionContext, ReadonlySet<string>>();
 const RESOLVED_ALIAS_MEMO = new WeakMap<ResolutionContext, Map<string, CppAliasedType | null | undefined>>();
 const RESOLVED_ALIAS_MEMO_CAP = 16_384;
@@ -224,7 +225,7 @@ export function hasCppTypeAliasName(name: string, context: ResolutionContext): b
 /** Fast per-file check for whether the file contains any `typedef` or `using` alias keyword. */
 export function cppFileMayHaveLocalAlias(filePath: string, context: ResolutionContext): boolean {
   let memo = FILE_HAS_LOCAL_ALIAS.get(context);
-  if (!memo) FILE_HAS_LOCAL_ALIAS.set(context, (memo = new Map()));
+  if (!memo) FILE_HAS_LOCAL_ALIAS.set(context, (memo = new LRUCache(16_384)));
   const hit = memo.get(filePath);
   if (hit !== undefined) return hit;
   const lines = linesOf(filePath, context);
@@ -244,7 +245,7 @@ export function cppFileMayHaveLocalAlias(filePath: string, context: ResolutionCo
 
 function localAliasLines(caller: Node, lines: readonly string[], context: ResolutionContext): number[] {
   let memo = LOCAL_ALIAS_LINES.get(context);
-  if (!memo) LOCAL_ALIAS_LINES.set(context, (memo = new Map()));
+  if (!memo) LOCAL_ALIAS_LINES.set(context, (memo = new LRUCache(16_384)));
   let found = memo.get(caller.id);
   if (!found) {
     found = [];
@@ -329,8 +330,8 @@ function pickAlias(aliases: Node[], ref: UnresolvedRef, context: ResolutionConte
   return named.size === 1 && !named.has(null) ? aliases[0]! : null;
 }
 
-const BASES = new WeakMap<ResolutionContext, Map<string, string[]>>();
-const TEMPLATE_PARAMETERS = new WeakMap<ResolutionContext, Map<string, ReadonlySet<string>>>();
+const BASES = new WeakMap<ResolutionContext, LRUCache<string, string[]>>();
+const TEMPLATE_PARAMETERS = new WeakMap<ResolutionContext, LRUCache<string, ReadonlySet<string>>>();
 
 export function clearCppTypeAliasMemos(context: ResolutionContext): void {
   BASES.delete(context);
@@ -355,7 +356,7 @@ function collectTemplateHeader(lines: readonly string[], startLine: number, star
 
 function templateParametersAround(node: Node, context: ResolutionContext): ReadonlySet<string> {
   let memo = TEMPLATE_PARAMETERS.get(context);
-  if (!memo) TEMPLATE_PARAMETERS.set(context, (memo = new Map()));
+  if (!memo) TEMPLATE_PARAMETERS.set(context, (memo = new LRUCache(16_384)));
   const hit = memo.get(node.id);
   if (hit) return hit;
   const names = new Set<string>();
@@ -376,7 +377,7 @@ function templateParametersAround(node: Node, context: ResolutionContext): Reado
 
 function baseClassesOf(cls: string, context: ResolutionContext): string[] {
   let memo = BASES.get(context);
-  if (!memo) BASES.set(context, (memo = new Map()));
+  if (!memo) BASES.set(context, (memo = new LRUCache(8_192)));
   const hit = memo.get(cls);
   if (hit) return hit;
   memo.set(cls, []);

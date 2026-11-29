@@ -6,11 +6,12 @@
  * per-character arrays.
  */
 import type { ResolutionContext } from './types';
+import { LRUCache } from './lru-cache';
 
 /** Column ranges, `[start, end)`, a raw string literal or a block comment takes on a line. */
 type Ranges = Array<[number, number]>;
 
-const RAW_STRING_LINES = new WeakMap<ResolutionContext, Map<string, Map<number, Ranges>>>();
+const RAW_STRING_LINES = new WeakMap<ResolutionContext, LRUCache<string, Map<number, Ranges>>>();
 
 /** Drop the per-file raw-string memo (see ReferenceResolver.clearCaches). */
 export function clearCppRawStringMemos(context: ResolutionContext): void {
@@ -53,7 +54,7 @@ function literalEnd(text: string, open: number, quote: number): number {
  */
 export function cppNonCodeLines(file: string, context: ResolutionContext): Map<number, Ranges> {
   let memo = RAW_STRING_LINES.get(context);
-  if (!memo) RAW_STRING_LINES.set(context, (memo = new Map()));
+  if (!memo) RAW_STRING_LINES.set(context, (memo = new LRUCache(4_096)));
   const hit = memo.get(file);
   if (hit) return hit;
   const lines = new Map<number, Ranges>();

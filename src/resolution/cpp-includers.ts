@@ -9,6 +9,7 @@
  */
 import type { Language, Node } from '../types';
 import type { ResolutionContext } from './types';
+import { LRUCache } from './lru-cache';
 
 interface Include {
   id: string;
@@ -19,27 +20,34 @@ interface Include {
   column: number;
 }
 
+const TARGET_CACHE_CAP = 32_768;
+const INCLUDER_CACHE_CAP = 8_192;
+const SAME_STEM_CACHE_CAP = 8_192;
+
 interface Memo {
-  byName: Map<string, Include[]> | null;
-  byFile: Map<string, Include[]> | null;
-  byStem: Map<string, Include[]> | null;
   indexedFiles: Set<string> | null;
   filesByName: Map<string, string[]> | null;
   filesByLowerName: Map<string, string[]> | null;
   /** `${language}\0${normalizedSpec}` -> resolved indexed file path (or null) for dir-independent `#include`s. */
   specTargets: Map<string, string | null>;
   /** `${language}\0${dir}\0${spec}` -> resolved indexed file path (or null) for relative/ambiguous `#include`s. */
-  targets: Map<string, string | null>;
+  targets: LRUCache<string, string | null>;
   /** Pre-resolved forward adjacency: file -> direct included files. */
   directIncluded: Map<string, string[]> | null;
   /** Pre-resolved reverse adjacency: targetFile -> direct includer files. */
   directIncluders: Map<string, string[]> | null;
+  /**
+   * `${dirOf(target)}\0${stemOf(fileName(includeSpec))}` -> resolved target headers.
+   * Replaces retaining full `byName`/`byStem` include-node maps (~1+ GB/worker on
+   * 150k-file repos) while answering `cppIncludedHeadersBeside` in O(1).
+   */
+  targetsByDirStem: Map<string, string[]> | null;
   /** Dense file ID table for compact Uint32Array transitive includer bitsets (~200x smaller than Set<string>). */
   fileToId: Map<string, number> | null;
   idToFile: string[] | null;
   wordCount: number;
-  includers: Map<string, ReadonlySet<string>>;
-  sameStemHeaders: Map<string, string[]>;
+  includers: LRUCache<string, ReadonlySet<string>>;
+  sameStemHeaders: LRUCache<string, string[]>;
 }
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
@@ -124,21 +132,19 @@ function memoFor(context: ResolutionContext): Memo {
   let memo = MEMO.get(context);
   if (!memo) {
     memo = {
-      byName: null,
-      byFile: null,
-      byStem: null,
       indexedFiles: null,
       filesByName: null,
       filesByLowerName: null,
       specTargets: new Map(),
-      targets: new Map(),
+      targets: new LRUCache(TARGET_CACHE_CAP),
       directIncluded: null,
       directIncluders: null,
+      targetsByDirStem: null,
       fileToId: null,
       idToFile: null,
       wordCount: 0,
-      includers: new Map(),
-      sameStemHeaders: new Map(),
+      includers: new LRUCache(INCLUDER_CACHE_CAP),
+      sameStemHeaders: new LRUCache(SAME_STEM_CACHE_CAP),
     };
     MEMO.set(context, memo);
   }
@@ -267,10 +273,26 @@ function includedFile(include: Include, context: ResolutionContext, memo: Memo):
   return file;
 }
 
-function includesByName(context: ResolutionContext, memo: Memo): Map<string, Include[]> {
-  if (memo.byName) return memo.byName;
-  const byName = new Map<string, Include[]>();
-  const byFile = new Map<string, Include[]>();
+/**
+ * Stream C/C++ `import` nodes ONCE to build forward (`file -> direct included
+ * files`), reverse (`targetFile -> direct includer files`), and same-dir-stem
+ * companion-header maps without retaining millions of raw `Include` objects.
+ */
+function ensureIncludeGraph(context: ResolutionContext, memo: Memo): {
+  directIncluded: Map<string, string[]>;
+  directIncluders: Map<string, string[]>;
+  targetsByDirStem: Map<string, string[]>;
+} {
+  if (memo.directIncluded && memo.directIncluders && memo.targetsByDirStem) {
+    return {
+      directIncluded: memo.directIncluded,
+      directIncluders: memo.directIncluders,
+      targetsByDirStem: memo.targetsByDirStem,
+    };
+  }
+  const directIncluded = new Map<string, string[]>();
+  const directIncluders = new Map<string, string[]>();
+  const targetsByDirStem = new Map<string, string[]>();
   const nodes =
     context.getCppIncludeNodes?.() ??
     context.iterateNodesByKind?.('import') ??
@@ -278,50 +300,25 @@ function includesByName(context: ResolutionContext, memo: Memo): Map<string, Inc
   for (const n of nodes) {
     if (!isCFamily(n.language)) continue;
     const inc = toInclude(n);
-    const name = fileName(n.name);
-    const list = byName.get(name);
-    if (list) list.push(inc);
-    else byName.set(name, [inc]);
-    const fileList = byFile.get(n.filePath);
-    if (fileList) fileList.push(inc);
-    else byFile.set(n.filePath, [inc]);
-  }
-  memo.byName = byName;
-  memo.byFile = byFile;
-  return byName;
-}
+    const target = includedFile(inc, context, memo);
+    if (!target) continue;
+    const dirStemKey = `${dirOf(target)}\0${stemOf(fileName(inc.spec))}`;
+    let besideList = targetsByDirStem.get(dirStemKey);
+    if (!besideList) targetsByDirStem.set(dirStemKey, (besideList = [target]));
+    else if (!besideList.includes(target)) besideList.push(target);
 
-/**
- * Build both forward (`file -> direct included files`) and reverse
- * (`targetFile -> direct includer files`) adjacency lists in one pass over the
- * project's C/C++ `import` nodes. Eliminates per-query `byName` / `includedFile`
- * rescans during `cppIncluders` BFS and `cppDirectIncludedFiles`.
- */
-function ensureIncludeGraph(context: ResolutionContext, memo: Memo): {
-  directIncluded: Map<string, string[]>;
-  directIncluders: Map<string, string[]>;
-} {
-  if (memo.directIncluded && memo.directIncluders) {
-    return { directIncluded: memo.directIncluded, directIncluders: memo.directIncluders };
-  }
-  includesByName(context, memo);
-  const directIncluded = new Map<string, string[]>();
-  const directIncluders = new Map<string, string[]>();
-  for (const [file, incs] of memo.byFile!) {
-    for (const inc of incs) {
-      const target = includedFile(inc, context, memo);
-      if (!target || target === file) continue;
-      let fwd = directIncluded.get(file);
-      if (!fwd) directIncluded.set(file, (fwd = [target]));
-      else if (!fwd.includes(target)) fwd.push(target);
+    if (target === inc.file) continue;
+    let fwd = directIncluded.get(inc.file);
+    if (!fwd) directIncluded.set(inc.file, (fwd = [target]));
+    else if (!fwd.includes(target)) fwd.push(target);
 
-      let rev = directIncluders.get(target);
-      if (!rev) directIncluders.set(target, (rev = [file]));
-      else if (!rev.includes(file)) rev.push(file);
-    }
+    let rev = directIncluders.get(target);
+    if (!rev) directIncluders.set(target, (rev = [inc.file]));
+    else if (!rev.includes(inc.file)) rev.push(inc.file);
   }
   memo.directIncluded = directIncluded;
   memo.directIncluders = directIncluders;
+  memo.targetsByDirStem = targetsByDirStem;
   // Build dense file ID table for compact bitset closures.
   const fileToId = new Map<string, number>();
   const idToFile: string[] = [];
@@ -338,9 +335,7 @@ function ensureIncludeGraph(context: ResolutionContext, memo: Memo): {
   memo.fileToId = fileToId;
   memo.idToFile = idToFile;
   memo.wordCount = Math.ceil(idToFile.length / 32);
-  // Release raw per-file include arrays once adjacency lists are built (~100 MB/worker).
-  memo.byFile = null;
-  return { directIncluded, directIncluders };
+  return { directIncluded, directIncluders, targetsByDirStem };
 }
 
 /** Direct indexed files that `filePath` `#include`s (uses pre-resolved adjacency list). */
@@ -349,27 +344,15 @@ export function cppDirectIncludedFiles(filePath: string, context: ResolutionCont
   return ensureIncludeGraph(context, memo).directIncluded.get(filePath) ?? EMPTY_LIST;
 }
 
-function includesByStem(context: ResolutionContext, memo: Memo): Map<string, Include[]> {
-  if (memo.byStem) return memo.byStem;
-  const byStem = new Map<string, Include[]>();
-  for (const [name, includes] of includesByName(context, memo)) {
-    const stem = stemOf(name);
-    const list = byStem.get(stem);
-    if (list) list.push(...includes);
-    else byStem.set(stem, [...includes]);
-  }
-  memo.byStem = byStem;
-  return byStem;
-}
-
 /** Headers in `filePath`'s folder with the same stem that `filePath` includes. */
 export function cppIncludedHeadersBeside(filePath: string, context: ResolutionContext): string[] {
   const memo = memoFor(context);
-  const dir = dirOf(filePath);
+  const { targetsByDirStem } = ensureIncludeGraph(context, memo);
+  const candidates = targetsByDirStem.get(`${dirOf(filePath)}\0${stemOf(fileName(filePath))}`);
+  if (!candidates || candidates.length === 0) return [];
   const found: string[] = [];
-  for (const include of includesByStem(context, memo).get(stemOf(fileName(filePath))) ?? []) {
-    const target = includedFile(include, context, memo);
-    if (!target || target === filePath || found.includes(target) || dirOf(target) !== dir) continue;
+  for (const target of candidates) {
+    if (target === filePath) continue;
     if (cppIncluders(target, context).has(filePath)) found.push(target);
   }
   return found;
@@ -460,11 +443,22 @@ export function cppSameStemHeaders(filePath: string, context: ResolutionContext)
   if (hit) return hit;
   const stem = stemOf(fileName(filePath));
   const found: string[] = [];
-  for (const include of context.getNodesInFile(filePath)) {
-    if (include.kind !== 'import' || stemOf(fileName(include.name)) !== stem) continue;
-    const header = cppIncludedFile(include, context);
-    if (header && header !== filePath && stemOf(fileName(header)) === stem && !found.includes(header)) {
-      found.push(header);
+  const { directIncluded } = ensureIncludeGraph(context, memo);
+  if (directIncluded.size > 0) {
+    // Fast path: read from the pre-resolved in-memory adjacency list instead of
+    // hitting SQLite `getNodesInFile` and thrashing the worker's `nodeCache` LRU.
+    for (const header of directIncluded.get(filePath) ?? EMPTY_LIST) {
+      if (header !== filePath && stemOf(fileName(header)) === stem) {
+        found.push(header);
+      }
+    }
+  } else {
+    for (const include of context.getNodesInFile(filePath)) {
+      if (include.kind !== 'import' || stemOf(fileName(include.name)) !== stem) continue;
+      const header = cppIncludedFile(include, context);
+      if (header && header !== filePath && stemOf(fileName(header)) === stem && !found.includes(header)) {
+        found.push(header);
+      }
     }
   }
   const dir = dirOf(filePath);

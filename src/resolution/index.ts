@@ -1622,7 +1622,7 @@ export class ReferenceResolver {
    */
   async resolveAndPersistBatched(
     onProgress?: (current: number, total: number) => void,
-    batchSize: number = 8000,
+    batchSize: number = 12000,
     options?: {
       dbPath?: string;
       bulkEdgeLoad?: { begin: () => void; end: () => void | Promise<void> };
@@ -1942,7 +1942,10 @@ export class ReferenceResolver {
       const synthesis = await synthesizeCallbackEdges(
         this.queries,
         this.context,
-        { replaceExisting: options?.replaySynthesis },
+        {
+          replaceExisting: options?.replaySynthesis,
+          onPassComplete: () => this.clearCaches(),
+        },
       );
       aggregateStats.byMethod['callback-synthesis'] = synthesis.edgesAdded;
       diagnostics.push(...synthesis.diagnostics);

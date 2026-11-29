@@ -376,9 +376,10 @@ class TemplateInstantiations {
   private fileToId: Map<string, number> | null = null;
   private includeWordCount = 0;
   private includedByIds: Map<number, number[]> | null = null;
-  private readonly includerBits = new Map<number, Uint32Array>();
+  private readonly includerBits = new LRUCache<number, Uint32Array>(4096);
   private readonly values = new Map<string, ReadonlySet<string>>();
-  private readonly filesNaming = new Map<string, string[]>();
+  /** `null` sentinel marks names exceeding `CPP_TEMPLATE_SITE_CAP` so hot names (`vector`, `static_cast`) don't retain 100k+ file lists. */
+  private readonly filesNaming = new Map<string, string[] | null>();
   private readonly typedFiles: string[] = [];
   private suites: Map<string, Array<{ file: string; offset: number; fixture: string }>> | null = null;
   private blanked: { file: string; line: number; text: string } | null = null;
@@ -394,6 +395,27 @@ class TemplateInstantiations {
     private readonly onYield: MaybeYield,
   ) {}
 
+  clear(): void {
+    this.sources.clear();
+    this.declarations.clear();
+    this.namespaces.clear();
+    this.templates.clear();
+    this.written.clear();
+    this.calls.clear();
+    this.seen.clear();
+    this.fileToId = null;
+    this.includeWordCount = 0;
+    this.includedByIds = null;
+    this.includerBits.clear();
+    this.values.clear();
+    this.filesNaming.clear();
+    this.typedFiles.length = 0;
+    this.suites = null;
+    this.blanked = null;
+    this.scannedFiles.clear();
+    this.aliasesWalk = null;
+  }
+
   private scanFileForIndex(file: string, text: string): void {
     this.aliasesWalk?.add(file, text);
     if (text.includes('<')) {
@@ -401,8 +423,16 @@ class TemplateInstantiations {
       addNamesBeforeAngle(text, names);
       for (const name of names) {
         const list = this.filesNaming.get(name);
-        if (list) list.push(file);
-        else this.filesNaming.set(detached(name), [file]);
+        if (list === null) continue;
+        if (list) {
+          if (list.length >= CPP_TEMPLATE_SITE_CAP) {
+            this.filesNaming.set(name, null);
+          } else {
+            list.push(file);
+          }
+        } else {
+          this.filesNaming.set(detached(name), [file]);
+        }
       }
     }
     if (text.includes('TYPED_TEST')) this.typedFiles.push(file);
@@ -1073,7 +1103,8 @@ class TemplateInstantiations {
         }) ?? null
       );
     }
-    if ((this.filesNaming.get(template.name)?.length ?? 0) > CPP_TEMPLATE_SITE_CAP) return null;
+    const namingFiles = this.filesNaming.get(template.name);
+    if (namingFiles === null || (namingFiles?.length ?? 0) > CPP_TEMPLATE_SITE_CAP) return null;
     const { instantiations, specializations } = await this.writtenAs(template);
     const primary = specializations.length === 0 ? template.parameters : this.primaryParameters(template);
     const own = template.pattern?.map(argumentKey).join() ?? null;
@@ -1217,6 +1248,7 @@ export async function cppTemplateArgumentEdges(
   const timingOn = !!process.env.CODEGRAPH_SYNTH_TIMINGS;
   const t0 = Date.now();
   const reader = new TemplateInstantiations(queries, ctx, onYield);
+  try {
   const declared = await reader.readDeclared();
   const tRead = Date.now();
   if (declared.size === 0) {
@@ -1320,4 +1352,7 @@ export async function cppTemplateArgumentEdges(
     );
   }
   return edges;
+  } finally {
+    reader.clear();
+  }
 }

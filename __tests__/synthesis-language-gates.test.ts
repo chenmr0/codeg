@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { synthesizeCallbackEdges } from '../src/resolution/callback-synthesizer';
+import { cppIncludedHeadersBeside, cppSameStemHeaders, clearCppIncluderMemos } from '../src/resolution/cpp-includers';
 import type { ResolutionContext } from '../src/resolution/types';
 import type { Language, Node } from '../src/types';
 
@@ -322,6 +323,99 @@ describe('synthesis language gates in mixed projects', () => {
         `SELECT source, target FROM edges WHERE json_extract(metadata, '$.synthesizedBy') = 'c-decl-def'`
       ).all();
       expect(upperPaired).toEqual([{ source: 'c-src-def', target: 'c-hdr-decl' }]);
+    } finally {
+      connection.close();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('uses narrow C++ decl-def queries, invokes onPassComplete between passes, and resolves companion headers via targetsByDirStem', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-narrow-cpp-decldef-'));
+    const connection = DatabaseConnection.initialize(path.join(directory, 'graph.db'));
+    const queries = new QueryBuilder(connection.getDb());
+    queries.upsertFile({
+      path: 'pkg/widget.h', language: 'cpp', size: 64,
+      contentHash: 'h1', modifiedAt: 1, indexedAt: 1, nodeCount: 2,
+    });
+    queries.upsertFile({
+      path: 'pkg/widget.cc', language: 'cpp', size: 96,
+      contentHash: 'c1', modifiedAt: 1, indexedAt: 1, nodeCount: 3,
+    });
+    const nodes: Node[] = [
+      {
+        id: 'file-h', name: 'widget.h', qualifiedName: 'pkg/widget.h', language: 'cpp',
+        filePath: 'pkg/widget.h', kind: 'file', startLine: 1, endLine: 10, startColumn: 0, endColumn: 0, updatedAt: 1,
+      },
+      {
+        id: 'file-cc', name: 'widget.cc', qualifiedName: 'pkg/widget.cc', language: 'cpp',
+        filePath: 'pkg/widget.cc', kind: 'file', startLine: 1, endLine: 20, startColumn: 0, endColumn: 0, updatedAt: 1,
+      },
+      {
+        id: 'inc-h', name: 'pkg/widget.h', qualifiedName: 'pkg/widget.h', language: 'cpp',
+        filePath: 'pkg/widget.cc', kind: 'import', startLine: 1, endLine: 1, startColumn: 0, endColumn: 20, updatedAt: 1,
+      },
+      {
+        id: 'cls-w', name: 'Widget', qualifiedName: 'ui::Widget', language: 'cpp',
+        filePath: 'pkg/widget.h', kind: 'class', startLine: 2, endLine: 8, startColumn: 0, endColumn: 1, updatedAt: 1,
+      },
+      {
+        id: 'decl-draw', name: 'draw', qualifiedName: 'ui::Widget::draw', language: 'cpp',
+        filePath: 'pkg/widget.h', kind: 'method', isDeclaration: true, signature: 'void draw(int w);',
+        startLine: 4, endLine: 4, startColumn: 2, endColumn: 20, updatedAt: 1,
+      },
+      {
+        id: 'def-draw', name: 'draw', qualifiedName: 'Widget::draw', language: 'cpp',
+        filePath: 'pkg/widget.cc', kind: 'method', isDeclaration: false, signature: 'void Widget::draw(int width)',
+        startLine: 5, endLine: 9, startColumn: 0, endColumn: 1, updatedAt: 1,
+      },
+      {
+        id: 'orphan-def', name: 'paint', qualifiedName: 'Unindexed::paint', language: 'cpp',
+        filePath: 'pkg/widget.cc', kind: 'method', isDeclaration: false, signature: 'void Unindexed::paint()',
+        startLine: 11, endLine: 14, startColumn: 0, endColumn: 1, updatedAt: 1,
+      },
+    ];
+    queries.insertNodes(nodes);
+    const ctx: ResolutionContext = {
+      getNodesInFile: file => nodes.filter(n => n.filePath === file),
+      getNodesByName: name => nodes.filter(n => n.name === name),
+      getNodesByQualifiedName: name => nodes.filter(n => n.qualifiedName === name),
+      getNodesByKind: kind => nodes.filter(n => n.kind === kind),
+      getNodesByLowerName: name => nodes.filter(n => n.name.toLowerCase() === name),
+      getAllFiles: () => ['pkg/widget.h', 'pkg/widget.cc'],
+      getProjectRoot: () => directory,
+      getImportMappings: () => [],
+      fileExists: () => true,
+      readFile: () => '',
+      scanFile: () => '',
+      getNodeById: id => nodes.find(n => n.id === id) ?? null,
+    };
+    try {
+      expect([...queries.getCppClassStructNames()]).toEqual(['Widget']);
+      const projected = [...queries.iterateCppMethodDeclDefNodes()].map(r => r.id).sort();
+      expect(projected).toEqual(['decl-draw', 'def-draw', 'orphan-def']);
+
+      // Companion header discovery via targetsByDirStem + pre-resolved adjacency.
+      expect(cppIncludedHeadersBeside('pkg/widget.cc', ctx)).toEqual(['pkg/widget.h']);
+      expect(cppSameStemHeaders('pkg/widget.cc', ctx)).toEqual(['pkg/widget.h']);
+      clearCppIncluderMemos(ctx);
+
+      const completedPasses: string[] = [];
+      const res = await synthesizeCallbackEdges(queries, ctx, {
+        onPassComplete: passName => completedPasses.push(passName),
+      });
+      expect(res.complete).toBe(true);
+      expect(completedPasses).toContain('cppDeclDef');
+      expect(completedPasses).toContain('cppTemplateArgs');
+      const defines = queries.getOutgoingEdges('def-draw', ['defines']);
+      expect(defines.map(e => e.target)).toEqual(['decl-draw']);
+      expect(queries.getOutgoingEdges('orphan-def', ['defines'])).toEqual([]);
+
+      // DatabaseConnection busy_timeout getter/setter round-trip.
+      const beforeBusy = connection.getBusyTimeout();
+      connection.setBusyTimeout(30_000);
+      expect(connection.getBusyTimeout()).toBe(30_000);
+      connection.setBusyTimeout(beforeBusy);
+      expect(connection.getBusyTimeout()).toBe(beforeBusy);
     } finally {
       connection.close();
       fs.rmSync(directory, { recursive: true, force: true });

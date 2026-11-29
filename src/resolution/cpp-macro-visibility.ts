@@ -42,10 +42,10 @@ type FileSummary = {
 type Cache = {
   summaries: LRUCache<string, FileSummary>;
   /** Lightweight per-file `#undef` sets (avoids full `summarize` parse when checking `transitiveUndefsOf`). */
-  fileUndefs: Map<string, ReadonlySet<string>>;
-  includes: Map<string, string | null>;
+  fileUndefs: LRUCache<string, ReadonlySet<string>>;
+  includes: LRUCache<string, string | null>;
   /** `${language}\0${normalizedSpec}` -> resolved indexed file path (or null) for dir-independent `#include`s. */
-  specIncludes: Map<string, string | null>;
+  specIncludes: LRUCache<string, string | null>;
   indexedFiles: Set<string> | null;
   byBasename: Map<string, string[]> | null;
   /** Memoized transitive `#undef` sets per file (post-order DFS over `cppDirectIncludedFiles`). */
@@ -161,9 +161,9 @@ function cacheFor(context: ResolutionContext): Cache {
   if (!cache) {
     cache = {
       summaries: new LRUCache<string, FileSummary>(1024),
-      fileUndefs: new Map(),
-      includes: new Map(),
-      specIncludes: new Map(),
+      fileUndefs: new LRUCache<string, ReadonlySet<string>>(16_384),
+      includes: new LRUCache<string, string | null>(32_768),
+      specIncludes: new LRUCache<string, string | null>(32_768),
       indexedFiles: null,
       byBasename: null,
       transitiveUndefs: new LRUCache<string, ReadonlySet<string>>(2048),
@@ -240,7 +240,8 @@ function transitiveUndefsOf(
     inProgress.add(file);
 
     const own = undefsInFile(file, context, cache);
-    let merged: Set<string> | null = own.size > 0 ? new Set(own) : null;
+    let single: ReadonlySet<string> | null = own.size > 0 ? own : null;
+    let merged: Set<string> | null = null;
     let sawCycle = false;
 
     for (const target of cppDirectIncludedFiles(file, context)) {
@@ -250,12 +251,19 @@ function transitiveUndefsOf(
       }
       const child = resolveNode(target, false);
       if (child.size === 0) continue;
-      merged ??= new Set();
+      if (!merged) {
+        if (!single) {
+          single = child;
+          continue;
+        }
+        if (single === child) continue;
+        merged = new Set(single);
+      }
       for (const name of child) merged.add(name);
     }
 
     inProgress.delete(file);
-    const result: ReadonlySet<string> = merged ?? EMPTY_STRING_SET;
+    const result: ReadonlySet<string> = merged ?? single ?? EMPTY_STRING_SET;
     if (isRoot || !sawCycle) cache.transitiveUndefs.set(file, result);
     return result;
   };

@@ -12,9 +12,10 @@
 import type { Node } from '../types';
 import type { ResolutionContext, UnresolvedRef } from './types';
 import { cppTemplateParameters } from './cpp-type-aliases';
+import { LRUCache } from './lru-cache';
 
-const CPP_SPECIALIZATION_ARGUMENTS = new WeakMap<ResolutionContext, Map<string, string[] | null>>();
-const CPP_SPECIALIZATION_OWNER_ARGUMENTS = new WeakMap<ResolutionContext, Map<string, string[] | null>>();
+const CPP_SPECIALIZATION_ARGUMENTS = new WeakMap<ResolutionContext, LRUCache<string, string[] | null>>();
+const CPP_SPECIALIZATION_OWNER_ARGUMENTS = new WeakMap<ResolutionContext, LRUCache<string, string[] | null>>();
 
 export function clearCppTemplateMemos(context: ResolutionContext): void {
   CPP_SPECIALIZATION_ARGUMENTS.delete(context);
@@ -139,7 +140,7 @@ export function cppSpecializationArguments(n: Node, context: ResolutionContext):
   if (n.signature && !n.signature.includes('<') && n.signature.length < 195) return null;
 
   let memo = CPP_SPECIALIZATION_ARGUMENTS.get(context);
-  if (!memo) CPP_SPECIALIZATION_ARGUMENTS.set(context, (memo = new Map()));
+  if (!memo) CPP_SPECIALIZATION_ARGUMENTS.set(context, (memo = new LRUCache(16_384)));
   const hit = memo.get(n.id);
   if (hit !== undefined) return hit;
 
@@ -218,7 +219,7 @@ export function cppSpecializationOwnerArguments(n: Node, context: ResolutionCont
   const segments = n.qualifiedName.split('::');
   if (segments.length < 2) return null;
   let memo = CPP_SPECIALIZATION_OWNER_ARGUMENTS.get(context);
-  if (!memo) CPP_SPECIALIZATION_OWNER_ARGUMENTS.set(context, (memo = new Map()));
+  if (!memo) CPP_SPECIALIZATION_OWNER_ARGUMENTS.set(context, (memo = new LRUCache(16_384)));
   const hit = memo.get(n.id);
   if (hit !== undefined) return hit;
 

@@ -980,6 +980,14 @@ export class CodeGraph {
           this.db.setWalAutocheckpoint(0);
           walValve!.start();
         }
+        // Bulk indexing on 10+ GB databases can experience transient >5s WAL
+        // checkpoint / OS flush stalls; raise busy_timeout for the bulk window
+        // and restore the short interactive default in `finally`.
+        const BULK_INDEX_BUSY_TIMEOUT_MS = 30_000;
+        const priorBusyTimeout = this.db.getBusyTimeout();
+        if (priorBusyTimeout < BULK_INDEX_BUSY_TIMEOUT_MS) {
+          this.db.setBusyTimeout(BULK_INDEX_BUSY_TIMEOUT_MS);
+        }
 
         try {
           const bulkFts =
@@ -1209,9 +1217,26 @@ export class CodeGraph {
           const hasDeclarationMacroRecoverySkip = result.errors.some(
             isDeclarationMacroRecoverySkipped
           );
+          const freshEmptyDb = freshDb && policyFiles.length === 0;
           const scopeApplied = result.success && !options.signal?.aborted &&
             result.filesErrored === 0 && !hasIncompleteGlobalError &&
             !resolutionDiagnostics.some(diagnostic => !isSynthesisDiagnostic(diagnostic));
+          // On a brand-new database, every stored file was extracted under the
+          // current version, language scope, and semantic configuration — zero
+          // older-version rows exist even if individual files failed to parse.
+          // Stamp policy metadata so subsequent `sync` retries only the missing
+          // files incrementally instead of flagging all N files as stale and
+          // entering an infinite 100% full-rebuild loop. Coverage (`complete`
+          // and `index_completeness`) stays strictly gated on `scopeApplied`.
+          const policyApplied = scopeApplied || (
+            freshEmptyDb &&
+            !rebuild &&
+            result.success &&
+            !options.signal?.aborted &&
+            result.filesIndexed > 0 &&
+            !hasIncompleteGlobalError &&
+            !resolutionDiagnostics.some(diagnostic => !isSynthesisDiagnostic(diagnostic))
+          );
           result.complete = scopeApplied && !hasDeclarationMacroRecoverySkip &&
             !result.errors.some(isSynthesisDiagnostic);
           // Synthesis does not change extraction policy. A skipped tail must
@@ -1225,7 +1250,7 @@ export class CodeGraph {
           // next full index must retry every file, not certify mixed content.
           // A base-only macro fallback did apply this extractor to every file.
           // Its durable file diagnostic, not a stale global stamp, owns retry.
-          if (scopeApplied && (result.filesIndexed > 0 || extractionChanged)) {
+          if (policyApplied && (result.filesIndexed > 0 || extractionChanged)) {
             this.queries.applyMetadataChanges({
               indexed_with_version: CodeGraphPackageVersion,
               indexed_with_extraction_version: String(EXTRACTION_VERSION),
@@ -1235,7 +1260,7 @@ export class CodeGraph {
           // Its file diagnostic drives the existing targeted sync retry; do
           // not turn that recoverable warning into a whole-project rebuild
           // on every future sync.
-          if (scopeApplied) {
+          if (policyApplied) {
             const metadata: Record<string, string | null> = {
               indexed_language_scope: getLanguageScopeKey(),
               language_scope_pending: null,
@@ -1269,9 +1294,9 @@ export class CodeGraph {
           // Applied policy and complete coverage are independent. File-scoped
           // macro recovery and synthesis have durable retry evidence of their
           // own; neither should turn an unchanged sync into a global refresh.
-          // scopeApplied still excludes aborts, whole-file failures, semantic
-          // drift and unfinished required resolution/framework work.
-          if (scopeApplied) {
+          // scopeApplied still excludes aborts, whole-file failures on existing
+          // databases, semantic drift and unfinished required resolution/framework work.
+          if (policyApplied) {
             const indexedPolicy = indexConfigFingerprints(this.projectRoot, this.queries.getAllFiles());
             const indexedSemantic = candidateSemantic ?? indexedPolicy.semanticConfigFingerprint;
             this.queries.applyMetadataChanges({
@@ -1295,6 +1320,9 @@ export class CodeGraph {
           } finally {
             if (deferWal) {
               try { this.db.setWalAutocheckpoint(priorAutocheckpoint); } catch { /* best-effort */ }
+            }
+            if (priorBusyTimeout < BULK_INDEX_BUSY_TIMEOUT_MS) {
+              try { this.db.setBusyTimeout(priorBusyTimeout); } catch { /* best-effort */ }
             }
             if (fastInit) restoreCandidateDurability();
           }

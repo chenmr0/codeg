@@ -3803,6 +3803,61 @@ WHERE e.kind = 'imports'
   }
 
   /**
+   * Distinct C++ class/struct simple names for narrow `cppDeclDefEdges`
+   * filtering without streaming full `Node` objects.
+   */
+  getCppClassStructNames(): Set<string> {
+    const rows = this.db
+      .prepare(`SELECT DISTINCT name FROM nodes WHERE language = 'cpp' AND kind IN ('class', 'struct') AND name != ''`)
+      .all() as Array<{ name: string }>;
+    const names = new Set<string>();
+    for (const row of rows) {
+      names.add(row.name);
+    }
+    return names;
+  }
+
+  /**
+   * Narrow projection for full-graph `cppDeclDefEdges` synthesis — streams only
+   * the columns required to match out-of-line C++ method definitions with their
+   * in-class declarations, avoiding materializing millions of full `Node` rows.
+   */
+  *iterateCppMethodDeclDefNodes(): IterableIterator<{
+    id: string;
+    name: string;
+    qualifiedName: string;
+    filePath: string;
+    startLine: number;
+    isDeclaration: boolean;
+    signature?: string;
+  }> {
+    const stmt = this.db.prepare(
+      `SELECT id, name, qualified_name, file_path, start_line, is_declaration, signature
+       FROM nodes
+       WHERE kind = 'method' AND language = 'cpp' AND instr(qualified_name, '::') > 0`
+    );
+    for (const row of stmt.iterate() as IterableIterator<{
+      id: string;
+      name: string;
+      qualified_name: string;
+      file_path: string;
+      start_line: number;
+      is_declaration: number;
+      signature: string | null;
+    }>) {
+      yield {
+        id: row.id,
+        name: row.name,
+        qualifiedName: row.qualified_name,
+        filePath: row.file_path,
+        startLine: row.start_line,
+        isDeclaration: row.is_declaration === 1,
+        signature: row.signature ?? undefined,
+      };
+    }
+  }
+
+  /**
    * Narrow `(id, qualified_name)` lookup for incremental C++ decl-def synthesis:
    * filters `kind = 'method' AND language = 'cpp'` in SQLite so common method
    * names (`init`, `reset`, `read`, `write`) on header edits do not hydrate

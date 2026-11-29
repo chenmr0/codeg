@@ -7,6 +7,7 @@
 import type { ResolutionContext } from './types';
 import { stripCommentsForRegex } from './strip-comments';
 import { cppDirectIncludedFiles } from './cpp-includers';
+import { LRUCache } from './lru-cache';
 
 const CPP_NS_MACROS = new WeakMap<
   ResolutionContext,
@@ -19,12 +20,15 @@ const CPP_NS_MACROS = new WeakMap<
     openerRegex: RegExp | null;
   }
 >();
-const CPP_NS_FRAMES = new WeakMap<ResolutionContext, Map<string, Array<{ start: number; end: number; path: string[] }>>>();
+const CPP_NS_FRAMES = new WeakMap<ResolutionContext, LRUCache<string, Array<{ start: number; end: number; path: string[] }>>>();
 /** A closing macro's body: `}` / `} }`, maybe beside a pragma macro (`PYBIND11_WARNING_POP }`). */
 const CPP_CLOSER_BODY = /^(?:[A-Za-z_]\w*\s+)*\}(?:\s*\})*\s*;?$/;
 const CPP_NS_ALIASES = new WeakMap<ResolutionContext, Map<string, string>>();
-const FILE_NS_ALIASES = new WeakMap<ResolutionContext, Map<string, ReadonlyMap<string, string>>>();
-const TRANSITIVE_NS_ALIASES = new WeakMap<ResolutionContext, Map<string, ReadonlyMap<string, string>>>();
+const FILE_NS_ALIASES = new WeakMap<ResolutionContext, LRUCache<string, ReadonlyMap<string, string>>>();
+const TRANSITIVE_NS_ALIASES = new WeakMap<ResolutionContext, LRUCache<string, ReadonlyMap<string, string>>>();
+const NS_FRAMES_CAP = 4_096;
+const FILE_NS_ALIASES_CAP = 16_384;
+const TRANSITIVE_NS_ALIASES_CAP = 4_096;
 const EMPTY_ALIAS_MAP: ReadonlyMap<string, string> = new Map();
 const HEADER_EXT = /\.(?:h|hh|hpp|hxx|h\+\+|inl|ipp|tcc)$/i;
 const NS_ALIAS_RE = /^[ \t]*namespace[ \t]+([A-Za-z_]\w*)[ \t]*=[ \t]*(?:::)?([A-Za-z_][\w:]*)[ \t]*;/gm;
@@ -42,7 +46,7 @@ function directNamespaceAliases(
 ): ReadonlyMap<string, string> {
   let memo = FILE_NS_ALIASES.get(context);
   if (!memo) {
-    memo = new Map();
+    memo = new LRUCache(FILE_NS_ALIASES_CAP);
     FILE_NS_ALIASES.set(context, memo);
   }
   const hit = memo.get(file);
@@ -115,7 +119,7 @@ export function cppNamespaceAliasesForFile(
 ): ReadonlyMap<string, string> {
   let memo = TRANSITIVE_NS_ALIASES.get(context);
   if (!memo) {
-    memo = new Map();
+    memo = new LRUCache(TRANSITIVE_NS_ALIASES_CAP);
     TRANSITIVE_NS_ALIASES.set(context, memo);
   }
   const hit = memo.get(filePath);
@@ -137,7 +141,8 @@ export function cppNamespaceAliasesForFile(
     inProgress.add(file);
 
     const own = directNamespaceAliases(file, context, isRoot);
-    let merged: Map<string, string> | null = own.size > 0 ? new Map(own) : null;
+    let single: ReadonlyMap<string, string> | null = own.size > 0 ? own : null;
+    let merged: Map<string, string> | null = null;
     let sawCycle = false;
 
     for (const target of cppDirectIncludedFiles(file, context)) {
@@ -147,14 +152,21 @@ export function cppNamespaceAliasesForFile(
       }
       const child = resolveNode(target, false);
       if (child.size === 0) continue;
-      merged ??= new Map();
+      if (!merged) {
+        if (!single) {
+          single = child;
+          continue;
+        }
+        if (single === child) continue;
+        merged = new Map(single);
+      }
       for (const [k, v] of child) {
         if (!merged.has(k)) merged.set(k, v);
       }
     }
 
     inProgress.delete(file);
-    const result = merged ?? EMPTY_ALIAS_MAP;
+    const result = merged ?? single ?? EMPTY_ALIAS_MAP;
     // Only skip caching an intermediate node if a cycle truncated its result
     // (root is always safe to cache because its whole reachable component finished).
     if (isRoot || !sawCycle) {
@@ -299,7 +311,7 @@ export function cppNameMacros(context: ResolutionContext): ReadonlyMap<string, s
 export function cppMacroNamespaceFrames(file: string, context: ResolutionContext): Array<{ start: number; end: number; path: string[] }> {
   let memo = CPP_NS_FRAMES.get(context);
   if (!memo) {
-    memo = new Map();
+    memo = new LRUCache(NS_FRAMES_CAP);
     CPP_NS_FRAMES.set(context, memo);
   }
   const hit = memo.get(file);

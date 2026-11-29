@@ -544,6 +544,18 @@ export class DatabaseConnection {
     this.db.pragma(`wal_autocheckpoint = ${Math.max(0, Math.floor(pages))}`);
   }
 
+  /** Current SQLite `busy_timeout` in milliseconds. */
+  getBusyTimeout(): number {
+    const v = this.db.pragma('busy_timeout', { simple: true });
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : 5000;
+  }
+
+  /** Set SQLite `busy_timeout` in milliseconds for this connection. */
+  setBusyTimeout(ms: number): void {
+    this.db.pragma(`busy_timeout = ${Math.max(0, Math.floor(ms))}`);
+  }
+
   /** Off-thread, non-blocking-reader checkpoint. Safe while the writer is active. */
   checkpointWalPassive(options?: WalCheckpointOptions): Promise<WalCheckpointResult | null> {
     return this.checkpointWal('PASSIVE', options);
