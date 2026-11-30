@@ -340,7 +340,7 @@ describe('Installer targets — partial-state idempotency', () => {
     const result = opencode.install('global', { autoAllow: true });
     const agentsMd = path.join(tmpHome, '.config', 'opencode', 'AGENTS.md');
     expect(fs.existsSync(agentsMd)).toBe(true);
-    expect(fs.readFileSync(agentsMd, 'utf-8')).toContain('search(queries=[...])');
+    expect(fs.readFileSync(agentsMd, 'utf-8')).toContain('## CodeGraph');
     expect(fs.readFileSync(agentsMd, 'utf-8')).not.toContain('codegraph_explore');
     expect(result.files.find((f) => f.path.endsWith('AGENTS.md'))?.action).toBe('created');
   });
@@ -380,7 +380,7 @@ describe('Installer targets — partial-state idempotency', () => {
     expect(body).toContain('# My personal opencode instructions');
     expect(body).toContain('Always respond in pirate.');
     expect(body).not.toContain('Prefer `codegraph_search`');
-    expect(body).toContain('search(queries=[...])');
+    expect(body).toContain('### 工具路由');
     expect(body).not.toContain('codegraph_explore');
     expect(result.files.find((f) => f.path.endsWith('AGENTS.md'))?.action).toBe('updated');
   });
@@ -420,7 +420,7 @@ describe('Installer targets — partial-state idempotency', () => {
     expect(result.files.some((f) => f.path === settings)).toBe(true);
     expect(result.files.some((f) => f.path === geminiMd)).toBe(true);
     expect(fs.existsSync(geminiMd)).toBe(true);
-    expect(fs.readFileSync(geminiMd, 'utf-8')).toContain('search(queries=[...])');
+    expect(fs.readFileSync(geminiMd, 'utf-8')).toContain('### 工具路由');
     expect(fs.readFileSync(geminiMd, 'utf-8')).not.toContain('codegraph_explore');
 
     const cfg = JSON.parse(fs.readFileSync(settings, 'utf-8'));
@@ -976,8 +976,8 @@ describe('Installer targets — partial-state idempotency', () => {
     const claudeMd = path.join(tmpCwd, '.claude', 'CLAUDE.md');
     expect(fs.existsSync(claudeMd)).toBe(true);
     const body = fs.readFileSync(claudeMd, 'utf-8');
-    expect(body).toContain('## codegraph 源码探索协议');
-    expect(body).toContain('search(queries=[...])');
+    expect(body).toContain('## CodeGraph');
+    expect(body).toContain('### 工具路由');
     expect(body).not.toContain('codegraph_explore');
     expect(result.files.find((f) => f.path.endsWith('CLAUDE.md'))?.action).toBe('created');
   });
@@ -996,7 +996,7 @@ describe('Installer targets — partial-state idempotency', () => {
     expect(body).not.toContain('Prefer `codegraph_search`');
     expect(body).not.toMatch(/codegraph_files|`impact`/);
     expect(body).toContain('`refs`');
-    expect(body).toContain('search(queries=[...])');
+    expect(body).toContain('### 工具路由');
     expect(body).not.toContain('codegraph_explore');
     expect(result.files.find((f) => f.path.endsWith('CLAUDE.md'))?.action).toBe('updated');
   });

@@ -464,6 +464,15 @@ const SEARCHABLE_KINDS = NODE_KINDS.filter(
 );
 
 /**
+ * Loaded eagerly in both Claude Code and CodeAgent (main + subagents) instead
+ * of staying deferred behind a ToolSearch round-trip.
+ */
+const ALWAYS_LOAD_META: Record<string, unknown> = {
+  'anthropic/alwaysLoad': true,
+  'codeagent/alwaysLoad': true,
+};
+
+/**
  * All CodeGraph MCP tools
  *
  * Designed for minimal context usage - use codegraph_explore as the primary tool
@@ -476,62 +485,61 @@ export const tools: ToolDefinition[] = [
   {
     name: 'search',
     annotations: { readOnlyHint: true },
+    _meta: ALWAYS_LOAD_META,
     description:
-      'Search 1–8 symbol names, qualified names, or callable signatures. Defaults to strict case-sensitive lookup; Batch 2–8 already-known independent names in ONE call with `queries`; true misses share one exact raw-source scan. `path` is a soft disambiguation hint: matching candidates are narrowed and ranked, while a miss keeps all exact candidates with a warning. Use line/signature for stronger assertions. Set the separate JSON field `"includeCode": "if_unique"` to return one implementation body plus compact declaration pointers; never append options to `query`. Oversized source is safely truncated. Natural-language questions and literal values are rejected.',
+      'Case-sensitive lookup for 1–8 exact symbol names, qualified names, or callable signatures (1 via `query`, or 1–8 via `queries`). `path` is a soft ranking hint; use `line`/`signature` for strict overload selection. Set `"includeCode": "if_unique"` as a JSON field to inline one implementation body + compact declaration pointers (truncated if oversized). Rejects natural-language questions and literals.',
     inputSchema: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
           description:
-            '单个符号名、限定名或可调用签名（例如 "signIn"、"rtl::OString"、"Session.request"）。多个独立符号用 queries 数组一次查询。' +
-            'includeCode 等选项必须作为独立 JSON 字段，不能拼进 query 字符串。禁止传入十六进制值(0x...)、自然语言问题、空格分隔的命令/描述。',
+            'Single symbol name, qualified name, or callable signature (e.g. "signIn", "rtl::OString", "Session.request"). Do not append options or pass literals/questions.',
         },
         queries: {
           type: 'array',
-          description: '原生批量模式：1–8 个查询对象。每项必须有 query，并可单独覆盖 kind/limit/path/line/signature/includeCode。不要循环调用 search。运行时也兼容字符串项。',
+          description: 'Batch 1–8 exact queries in one call; items may override kind/limit/path/line/signature/includeCode.',
           minItems: 1,
           maxItems: MCP_SEARCH_MAX_QUERIES,
           items: {
             type: 'object',
-            description: '一个精确符号查询。',
             properties: {
-              query: { type: 'string', description: '符号名、限定名或可调用签名。' },
-              kind: { type: 'string', description: '可选节点类型过滤。', enum: SEARCHABLE_KINDS },
-              limit: { type: 'number', description: '该查询最大结果数。', minimum: 1, maximum: 100 },
-              path: { type: 'string', description: '可选软路径提示：命中时收窄并排序；未命中时保留全部精确候选并提示。' },
-              line: { type: 'number', description: '可选 1-based 行号。', minimum: 1 },
-              signature: { type: 'string', description: '可选精确/显著签名。' },
-              includeCode: { type: 'string', description: '唯一逻辑重载时内联实现源码并紧凑引用声明；超预算源码会安全截断。', enum: ['never', 'if_unique'] },
+              query: { type: 'string', description: 'Symbol name, qualified name, or signature.' },
+              kind: { type: 'string', enum: SEARCHABLE_KINDS },
+              limit: { type: 'number', minimum: 1, maximum: 100 },
+              path: { type: 'string', description: 'Soft file-path hint.' },
+              line: { type: 'number', minimum: 1 },
+              signature: { type: 'string' },
+              includeCode: { type: 'string', enum: ['never', 'if_unique'] },
             },
             required: ['query'],
           },
         },
         kind: {
           type: 'string',
-          description: 'Filter by node kind',
+          description: 'Filter by node kind.',
           enum: SEARCHABLE_KINDS,
         },
         limit: {
           type: 'number',
-          description: 'Maximum results (default: 10)',
+          description: 'Max results per query (default: 10).',
           default: 10,
         },
         path: {
           type: 'string',
-          description: 'Optional soft file-path hint. Matching exact candidates are narrowed and ranked by path similarity; if none match, all exact candidates remain visible with a warning.',
+          description: 'Soft file-path hint: narrows/ranks matching candidates; keeps all exact candidates with a warning on miss.',
         },
         line: {
           type: 'number',
-          description: 'Optional 1-based source line used with path to disambiguate repeated qualified names or overloads',
+          description: 'Optional 1-based line (with `path`) for overload disambiguation.',
         },
         signature: {
           type: 'string',
-          description: 'Optional exact/distinctive callable signature. A signature passed directly as query is recognized automatically.',
+          description: 'Optional callable signature for overload disambiguation.',
         },
         includeCode: {
           type: 'string',
-          description: 'For one logical overload, return implementation source plus compact declaration pointers. Applies to all queries unless overridden per item. Oversized source is safely truncated, never silently replaced by an outline.',
+          description: 'Inline implementation source + compact declaration pointers when a single logical overload matches (truncated if oversized).',
           enum: ['never', 'if_unique'],
           default: 'never',
         },
@@ -662,7 +670,7 @@ export const tools: ToolDefinition[] = [
   {
     name: 'callers',
     annotations: { readOnlyHint: true },
-    _meta: { 'anthropic/alwaysLoad': true },
+    _meta: ALWAYS_LOAD_META,
     description: 'List callers of one exact symbol/overload (1-based sites, enclosing range). Disambiguate with file+line or signature; ambiguous lookups return candidates with no graph traversal. C++ overrides include base virtual call sites.',
     inputSchema: {
       type: 'object',
@@ -683,6 +691,7 @@ export const tools: ToolDefinition[] = [
   {
     name: 'call_path',
     annotations: { readOnlyHint: true },
+    _meta: ALWAYS_LOAD_META,
     description: 'Find an indexed directed call path from one exact function/method (`from`) to another (`to`), with call sites and explicit incomplete/not-found outcomes. Use file and line or signature inside `from` and `to` to select an overload. Ambiguous lookups return candidates with no path traversal. Bounded search (up to 16 calls internally; no depth parameter) reports incomplete explicitly and does not treat budget limits as proof of disconnection.',
     inputSchema: {
       type: 'object',
@@ -707,6 +716,7 @@ export const tools: ToolDefinition[] = [
   {
     name: 'refs',
     annotations: { readOnlyHint: true },
+    _meta: ALWAYS_LOAD_META,
     description: 'List indexed reference sites for one definition: calls, references, inheritance, type uses, imports, instantiations, decorators. Narrow with file/line/signature and path; paginate with nextOffset as offset.',
     inputSchema: {
       type: 'object',
@@ -766,7 +776,7 @@ export const tools: ToolDefinition[] = [
   {
     name: 'node',
     annotations: { readOnlyHint: true },
-    _meta: { 'anthropic/alwaysLoad': true },
+    _meta: ALWAYS_LOAD_META,
     description: 'Structured indexed source extraction. Prefer SYMBOL MODE for one named implementation (paired decl/def; oversized source truncated with remaining range for native Read; relations omitted by default). Native BATCH MODE takes 1–8 symbol, member, manifest, text-anchor, or file-outline targets (deduped). FILE OUTLINE MODE (`{ file, symbolsOnly: true }`) returns a filtered symbol map. Plain line-range and bare/full-file reads are rejected; use native Read for raw ranges.',
     inputSchema: {
       type: 'object',
@@ -903,9 +913,7 @@ export const tools: ToolDefinition[] = [
       required: ['query'],
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    // Loaded from the first prompt in Claude Code, which otherwise defers every
-    // MCP tool behind a ToolSearch step (#1696).
-    _meta: { 'anthropic/alwaysLoad': true },
+    _meta: ALWAYS_LOAD_META,
   },
   {
     name: 'status',

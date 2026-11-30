@@ -89,7 +89,7 @@ it('explores symbols and source files over the CLI and MCP without cross-session
     const rpc = client(root, session === 1 ? 'explore,search,node,callers,refs,call_path,text_search' : undefined);
     const instructions = await rpc.initialize();
     expect(instructions).toContain('`callers`');
-    expect(instructions).toContain('`call_path(');
+    expect(instructions).toContain('`call_path`');
     expect(instructions).toContain('`refs`');
     expect(instructions).not.toContain('text_search');
     expect(instructions).not.toContain('`impact`');

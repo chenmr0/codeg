@@ -96,41 +96,18 @@ describe('MCP codegraph_node context-budget guidance', () => {
     expect(callPath.inputSchema.properties.maxDepth).toBeUndefined();
   });
 
-  it('keeps server instructions aligned with runtime guards', () => {
+  it('keeps server instructions minimal and aligned with the listed tool surface', () => {
     const instructions = getServerInstructions();
-    expect(Buffer.byteLength(instructions, 'utf8')).toBeLessThan(5_000);
-    expect(instructions).toMatch(mentionsTool('refs'));
-    expect(instructions).toMatch(mentionsTool('call_path'));
-    expect(instructions).toContain('nextOffset');
+    expect(Buffer.byteLength(instructions, 'utf8')).toBeLessThan(400);
+    for (const tool of ['explore', 'search', 'node', 'callers', 'refs', 'call_path']) {
+      expect(instructions).toMatch(mentionsTool(tool));
+    }
     for (const tool of hiddenByDefault) {
       expect(instructions).not.toMatch(mentionsTool(tool));
       expect(JSON.stringify(getStaticTools())).not.toMatch(mentionsTool(tool));
     }
-    expect(instructions).not.toMatch(/node\(file=.*offset=/i);
-    expect(instructions).not.toContain('use the host Read tool');
-    expect(instructions).toContain('{ file, symbolsOnly: true }');
-    expect(instructions).not.toContain('{ file, offset, limit<=500 }');
-    expect(instructions).toMatch(/rejects bare\/full-file\s+and plain line-range/i);
-    expect(instructions).toMatch(/ONE `node.*targets/i);
-    expect(instructions).toContain('node(targets=[...])');
-    expect(instructions).toMatch(/Preflight is decided by the 20K\s+character budget/i);
-    expect(instructions).toMatch(/"queries":[^]*multi-pattern raw-source scan/i);
-    expect(instructions).toMatch(/implementation\s+source[^]*compact[^]*declaration pointer/i);
-    expect(instructions).toMatch(/virtual-dispatch[^]*family/i);
-    expect(instructions).toContain('"includeCode": "if_unique"');
-    expect(instructions).toMatch(/safely truncated[^]*missing portion/i);
-    expect(instructions).toMatch(/trails are off by default/i);
-    expect(instructions).toMatch(/container with members[^]*text anchor[^]*file outline/i);
-    expect(instructions).toMatch(/bare[^]*file[^]*compact symbol outline/i);
-    expect(instructions).toMatch(/JSON-stringified[^]*parsed automatically/i);
-    expect(instructions).not.toContain(`text_search`);
-    expect(instructions).toContain('Use native Grep');
-    expect(instructions).toContain('Use native Read');
-    expect(instructions).toContain('DECLARATION_ONLY');
-    expect(instructions).toMatch(/compact\s+raw-source matches/i);
-    expect(instructions).toMatch(/backend[^]*cache details[^]*omitted/i);
-    expect(instructions).toMatch(/file[^]*line[^]*signature/i);
-    expect(instructions).toMatch(/Distinct overloads are kept separate/i);
+    expect(instructions).not.toContain('text_search');
+    expect(instructions).toMatch(/Prefer CodeGraph over native Grep\/rg\/Read/i);
     expect(instructions).not.toMatch(/any time you'd use the `Read` tool/i);
   });
 
@@ -147,54 +124,67 @@ describe('MCP codegraph_node context-budget guidance', () => {
     vi.stubEnv('CODEGRAPH_MCP_TOOLS', 'explore,node');
     vi.stubEnv('CODEGRAPH_ENABLE_EXPLORE', '0');
     expect(getServerInstructions()).not.toContain('`explore`');
-    expect(getServerInstructions()).toContain('`node(');
+    expect(getServerInstructions()).toContain('`node`');
   });
 
-  it('keeps raw text fallback guidance out of refs-only and call_path-only handshakes', () => {
+  it('omits unknown tools and raw-evidence noise from server instructions', () => {
     for (const name of ['refs', 'call_path']) {
-      vi.stubEnv('CODEGRAPH_MCP_TOOLS', name);
+      vi.stubEnv('CODEGRAPH_MCP_TOOLS', `${name},text_search`);
       const instructions = getServerInstructions();
       expect(instructions).toMatch(mentionsTool(name));
+      expect(instructions).not.toContain('text_search');
       expect(instructions).not.toMatch(/RAW_MATCHES|CONFIRMED_ABSENT/);
     }
   });
 
-  it('keeps the reviewed Chinese exploration protocol with the advertised short tool names', () => {
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('## codegraph 源码探索协议');
+  it('marks all 6 default tools alwaysLoad for Claude Code and CodeAgent and keeps descriptions <= 500 chars', () => {
+    const listed = getStaticTools();
+    expect(listed.map((tool) => tool.name).sort()).toEqual([
+      'call_path',
+      'callers',
+      'explore',
+      'node',
+      'refs',
+      'search',
+    ]);
+    for (const tool of listed) {
+      expect(tool._meta?.['anthropic/alwaysLoad'], tool.name).toBe(true);
+      expect(tool._meta?.['codeagent/alwaysLoad'], tool.name).toBe(true);
+      expect(tool.description.length, `${tool.name} static description`).toBeLessThanOrEqual(500);
+    }
+    const explore = listed.find((tool) => tool.name === 'explore')!;
+    const exploreWithBudget = `${explore.description} Exploration guidance — advisory only, NOT a quota: ~5 focused calls usually cover this project (100,000 files indexed), and extra calls are never rejected or rate-limited.`;
+    expect(exploreWithBudget.length).toBeLessThanOrEqual(500);
+  });
+
+  it('keeps the self-contained Chinese exploration protocol aligned with MCP server instructions', () => {
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('## CodeGraph');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('<!-- CODEGRAPH_START -->');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('<!-- CODEGRAPH_END -->');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('CODEGRAPH_WX_');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('codegraph_wx_');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('最小充分上下文');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('symbolsOnly=true');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('limit<=500');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('直接使用原生 `Read`');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('仅在仓库存在');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('在原生 `Grep`、shell `rg`/`grep` 或 `Read` 之前优先使用 CodeGraph');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('原生 `Read`');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('原生 `Grep` / `rg`');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('"includeCode": "if_unique"');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('symbolsOnly: true');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('node(targets=[...])');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('CONFIRMED_ABSENT');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('DECLARATION_ONLY');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('RAW_MATCHES');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('Scan incomplete');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toMatch(mentionsTool('explore'));
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toMatch(mentionsTool('search'));
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toMatch(mentionsTool('node'));
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toMatch(mentionsTool('callers'));
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toMatch(mentionsTool('refs'));
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toMatch(mentionsTool('call_path'));
     for (const tool of hiddenByDefault) {
       expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toMatch(mentionsTool(tool));
     }
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('.codegraph-wx/');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('"includeCode": "if_unique"');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('实现源码和紧凑的声明位置指针');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('默认严格区分大小写');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('search(queries=[...])');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('默认 `includeRelations=false`');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toMatch(/outlineQueries/i);
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('基类声明和派生实现两端的调用方');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('text_search');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('node');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('node(targets=[...])');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('DECLARATION_ONLY');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('Scan incomplete');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('项目级提示');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('file');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('line');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('signature');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('`callers` 会分别处理不同逻辑重载');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('codegraph_node');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('**不得再调用 `node` 重读。**');
-    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('信息充分后停止重复探索');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toMatch(/Use it INSTEAD of Read/i);
   });
 
