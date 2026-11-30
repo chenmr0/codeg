@@ -1,0 +1,16 @@
+README.md
+  h_c3bba608a1045f 1-136,139-145,148,151-153,156,159-161,165-292,295,297-312,328,330,332,345,347-356,360-363,373-384
+src/bin/node-version-check.ts
+  h_c3bba608a1045f 84-96,102-103
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.1",
+  "base_commit_sha": "afb6189ac2b0e5b134eaa11df78da7a5d2f7a49c",
+  "prompts": {},
+  "humans": {
+    "h_c3bba608a1045f": {
+      "author": "c00909920 <chenhao553@huawei.com>"
+    }
+  }
+}
