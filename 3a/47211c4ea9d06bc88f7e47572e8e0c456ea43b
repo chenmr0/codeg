@@ -1,0 +1,22 @@
+__tests__/symbol-match.test.ts
+  s_0e9c026b71d0d5::t_b4446e9063de21 1-191
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.1",
+  "base_commit_sha": "3a47211c4ea9d06bc88f7e47572e8e0c456ea43b",
+  "prompts": {},
+  "sessions": {
+    "s_0e9c026b71d0d5": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "99e30a7b-49c0-4389-aab2-23e697b5faa6",
+        "model": "GLM-5.2-WX"
+      },
+      "human_author": "l00906073 <liqingyu14@huawei.com>",
+      "custom_attributes": {
+        "snap_trace_ids": "[\"c92bb1e9-e327-43fb-9b71-af228a19c34f\"]"
+      }
+    }
+  }
+}

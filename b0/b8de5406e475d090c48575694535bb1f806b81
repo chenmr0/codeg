@@ -1,0 +1,25 @@
+__tests__/canonical-file-path.test.ts
+  s_0e9c026b71d0d5::t_d9b7734c26edd9 81,84-90
+  s_0e9c026b71d0d5::t_671a4c58f4701f 133-136,140
+  s_0e9c026b71d0d5::t_47b2399e0c21e7 150-157
+  s_0e9c026b71d0d5::t_ea59f31d6a60d2 1-80,82-83,91-132,137-139,141-149,158-159
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.1",
+  "base_commit_sha": "b0b8de5406e475d090c48575694535bb1f806b81",
+  "prompts": {},
+  "sessions": {
+    "s_0e9c026b71d0d5": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "99e30a7b-49c0-4389-aab2-23e697b5faa6",
+        "model": "GLM-5.2-WX"
+      },
+      "human_author": "l00906073 <liqingyu14@huawei.com>",
+      "custom_attributes": {
+        "snap_trace_ids": "[\"043bb343-9a36-4fdc-b442-a91d99136f48\",\"a311d218-7683-42aa-b9a4-242d34b96c45\",\"45509482-1b16-447a-b1f9-4e7d7dc5386e\",\"ca8463dc-be0a-4cfb-b3f3-28a31cbc0e40\"]"
+      }
+    }
+  }
+}
