@@ -1,0 +1,37 @@
+src/db/flyweight-queries.ts
+  s_4b90820f2364a6::t_bd2fa750920807 597-605
+src/mcp/tools.ts
+  s_4b90820f2364a6::t_55a4fa8548d46f 1212-1225,1237-1245
+  s_4b90820f2364a6::t_45b0201c05bb19 1263
+  s_4b90820f2364a6::t_97ded2901aa7b1 3167-3170,3173,3175-3177
+  s_4b90820f2364a6::t_f493d23af76539 4041-4042,4044
+  s_4b90820f2364a6::t_fa015154961732 1226-1236
+  s_4b90820f2364a6::t_f3a9d1c6f52702 3171-3172,3174
+  s_4b90820f2364a6::t_b05186898c8947 1167
+  s_4b90820f2364a6::t_9843772ebab7b6 1257-1262
+src/db/tags-queries.ts
+  s_4b90820f2364a6::t_560bab2528a975 551-559
+src/db/hybrid-queries.ts
+  s_4b90820f2364a6::t_828c13b58da64a 531-539
+src/bin/codegraph.ts
+  s_4b90820f2364a6::t_ea145c3d1855ec 1257-1264
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.3",
+  "base_commit_sha": "27fd31824a7257b7e9ad391965018b0b3e53e551",
+  "prompts": {},
+  "sessions": {
+    "s_4b90820f2364a6": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "77f1ca0f-3734-4060-950e-65e2a473aa5d",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "c00909920 <chenhao553@huawei.com>",
+      "custom_attributes": {
+        "snap_trace_ids": "[\"9ee394e9-544c-49b3-8cd3-6263329f698f\",\"1ccc43fe-b970-4db1-8835-06633462b231\",\"f3207680-0aef-40c7-8360-3b45e77edadb\",\"cbb8d2e3-0ad7-4b04-b587-9bd58f998d92\",\"6b219519-2159-47b3-9bfb-3d8563f2a769\",\"55e8b673-59af-49e4-bd2d-7056cdfb25f0\",\"41c9d0bc-319f-45d3-8927-80cf2b75c29c\",\"dae4485b-d54a-43d1-a150-b1cf9f3929c4\",\"719caa8b-f0ac-4c96-acce-348a075d1294\",\"4256d4b0-237b-427c-a087-39c93a9103ef\",\"4828aa6d-5c8e-4c5f-beb2-a990e2bd6080\",\"d25dfe0a-6e25-4135-9cc3-aac13e6c7144\"]"
+      }
+    }
+  }
+}

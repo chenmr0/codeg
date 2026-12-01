@@ -1,0 +1,22 @@
+docs/design/flyweight-adapter-guide.md
+  s_5621e3dc094674::t_342b4faf9490cf 164,607
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.3",
+  "base_commit_sha": "2089e0eec18c23c2a7babd293f5a54ea443281ed",
+  "prompts": {},
+  "sessions": {
+    "s_5621e3dc094674": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "cb2851e0-0a5b-4e1d-9662-b86270be9d6a",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "c00909920 <chenhao553@huawei.com>",
+      "custom_attributes": {
+        "snap_trace_ids": "[\"dd65d795-525f-49e9-be9a-99ab6a8606bf\",\"5e531d6d-a8cc-42f3-afe7-59fc0ca0dddc\",\"e185eb99-d2e9-45d2-8844-98339c7a4f85\"]"
+      }
+    }
+  }
+}

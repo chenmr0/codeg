@@ -1,0 +1,18 @@
+__tests__/cli-refs.test.ts
+  h_c3bba608a1045f 1-110
+src/bin/codegraph.ts
+  h_c3bba608a1045f 1638-1654,1820-1887
+src/mcp/tools.ts
+  h_c3bba608a1045f 3087-3095,3104,3111,3115-3142
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.1",
+  "base_commit_sha": "c9ef8cd46de28b6ca6d84183f84032def18910ed",
+  "prompts": {},
+  "humans": {
+    "h_c3bba608a1045f": {
+      "author": "c00909920 <chenhao553@huawei.com>"
+    }
+  }
+}
