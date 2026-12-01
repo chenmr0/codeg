@@ -2995,7 +2995,15 @@ export class ToolHandler {
 
     const cg = this.getCodeGraph(args.projectPath as string | undefined);
     const resolved = await this.resolveRelationshipTarget(cg, args, 'refs');
-    if ('result' in resolved) return resolved.result;
+    const isCli = this.exploreSession.getStore()?.transport === 'cli';
+    if ('result' in resolved) {
+      if (!isCli) return resolved.result;
+      const detail = resolved.result.content.map(c => c.text).join('\n');
+      return {
+        ...resolved.result,
+        structuredContent: { status: 'TARGET_UNRESOLVED', symbol: args.symbol, message: detail },
+      };
+    }
     const { target } = resolved;
     const { sites, hasMore } = cg.getReferenceSites(target.nodes.map(node => node.id), { path, limit, offset });
     const lines = [`## References to ${this.formatRelationshipTarget(target)}`, ''];
@@ -3004,17 +3012,45 @@ export class ToolHandler {
     }
     let chars = lines.join('\n').length;
     let shown = 0;
+    const shownSites: typeof sites = [];
     for (const site of sites) {
       const column = site.column === null ? '' : `:${site.column + 1}`;
       const row = `- \`${site.filePath}:${site.line}${column}\` — ${site.kind} in \`${site.sourceQualifiedName}\``;
       // Stop on a complete site so the continuation never skips a truncated row.
       if (shown > 0 && chars + row.length + 64 > MAX_OUTPUT_LENGTH) break;
       lines.push(row);
+      shownSites.push(site);
       chars += row.length + 1;
       shown++;
     }
-    if (hasMore || shown < sites.length) lines.push('', `nextOffset: ${offset + shown}`);
-    return this.textResult(lines.join('\n'));
+    const nextOffset = hasMore || shown < sites.length ? offset + shown : null;
+    if (nextOffset !== null) lines.push('', `nextOffset: ${nextOffset}`);
+    const response = this.textResult(lines.join('\n'));
+    if (!isCli) return response;
+    return {
+      ...response,
+      structuredContent: {
+        status: 'OK',
+        symbol: target.primary.qualifiedName || target.primary.name,
+        target: {
+          name: target.primary.qualifiedName || target.primary.name,
+          kind: target.primary.kind,
+          file: target.primary.filePath,
+          line: target.primary.startLine,
+        },
+        filterPath: path ?? null,
+        offset,
+        limit,
+        nextOffset,
+        sites: shownSites.map(site => ({
+          file: site.filePath,
+          line: site.line,
+          column: site.column === null ? null : site.column + 1,
+          kind: site.kind,
+          source: site.sourceQualifiedName,
+        })),
+      },
+    };
   }
 
   /**

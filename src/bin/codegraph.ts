@@ -1571,6 +1571,23 @@ function parsePositiveLineFlag(value: string | undefined, flag: string): number 
   return Number(value);
 }
 
+function parseBoundedIntFlag(
+  value: string | undefined,
+  flag: string,
+  min: number,
+  max: number,
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (!/^\d+$/.test(value)) {
+    throw new Error(`${flag} must be an integer between ${min} and ${max}`);
+  }
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(`${flag} must be an integer between ${min} and ${max}`);
+  }
+  return parsed;
+}
+
 /**
  * codegraph callers <symbol>
  *
@@ -1732,6 +1749,74 @@ program
       }
     } catch (err) {
       error(`call-path failed: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  });
+
+/**
+ * codegraph refs <symbol>
+ *
+ * List indexed reference sites for one definition (calls, references,
+ * inheritance, type uses, imports, instantiations, decorators).
+ */
+program
+  .command('refs <symbol>')
+  .description('List indexed reference sites for one symbol definition')
+  .option('-p, --path <path>', 'Project path')
+  .option('--file <file>', 'Target symbol file')
+  .option('--line <number>', 'Target symbol definition line')
+  .option('--signature <signature>', 'Target symbol signature')
+  .option('--filter-path <path>', 'Project-relative file or directory filter for reference sites')
+  .option('--offset <number>', 'Reference sites to skip', '0')
+  .option('-l, --limit <number>', 'Maximum reference sites per page (1-100)', '20')
+  .option('-j, --json', 'Output as JSON')
+  .action(async (symbol: string, options: {
+    path?: string;
+    file?: string;
+    line?: string;
+    signature?: string;
+    filterPath?: string;
+    offset?: string;
+    limit?: string;
+    json?: boolean;
+  }) => {
+    const projectPath = resolveProjectPath(options.path);
+
+    try {
+      const line = parsePositiveLineFlag(options.line, '--line');
+      const offset = parseBoundedIntFlag(options.offset, '--offset', 0, Number.MAX_SAFE_INTEGER);
+      const limit = parseBoundedIntFlag(options.limit, '--limit', 1, 100);
+      if (!isQueryProject(projectPath)) {
+        error(`CodeGraph not initialized in ${projectPath}`);
+        process.exit(1);
+      }
+
+      const { default: CodeGraph } = await loadCodeGraph();
+      // ToolHandler owns the read-generation pin; do not pass it an already pinned raw graph.
+      const cg = await openQueryFacade(CodeGraph, projectPath);
+      const { ToolHandler } = await import('../mcp/tools');
+      const handler = new ToolHandler(cg);
+      try {
+        const result = await handler.execute('refs', {
+          projectPath: cg.getProjectRoot(),
+          symbol,
+          file: options.file,
+          line,
+          signature: options.signature,
+          path: options.filterPath,
+          offset,
+          limit,
+        }, { transport: 'cli' });
+        if (options.json) console.log(JSON.stringify(result.structuredContent ?? result, null, 2));
+        else console.log(result.content.map(item => item.text).join('\n'));
+        if (result.isError) process.exitCode = 1;
+      } finally {
+        handler.closeAll();
+        cg.close();
+        await cg.whenIdle();
+      }
+    } catch (err) {
+      error(`refs failed: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
     }
   });
