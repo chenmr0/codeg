@@ -1,0 +1,25 @@
+src/extraction/tree-sitter.ts
+  s_4c8e349b310405::t_a66b728c3493e8 4522-4557
+  s_4c8e349b310405::t_b448779ea4e6ca 5955
+  s_4c8e349b310405::t_1616b368cd644a 4480
+  s_4c8e349b310405::t_aa28edef18557f 4521
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.3",
+  "base_commit_sha": "04dbee82e08786451856453753dfc01deb61ade5",
+  "prompts": {},
+  "sessions": {
+    "s_4c8e349b310405": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "f19797cb-f2df-42e5-a2f9-1f3099840890",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "j30027483 <jiangjun50@h-partners.com>",
+      "custom_attributes": {
+        "snap_trace_ids": "[\"a3459fcd-8c72-4963-a88a-db012fe9282b\",\"5bcfa265-061c-483a-8874-44b1d0ed309e\",\"e8442d03-833a-43d7-913b-5ea231e4ea0c\",\"9c9487ba-e829-448a-b662-b1ce0c1c2bd7\"]"
+      }
+    }
+  }
+}
