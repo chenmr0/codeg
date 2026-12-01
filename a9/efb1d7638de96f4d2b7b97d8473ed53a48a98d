@@ -1,0 +1,24 @@
+src/mcp/tools.ts
+  s_5621e3dc094674::t_8a5891bfbd58f6 3029
+src/bin/codegraph.ts
+  s_5621e3dc094674::t_92e24d6d5827b0 2128
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.3",
+  "base_commit_sha": "a9efb1d7638de96f4d2b7b97d8473ed53a48a98d",
+  "prompts": {},
+  "sessions": {
+    "s_5621e3dc094674": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "cb2851e0-0a5b-4e1d-9662-b86270be9d6a",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "c00909920 <chenhao553@huawei.com>",
+      "custom_attributes": {
+        "snap_trace_ids": "[\"7a8186d9-3e45-4b5a-931c-49731b1558ee\",\"f81d7ee6-c601-48b4-8d42-6ecbdcc694b5\",\"47f9a66c-26de-426e-803e-77d28bdbb6c4\"]"
+      }
+    }
+  }
+}

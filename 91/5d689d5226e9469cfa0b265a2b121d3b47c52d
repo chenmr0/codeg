@@ -1,0 +1,26 @@
+src/readonly.ts
+  s_5621e3dc094674::t_31aec4d5c84900 1-153
+src/bin/codegraph.ts
+  s_5621e3dc094674::t_31aec4d5c84900 273-300,1249,1749,1875,2109,2154
+src/db/flyweight-queries.ts
+  s_5621e3dc094674::t_31aec4d5c84900 233,237-238,277-283,285-286,290-291,302,304-305,309-310,320,322-323,327-328,333-349,351-368,370-413
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.3",
+  "base_commit_sha": "915d689d5226e9469cfa0b265a2b121d3b47c52d",
+  "prompts": {},
+  "sessions": {
+    "s_5621e3dc094674": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "cb2851e0-0a5b-4e1d-9662-b86270be9d6a",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "c00909920 <chenhao553@huawei.com>",
+      "custom_attributes": {
+        "snap_trace_ids": "[\"9eade538-dfc0-4a11-bb6f-56549093f2f4\",\"53712ad0-95aa-4ca8-b6db-7ae13eed5354\",\"91a025a9-baa4-4cc7-8f06-4bf76aec5ecb\"]"
+      }
+    }
+  }
+}
