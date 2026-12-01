@@ -1,0 +1,72 @@
+src/bin/codegraph.ts
+  s_4b90820f2364a6::t_763d632bbef599 1259-1260
+  h_c3bba608a1045f 1638-1654,1820-1887
+src/mcp/tools.ts
+  s_4b90820f2364a6::t_13ca74130bb04c 1246-1255
+  s_4b90820f2364a6::t_e2d154fd680b0e 3230
+  s_4b90820f2364a6::t_7e4dc4ac71c61b 2963-2973
+  h_c3bba608a1045f 3087-3095,3104,3111,3115-3142
+__tests__/cli-refs.test.ts
+  h_c3bba608a1045f 1-110
+src/db/hybrid-queries.ts
+  s_4b90820f2364a6::t_4c2cfdd6c5588e 574-593,595-616
+  s_4b90820f2364a6::t_32073e74910aaf 564-573
+  s_4b90820f2364a6::t_6daaaced7d990e 32-34
+  s_4b90820f2364a6::t_763ddeacdf17e6 594
+src/db/flyweight-queries.ts
+  s_4b90820f2364a6::t_67f70779540b69 613-622
+  s_4b90820f2364a6::t_c9077f3a6480b7 623-627
+  s_4b90820f2364a6::t_6e96d8de0b3e4e 628-641,643-672
+  s_4b90820f2364a6::t_0d05b6c441ac16 642
+  s_4b90820f2364a6::t_50a96fcb1e931e 30-32
+src/db/tags-queries.ts
+  s_4b90820f2364a6::t_96042287967577 577-595,597-622
+  s_4b90820f2364a6::t_3627eafa85a969 596
+  s_4b90820f2364a6::t_779b21f4ef3d8b 33-35
+  s_4b90820f2364a6::t_5a844c28003a33 567-576
+e2e-backend-test-report.md
+  s_4b90820f2364a6::t_1c525d64635bad 25,35-58
+  s_4b90820f2364a6::t_1996954dded564 26
+  s_4b90820f2364a6::t_998b18803bfa04 60,62-85
+  s_4b90820f2364a6::t_7051039557882e 1-24,30-34,59,61,86,88,116,118,120,162,190
+  s_4b90820f2364a6::t_0e87c24e014df6 27
+  s_4b90820f2364a6::t_af0b28557dd54d 28-29
+  s_4b90820f2364a6::t_b3f6df8ac918a7 87,89-115
+  s_4b90820f2364a6::t_b55736f523662a 117,119,121-142,161,163-189,191-195
+  s_4b90820f2364a6::t_3ba1b9e621b53b 143-160
+e2e/verify-lines.cjs
+  s_4b90820f2364a6::t_a166a7be7ccece 1-23,38-88
+  s_4b90820f2364a6::t_d329199e502c5b 26-33
+  s_4b90820f2364a6::t_caeea01df2f0ff 24-25,34-37
+src/db/discovery.ts
+  s_4b90820f2364a6::t_b0ffb78df3f60e 101,103,116
+  s_4b90820f2364a6::t_09e7cdceb0f7a3 63-100,102,104-115,117-120
+  s_4b90820f2364a6::t_487f05d372a86d 21-23
+  s_4b90820f2364a6::t_f7ef64e16fb70c 184-193
+  s_4b90820f2364a6::t_e215d45550e25a 10-16,24,26-28
+  s_4b90820f2364a6::t_d6a65cbd643afc 162-164
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.3",
+  "base_commit_sha": "a7c943b3df4dc34c868b28f9f1e3666d13b12514",
+  "prompts": {},
+  "humans": {
+    "h_c3bba608a1045f": {
+      "author": "c00909920 <chenhao553@huawei.com>"
+    }
+  },
+  "sessions": {
+    "s_4b90820f2364a6": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "77f1ca0f-3734-4060-950e-65e2a473aa5d",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": "c00909920 <chenhao553@huawei.com>",
+      "custom_attributes": {
+        "snap_trace_ids": "[\"1bd721d3-fa9b-49eb-993b-ebc4326a8249\",\"21c8c9a6-3e14-4a80-ad7f-a43f5a807e8f\",\"51f1737d-93bd-46cf-a582-9d3795ffae1e\",\"661316f7-d982-4bb3-9ebf-73c35095524d\"]"
+      }
+    }
+  }
+}
