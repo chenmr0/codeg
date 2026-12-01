@@ -1,0 +1,27 @@
+src/db/discovery.ts
+  s_4b90820f2364a6::t_b0ffb78df3f60e 101,103,116
+  s_4b90820f2364a6::t_09e7cdceb0f7a3 63-100,102,104-115,117-120
+  s_4b90820f2364a6::t_487f05d372a86d 21-23
+  s_4b90820f2364a6::t_f7ef64e16fb70c 184-193
+  s_4b90820f2364a6::t_e215d45550e25a 10-16,24,26-28
+  s_4b90820f2364a6::t_d6a65cbd643afc 162-164
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.3",
+  "base_commit_sha": "4f52130a0d99eef427df8a09a2800af92e6e975f",
+  "prompts": {},
+  "sessions": {
+    "s_4b90820f2364a6": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "77f1ca0f-3734-4060-950e-65e2a473aa5d",
+        "model": "GLM-5.3-CodeAgent"
+      },
+      "human_author": null,
+      "custom_attributes": {
+        "snap_trace_ids": "[\"524ea8ca-2614-41ce-ab3e-9e6b585a846c\",\"0c479171-948e-48ed-abdd-dcb1638525e0\",\"a6f597bc-91f6-4423-bdb5-3e0d11a1af77\",\"7c610d7f-fa2f-4b88-aa36-a62cac6b75d8\",\"657d9b7d-dd63-47b5-8233-b4ba16a55323\",\"da2ccdaa-3716-4cda-aa35-851cf1abee24\",\"2e1d1929-ec74-4834-938e-17f070d1982a\"]"
+      }
+    }
+  }
+}
