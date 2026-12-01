@@ -1,0 +1,63 @@
+src/kg/connection.ts
+  s_e52bc01167e89e::t_b0fe6cc628e56a 1-78
+src/mcp/server-instructions.ts
+  s_e52bc01167e89e::t_35eddb5bc1103b 52
+  s_e52bc01167e89e::t_ed78a0b317f633 53-55
+site/src/content/docs/reference/mcp-server.md
+  s_e52bc01167e89e::t_0f300c38a3cee7 24
+src/kg/explore.ts
+  s_e52bc01167e89e::t_f57571f4f8587a 1-381
+src/kg/types.ts
+  s_e52bc01167e89e::t_32a132d0e6ee17 1-91
+__tests__/kg-explore-mcp.test.ts
+  s_e52bc01167e89e::t_f8764d1b0ba086 1-99
+__tests__/kg-explore.test.ts
+  s_e52bc01167e89e::t_08059dfde5d96b 169-170
+  s_e52bc01167e89e::t_b8a12bb8c82df2 182-183,185,188-189
+  s_e52bc01167e89e::t_66791235b07420 89
+  s_e52bc01167e89e::t_4bfb3068019dc0 1-53,55-88,90-168,171-181,184,186-187,190-237
+  s_e52bc01167e89e::t_5e381031aef1d1 54
+src/kg/paths.ts
+  s_e52bc01167e89e::t_5a65897f85e32b 1-29
+src/kg/queries.ts
+  s_e52bc01167e89e::t_ac5c0f4b1cc5f6 1-249
+src/mcp/tools.ts
+  s_e52bc01167e89e::t_ecc0d1bd3d2362 5652-5654
+  s_e52bc01167e89e::t_7903ca60e54cdf 1999-2001
+  s_e52bc01167e89e::t_4a7fbf1c4ef073 1504
+  s_e52bc01167e89e::t_ae5d3e980d88b9 14
+  s_e52bc01167e89e::t_4c96cf05db12d6 1459-1463
+  s_e52bc01167e89e::t_4f0dac5125414f 1458,1464-1466
+  s_e52bc01167e89e::t_10e84abf7828fc 1307-1309
+  s_e52bc01167e89e::t_7eebbd4db08e27 45
+  s_e52bc01167e89e::t_f45771f0738c41 1637-1640
+  s_e52bc01167e89e::t_df72a92ad8801b 1983-1984
+  s_e52bc01167e89e::t_c6055b6e09df65 1179-1212
+  s_e52bc01167e89e::t_0ab1397950b076 5616-5651,5655-5675
+  s_e52bc01167e89e::t_5c9c04f5c6ebb6 11-13
+  s_e52bc01167e89e::t_28babead103228 1178
+  s_e52bc01167e89e::t_5c4d2621cee58c 5615
+src/kg/render.ts
+  s_e52bc01167e89e::t_50dde8267d86f7 1-127
+README.md
+  s_e52bc01167e89e::t_72a3ee313415ff 372-373
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.3",
+  "base_commit_sha": "2dacb5a22135604aab2b8721a4b38024b9aee08f",
+  "prompts": {},
+  "sessions": {
+    "s_e52bc01167e89e": {
+      "agent_id": {
+        "tool": "codeagentcli",
+        "id": "c0b4dc4f-b33e-43f0-858f-ec88d12e8146",
+        "model": "deepseek-v4.1-flash-1017"
+      },
+      "human_author": null,
+      "custom_attributes": {
+        "snap_trace_ids": "[\"dc3f27cd-f7c9-4034-acc6-1ed0257df0c8\",\"970cd5bc-7a60-4d67-b94b-affca1b0f4c4\",\"bd1d9242-3137-499a-8c86-07949a0a0acd\",\"049268ba-c056-46ef-90cd-2006c66d8b93\",\"3e41db7b-2dda-4fe0-97dd-c7f5c062abaf\",\"1abd1e0c-443a-41e8-841a-b855cbabc406\",\"d55789cd-efd1-4239-90cc-f9a0c94988e3\",\"bcacaf52-2b37-46e1-a5c9-12e05aa01be5\",\"b064e43a-dd37-4995-98f2-078d1f0a4251\",\"dbd63266-e912-4263-a8d2-f0142ec93d4c\",\"ea346fe4-878c-42e2-83d2-31759d9ce9e6\",\"e63f7129-abe5-4f7c-86af-b2fb2ede177a\",\"b0244bf8-1323-41f7-8190-e0763fe7af35\",\"e30a0789-714b-4585-8fb7-e2147b0b82bc\",\"a5958fec-8b56-4d2e-baf0-3833fc31a108\",\"8bf677e0-8306-4078-ba99-75c903779d9f\",\"e141d54a-913d-4846-a184-9a0f74d8896b\",\"628712f9-ffa1-4242-874b-6e13fa396e12\",\"1777ca22-1d2a-49ce-b97d-c5ac8411962b\",\"930bca0e-8aed-4ec4-a920-c5757de6aa7b\",\"fa485b26-2775-438c-8759-b13bed17dda4\",\"01bf2c3e-8d28-4f15-b8e8-94890afe689b\"]"
+      }
+    }
+  }
+}
