@@ -457,7 +457,11 @@ export function maskCStyleCommentsAndLiterals(source: string): string {
  * data table before the first namespace/class must not select the C grammar.
  */
 function looksLikeCpp(code: string): boolean {
-  return /\bnamespace\b|\bclass\s+\w+(?:\s+final)?\s*[:{;]|\btemplate\s*<|\b(?:public|private|protected)\s*:|\bvirtual\b|\busing\s+(?:namespace\b|\w+\s*=|\w+::)|\b(?:constexpr|consteval|constinit|noexcept|decltype|nullptr)\b|\benum\s+(?:class|struct)\s+\w+|\b(?:static_cast|reinterpret_cast|const_cast|dynamic_cast)\s*<|\bstd::/.test(code);
+  return (
+    /(?<!\b(?:struct|union|enum)\s+)\bnamespace(?:\s*\{|\s+(?:\[\[[^\]]*\]\]\s*)?[A-Za-z_]\w*(?:\s*::\s*(?:inline\s+)?[A-Za-z_]\w*)*\s*[{=])/.test(code) ||
+    /(?<!\b(?:struct|union)\s+)\bclass\s+\w+(?:\s+final)?\s*[:{;]/.test(code) ||
+    /\btemplate\s*<|\b(?:public|private|protected)\s*:|\bvirtual\b|\busing\s+(?:namespace\b|\w+\s*=|\w+::)|\b(?:constexpr|consteval|constinit|noexcept|decltype|nullptr)\b|\benum\s+(?:class|struct)\s+\w+|\b(?:static_cast|reinterpret_cast|const_cast|dynamic_cast)\s*<|\bstd::/.test(code)
+  );
 }
 
 const C_NOISE_RE = /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:[^"\\\n]|\\(?:\r\n|[\s\S]))*"|'(?:[^'\\\n]|\\(?:\r\n|[\s\S]))*'/g;

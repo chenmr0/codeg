@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   ParseWorkerPool,
+  computeParseTimeoutBudget,
   resolveParsePoolSize,
   type ParsePoolWorker,
   type ParseTask,
@@ -186,6 +187,59 @@ describe('ParseWorkerPool', () => {
     expect(workers[0]!.parseMessages[0]).toEqual(expect.objectContaining({
       skipDeclarationMacroRecovery: true,
     }));
+    await pool.destroy();
+  });
+
+  it('bounds parse timeout and hard-kill grace for large files while keeping default 30s for small files', () => {
+    expect(computeParseTimeoutBudget(10_000, 10_000)).toEqual({
+      timeoutMs: 10_000,
+      graceMs: 20_000,
+      hardKillMs: 30_000,
+    });
+    expect(computeParseTimeoutBudget(10_000, 3_600_000)).toEqual({
+      timeoutMs: 60_000,
+      graceMs: 30_000,
+      hardKillMs: 90_000,
+    });
+    expect(computeParseTimeoutBudget(120_000, 3_600_000)).toEqual({
+      timeoutMs: 120_000,
+      graceMs: 30_000,
+      hardKillMs: 150_000,
+    });
+    expect(computeParseTimeoutBudget(50, 100)).toEqual({
+      timeoutMs: 50,
+      graceMs: 100,
+      hardKillMs: 150,
+    });
+  });
+
+  it('terminates a hung worker on hard timeout and recovers with a fresh worker', async () => {
+    let workerIndex = 0;
+    const workers: FakeWorker[] = [];
+    const pool = new ParseWorkerPool({
+      languages: ['typescript'],
+      size: 1,
+      parseTimeoutMs: 25,
+      createWorker: () => {
+        const idx = workerIndex++;
+        const worker = new FakeWorker((msg) => {
+          if (idx === 0 && msg.filePath === 'hung.ts') {
+            return new Promise<ExtractionResult>(() => {});
+          }
+          return result(99);
+        });
+        workers.push(worker);
+        return worker;
+      },
+    });
+
+    await expect(pool.requestParse(task('hung.ts'))).rejects.toThrow(
+      'Parse timed out after 75ms'
+    );
+    expect(workers[0]!.active).toBe(false);
+
+    const recovered = await pool.requestParse(task('healthy.ts'));
+    expect(recovered.durationMs).toBe(99);
     await pool.destroy();
   });
 });

@@ -31,10 +31,47 @@ const DEFAULT_POOL_CAP = 8;
 const MAX_POOL_SIZE = 16;
 const DEFAULT_RECYCLE_INTERVAL = 250;
 const DEFAULT_TIMEOUT_MS = 10_000;
-const MAX_TIMEOUT_MS = 180_000;
+const MAX_TIMEOUT_MS = 60_000;
 const HARD_KILL_MULTIPLIER = 3;
+const MAX_GRACE_MS = 30_000;
 const MAX_CONCURRENT_SPAWN = 2;
 const CRASH_BUDGET = 100;
+
+export interface ParseTimeoutBudget {
+  timeoutMs: number;
+  graceMs: number;
+  hardKillMs: number;
+}
+
+/**
+ * Compute soft timeout and hard-kill grace window for a file parse.
+ *
+ * The soft timeout scales with file size (base + 10s per 100KB, capped at
+ * MAX_TIMEOUT_MS unless baseTimeoutMs itself is larger). The grace window
+ * absorbs main-thread SQLite stalls without turning large-file timeouts into
+ * multi-minute stalls: normal 10s budgets retain the 20s grace (30s hard kill),
+ * while larger budgets cap grace at MAX_GRACE_MS (30s).
+ */
+export function computeParseTimeoutBudget(
+  baseTimeoutMs: number,
+  contentLength: number,
+): ParseTimeoutBudget {
+  const scaledTimeoutMs =
+    baseTimeoutMs + Math.floor(contentLength / 100_000) * 10_000;
+  const timeoutMs = Math.min(
+    scaledTimeoutMs,
+    Math.max(baseTimeoutMs, MAX_TIMEOUT_MS),
+  );
+  const graceMs = Math.min(
+    timeoutMs * (HARD_KILL_MULTIPLIER - 1),
+    MAX_GRACE_MS,
+  );
+  return {
+    timeoutMs,
+    graceMs,
+    hardKillMs: timeoutMs + graceMs,
+  };
+}
 
 export function resolveParseTimeoutMs(value: string | undefined): number {
   if (value !== undefined && value !== '') {
@@ -285,15 +322,14 @@ export class ParseWorkerPool {
   private dispatch(worker: ParsePoolWorker, job: ParseJob): void {
     this.inflight.set(worker, job);
     this.parseCounts.set(worker, (this.parseCounts.get(worker) ?? 0) + 1);
-    const timeoutMs = Math.min(
-      this.parseTimeoutMs +
-        Math.floor(job.task.content.length / 100_000) * 10_000,
-      MAX_TIMEOUT_MS
+    const budget = computeParseTimeoutBudget(
+      this.parseTimeoutMs,
+      job.task.content.length,
     );
-    job.budgetMs = timeoutMs;
+    job.budgetMs = budget.timeoutMs;
     job.timer = setTimeout(
-      () => this.onTimeout(worker, job, timeoutMs),
-      timeoutMs
+      () => this.onTimeout(worker, job, budget),
+      budget.timeoutMs
     );
     job.timer.unref?.();
     worker.postMessage({
@@ -310,22 +346,16 @@ export class ParseWorkerPool {
   private onTimeout(
     worker: ParsePoolWorker,
     job: ParseJob,
-    timeoutMs: number
+    budget: ParseTimeoutBudget
   ): void {
     if (job.settled || !this.workers.has(worker)) return;
-    const graceMs = timeoutMs * (HARD_KILL_MULTIPLIER - 1);
     this.log(
-      `TIMEOUT: ${job.task.filePath} exceeded ${timeoutMs}ms; waiting ${graceMs}ms for a late result`
+      `TIMEOUT: ${job.task.filePath} exceeded ${budget.timeoutMs}ms; waiting ${budget.graceMs}ms for a late result`
     );
     job.timerExpired = true;
     job.hardKillTimer = setTimeout(
-      () =>
-        this.onHardTimeout(
-          worker,
-          job,
-          timeoutMs * HARD_KILL_MULTIPLIER
-        ),
-      graceMs
+      () => this.onHardTimeout(worker, job, budget.hardKillMs),
+      budget.graceMs
     );
     job.hardKillTimer.unref?.();
   }

@@ -1,4 +1,4 @@
-import type { Node as SyntaxNode } from 'web-tree-sitter';
+import type { Node as SyntaxNode, Tree } from 'web-tree-sitter';
 import { getChildByField, getNodeText } from '../tree-sitter-helpers';
 import type { LanguageExtractor, ExtractorContext } from '../tree-sitter-types';
 
@@ -1904,6 +1904,118 @@ function visitNsChildren(ctx: ExtractorContext, parent: SyntaxNode): void {
   }
 }
 
+const CPP_PREPROC_CONTAINERS = new Set([
+  'preproc_if',
+  'preproc_ifdef',
+  'preproc_else',
+  'preproc_elif',
+  'preproc_elifdef',
+]);
+
+type CppVisibility = 'public' | 'private' | 'protected';
+type AccessSpecifierEntry = { startIndex: number; visibility: CppVisibility };
+
+// Cache access specifiers per (tree, containerId). Keying on SyntaxNode directly
+// fails because web-tree-sitter creates a fresh wrapper object on every `.parent`
+// call, whereas `tree` identity and numeric `id` are stable for the parse tree.
+const cppAccessSpecifiersByTree = new WeakMap<
+  Tree,
+  Map<number, AccessSpecifierEntry[]>
+>();
+
+function parseCppAccessSpecifier(text: string): CppVisibility | undefined {
+  if (text.includes('public')) return 'public';
+  if (text.includes('private')) return 'private';
+  if (text.includes('protected')) return 'protected';
+  return undefined;
+}
+
+function getCppContainerAccessSpecifiers(
+  container: SyntaxNode,
+): AccessSpecifierEntry[] {
+  let byNodeId = cppAccessSpecifiersByTree.get(container.tree);
+  if (!byNodeId) {
+    byNodeId = new Map<number, AccessSpecifierEntry[]>();
+    cppAccessSpecifiersByTree.set(container.tree, byNodeId);
+  }
+  const cached = byNodeId.get(container.id);
+  if (cached) return cached;
+
+  const entries: AccessSpecifierEntry[] = [];
+  for (let i = 0; i < container.namedChildCount; i++) {
+    const child = container.namedChild(i);
+    if (child?.type !== 'access_specifier') continue;
+    const visibility = parseCppAccessSpecifier(child.text);
+    if (visibility) {
+      entries.push({ startIndex: child.startIndex, visibility });
+    }
+  }
+  byNodeId.set(container.id, entries);
+  return entries;
+}
+
+function findPrecedingCppVisibility(
+  entries: AccessSpecifierEntry[],
+  startIndex: number,
+): CppVisibility | undefined {
+  if (entries.length === 0) return undefined;
+  let lo = 0;
+  let hi = entries.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (entries[mid]!.startIndex < startIndex) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best >= 0 ? entries[best]!.visibility : undefined;
+}
+
+function cppGetVisibility(node: SyntaxNode): CppVisibility | undefined {
+  // Only class/struct/union member lists (`field_declaration_list`) carry C++
+  // access specifiers. Scanning arbitrary containers such as a file-wrapping
+  // `#ifndef` (`preproc_ifdef` with tens of thousands of children) causes O(M^2)
+  // traversal on large C/C++ headers.
+  let memberNode: SyntaxNode = node;
+  let parent = memberNode.parent;
+  while (parent && parent.type === 'template_declaration') {
+    memberNode = parent;
+    parent = memberNode.parent;
+  }
+  if (!parent) return undefined;
+
+  if (parent.type === 'field_declaration_list') {
+    return findPrecedingCppVisibility(
+      getCppContainerAccessSpecifiers(parent),
+      memberNode.startIndex,
+    );
+  }
+
+  if (!CPP_PREPROC_CONTAINERS.has(parent.type)) return undefined;
+  const preprocChain: SyntaxNode[] = [];
+  let ancestor: SyntaxNode | null = parent;
+  while (ancestor && CPP_PREPROC_CONTAINERS.has(ancestor.type)) {
+    preprocChain.push(ancestor);
+    ancestor = ancestor.parent;
+  }
+  if (ancestor?.type !== 'field_declaration_list') return undefined;
+
+  for (const block of preprocChain) {
+    const local = findPrecedingCppVisibility(
+      getCppContainerAccessSpecifiers(block),
+      memberNode.startIndex,
+    );
+    if (local) return local;
+  }
+  return findPrecedingCppVisibility(
+    getCppContainerAccessSpecifiers(ancestor),
+    memberNode.startIndex,
+  );
+}
+
 export const cppExtractor: LanguageExtractor = {
   functionTypes: ['function_definition'],
   classTypes: ['class_specifier'],
@@ -1957,22 +2069,7 @@ export const cppExtractor: LanguageExtractor = {
   getReturnType: extractCppReturnType,
   getSignature: extractCppSignature,
   getTypeParameters: cppGetTypeParameters,
-  getVisibility: (node) => {
-    // Check for access specifier in parent
-    const parent = node.parent;
-    if (parent) {
-      for (let i = 0; i < parent.childCount; i++) {
-        const child = parent.child(i);
-        if (child?.type === 'access_specifier') {
-          const text = child.text;
-          if (text.includes('public')) return 'public';
-          if (text.includes('private')) return 'private';
-          if (text.includes('protected')) return 'protected';
-        }
-      }
-    }
-    return undefined;
-  },
+  getVisibility: cppGetVisibility,
   resolveTypeAliasKind: (node, _source) => {
     // C++ typedef: `typedef enum { ... } name;` or `typedef struct { ... } name;`
     for (let i = 0; i < node.namedChildCount; i++) {

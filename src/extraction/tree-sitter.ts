@@ -948,6 +948,9 @@ export class TreeSitterExtractor {
   private source: string;
   private tree: Tree | null = null;
   private nodes: Node[] = [];
+  private nodesById: Map<string, Node> = new Map();
+  private namespaceNodes: Node[] = [];
+  private typeOwnerByName: Map<string, Node> = new Map();
   private cppEnumEvidence = new CppEnumEvidence();
   private localMacroProof: Map<string, { offset: number; empty: boolean; callable: boolean }> | null = null;
   private localMacroProofEnd = Infinity;
@@ -1123,6 +1126,9 @@ export class TreeSitterExtractor {
 
     try {
       // Reset per-file state
+      this.nodesById.clear();
+      this.namespaceNodes = [];
+      this.typeOwnerByName.clear();
       this.currentLocalNames.clear();
       this.fileMacroNames.clear();
       this.source = this.originalSource;
@@ -1309,7 +1315,7 @@ export class TreeSitterExtractor {
         isExported: false,
         updatedAt: Date.now(),
       };
-      this.nodes.push(fileNode);
+      this.recordNode(fileNode);
 
       // Push file node onto stack so top-level declarations get contains edges
       this.nodeStack.push(fileNode.id);
@@ -2195,7 +2201,7 @@ export class TreeSitterExtractor {
       for (const edge of isolated.edges) if (edge.kind === 'contains') {
         const parent = isolatedById.get(edge.source);
         const actualParent = parent?.kind === 'namespace'
-          ? this.nodes.find(n => n.kind === 'namespace' && n.qualifiedName === parent.qualifiedName
+          ? this.namespaceNodes.find(n => n.qualifiedName === parent.qualifiedName
             && n.startLine <= parent.startLine && n.endLine >= parent.startLine)
           : undefined;
         recovered.edges.push(actualParent ? { ...edge, source: actualParent.id } : edge);
@@ -2238,7 +2244,7 @@ export class TreeSitterExtractor {
       for (const edge of fallback.edges) if (edge.kind === 'contains' && admitted.has(edge.target)) {
         const parent = fallbackById.get(edge.source);
         const actualParent = parent?.kind === 'namespace' && !admitted.has(parent.id)
-          ? this.nodes.find(n => n.kind === 'namespace' && n.qualifiedName === parent.qualifiedName
+          ? this.namespaceNodes.find(n => n.qualifiedName === parent.qualifiedName
             && n.startLine <= parent.startLine && n.endLine >= parent.startLine)
           : undefined;
         recovered.edges.push(actualParent ? { ...edge, source: actualParent.id } : edge);
@@ -2323,8 +2329,11 @@ export class TreeSitterExtractor {
     for (const [node, semanticId] of primaryIdentities) {
       const finalId = finalIds.get(semanticId);
       if (finalId && finalId !== node.id) {
-        primaryIdChanges.set(node.id, finalId);
+        const previousId = node.id;
+        primaryIdChanges.set(previousId, finalId);
+        if (this.nodesById.get(previousId) === node) this.nodesById.delete(previousId);
         node.id = finalId;
+        this.nodesById.set(finalId, node);
       }
     }
     for (const edge of this.edges) {
@@ -2383,8 +2392,10 @@ export class TreeSitterExtractor {
       const original = originals[0]!, previousId = original.id;
       adoptedIds.set(previousId, node.id);
       existingIds.delete(previousId); existingById.delete(previousId);
+      if (this.nodesById.get(previousId) === original) this.nodesById.delete(previousId);
       original.id = node.id;
       existingIds.add(node.id); existingById.set(node.id, original);
+      this.nodesById.set(node.id, original);
     }
     if (adoptedIds.size) {
       for (const edge of this.edges) {
@@ -2452,7 +2463,7 @@ export class TreeSitterExtractor {
         node.startColumn = Math.max(0, originalLine.search(/\S/));
         if (node.endLine === node.startLine) node.endColumn = originalLine.trimEnd().length;
       }
-      this.nodes.push(node);
+      this.recordNode(node);
       existingIds.add(node.id);
       generatedIds.add(node.id);
     }
@@ -3294,7 +3305,7 @@ export class TreeSitterExtractor {
       }
     }
     else if (this.globalMacroDefinitions?.length) this.macroPrimarySyntax.set(newNode, node);
-    this.nodes.push(newNode);
+    this.recordNode(newNode);
     if (this.language === 'cpp' && kind === 'namespace' && this.cppBraceScopes) {
       this.openCppNamespaceScope(newNode, getChildByField(node, 'body'));
     }
@@ -3344,7 +3355,7 @@ export class TreeSitterExtractor {
       ...extra,
     };
     if (this.useMacroSemanticIds) newNode.id = macroSemanticId(newNode, null, this.originalSource);
-    this.nodes.push(newNode);
+    this.recordNode(newNode);
     const parentId = this.nodeStack[this.nodeStack.length - 1];
     if (parentId) {
       this.edges.push({ source: parentId, target: newNode.id, kind: 'contains' });
@@ -3513,6 +3524,19 @@ export class TreeSitterExtractor {
     return ns?.id ?? null;
   }
 
+  private recordNode(node: Node): void {
+    this.nodes.push(node);
+    this.nodesById.set(node.id, node);
+    if (node.kind === 'namespace') {
+      this.namespaceNodes.push(node);
+    } else if (
+      (node.kind === 'struct' || node.kind === 'class' || node.kind === 'enum' || node.kind === 'trait') &&
+      !this.typeOwnerByName.has(node.name)
+    ) {
+      this.typeOwnerByName.set(node.name, node);
+    }
+  }
+
   /**
    * Build qualified name from node stack
    */
@@ -3524,7 +3548,8 @@ export class TreeSitterExtractor {
     // type definition such as `class Outer::Inner`, whose simple node name is
     // only `Inner`.
     for (let i = this.nodeStack.length - 1; i >= 0; i--) {
-      const node = this.nodes.find((n) => n.id === this.nodeStack[i]);
+      const id = this.nodeStack[i];
+      const node = id ? this.nodesById.get(id) : undefined;
       if (node && node.kind !== 'file') {
         if (node.kind === 'namespace' && this.cppBraceNamespacePrefix !== null) {
           return this.cppBraceNamespacePrefix.length > 0
@@ -3548,14 +3573,15 @@ export class TreeSitterExtractor {
     if (sourceLine !== undefined) {
       // The text-recovery pass runs after the traversal stack was unwound.
       // Use the narrowest already-extracted namespace containing this site.
-      for (const candidate of this.nodes) {
-        if (candidate.kind === 'namespace' && candidate.startLine <= sourceLine
+      for (const candidate of this.namespaceNodes) {
+        if (candidate.startLine <= sourceLine
           && candidate.endLine >= sourceLine
           && (!namespace || candidate.endLine - candidate.startLine <= namespace.endLine - namespace.startLine)) namespace = candidate;
       }
     }
     for (let i = this.nodeStack.length - 1; i >= 0; i--) {
-      const scope = this.nodes.find(n => n.id === this.nodeStack[i]);
+      const id = this.nodeStack[i];
+      const scope = id ? this.nodesById.get(id) : undefined;
       if (scope?.kind !== 'namespace') continue;
       namespace ??= scope;
       break;
@@ -3631,7 +3657,8 @@ export class TreeSitterExtractor {
       const originalLine = this.originalSource.slice(this.originalLineStart(node.startPosition.row + 1),
         this.originalLineStart(node.startPosition.row + 2) || undefined).trimStart();
       if (originalLine.startsWith(name) && /^\s*\(/.test(originalLine.slice(name.length))) {
-        const owner = this.nodes.find(n => n.id === this.nodeStack.at(-1));
+        const ownerId = this.nodeStack.at(-1);
+        const owner = ownerId ? this.nodesById.get(ownerId) : undefined;
         if (!owner || !['class', 'struct'].includes(owner.kind) || owner.name.replace(/<.*$/, '') !== name) return true;
       }
     }
@@ -3666,7 +3693,7 @@ export class TreeSitterExtractor {
     if (this.nodeStack.length === 0) return false;
     const parentId = this.nodeStack[this.nodeStack.length - 1];
     if (!parentId) return false;
-    const parentNode = this.nodes.find((n) => n.id === parentId);
+    const parentNode = this.nodesById.get(parentId);
     if (!parentNode) return false;
     return (
       parentNode.kind === 'class' ||
@@ -3686,7 +3713,7 @@ export class TreeSitterExtractor {
   private isInsideFunctionNode(): boolean {
     if (this.nodeStack.length === 0) return false;
     return this.nodeStack.some((id) => {
-      const node = this.nodes.find((n) => n.id === id);
+      const node = this.nodesById.get(id);
       return node?.kind === 'function' || node?.kind === 'method';
     });
   }
@@ -4269,9 +4296,8 @@ export class TreeSitterExtractor {
     let name = extractName(node, this.source, this.extractor);
     if (this.language === 'cpp') {
       name = cppCallableDeclaratorName(node, this.source) ?? name;
-      const enclosingNode = this.nodeStack.length > 0
-        ? this.nodes.find(candidate => candidate.id === this.nodeStack[this.nodeStack.length - 1])
-        : undefined;
+      const enclosingId = this.nodeStack[this.nodeStack.length - 1];
+      const enclosingNode = enclosingId ? this.nodesById.get(enclosingId) : undefined;
       name = normalizeCppCallableName(
         name,
         receiverType ?? enclosingNode?.name,
@@ -4314,12 +4340,11 @@ export class TreeSitterExtractor {
     // For methods with a receiver type but no class-like parent on the stack
     // (e.g., Rust impl blocks), add a contains edge from the owning struct/trait
     if (receiverType && !this.isInsideClassLikeNode()) {
-      const ownerNode = this.nodes.find(
-        (n) =>
-          n.name === receiverType &&
-          n.filePath === this.filePath &&
-          (n.kind === 'struct' || n.kind === 'class' || n.kind === 'enum' || n.kind === 'trait')
-      );
+      const ownerCandidate = this.typeOwnerByName.get(receiverType);
+      const ownerNode =
+        ownerCandidate && ownerCandidate.filePath === this.filePath
+          ? ownerCandidate
+          : undefined;
       if (ownerNode) {
         this.edges.push({
           source: ownerNode.id,

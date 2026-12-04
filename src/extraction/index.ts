@@ -31,7 +31,7 @@ import { validatePathWithinRoot, normalizePath, canonicalFilePath, clearCanonica
 import ignore, { Ignore } from 'ignore';
 import { detectFrameworks } from '../resolution/frameworks';
 import type { ResolutionContext } from '../resolution/types';
-import { ParseWorkerPool, resolveParsePoolSize } from './parse-pool';
+import { ParseWorkerPool, computeParseTimeoutBudget, resolveParsePoolSize } from './parse-pool';
 import { orderedParallelMap, type WeightedInput, type OrderedPipelineMetrics } from './ordered-pipeline';
 import { estimateExtractionBytes, resolveParseBufferBudget } from './extraction-size';
 import { memoryBudgetBytes } from '../resolution/memory-budget';
@@ -128,19 +128,6 @@ function formatExtractionTimings(timings: ExtractionTimings): string {
  * back to the default 10s).
  */
 const PARSE_TIMEOUT_MS = resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS);
-
-/**
- * A worker is only killed once a parse has gone this many × its budget with no
- * result. The base timer firing is NOT proof the parse is still running: after
- * a long synchronous main-thread stretch (the SQLite store on slow disks,
- * issue #1231) Node runs the timers phase before the poll phase, so the
- * expired timer fires BEFORE an already-delivered `parse-result` is processed.
- * Killing at the base timeout therefore produced false timeouts on parses that
- * finished instantly (even 0-byte files). Instead the base timer only marks
- * the job late; a result that arrives before this backstop is accepted, and
- * only a worker that stays silent the whole window is treated as hung.
- */
-const HARD_KILL_MULTIPLIER = 3;
 
 function resolveParseTimeoutMs(envVal: string | undefined): number {
   if (envVal !== undefined && envVal !== '') {
@@ -290,13 +277,6 @@ function resurrectReferenceFromEdge(
     language: edge.sourceLanguage,
   };
 }
-
-/**
- * Absolute upper bound for parse timeout (ms). The per-file timeout scales with
- * file size (base 10s + 10s per 100KB), but is clamped at this ceiling so a
- * single pathological 50MB file can't stall indexing for hours.
- */
-const PARSE_TIMEOUT_MAX_MS = 180_000;
 
 /**
  * Files above this size (bytes) log a warning. The preemptive size-based skip
@@ -2035,11 +2015,8 @@ export class ExtractionOrchestrator {
       const id = nextId++;
       workerParseCount++;
 
-      // Scale timeout for large files: base 10s + 10s per 100KB, capped at 3 min
-      const timeoutMs = Math.min(
-        PARSE_TIMEOUT_MS + Math.floor(content.length / 100_000) * 10_000,
-        PARSE_TIMEOUT_MAX_MS,
-      );
+      const budget = computeParseTimeoutBudget(PARSE_TIMEOUT_MS, content.length);
+      const { timeoutMs, graceMs, hardKillMs } = budget;
 
       return new Promise<ExtractionResult>((resolve, reject) => {
         const entry = { resolve, reject, timer: null as unknown as ReturnType<typeof setTimeout>, timerExpired: false, budgetMs: timeoutMs, filePath, hardKillTimer: undefined as ReturnType<typeof setTimeout> | undefined };
@@ -2052,17 +2029,16 @@ export class ExtractionOrchestrator {
         // and arm the hard-kill backstop for a worker that's genuinely hung.
         const timer = setTimeout(() => {
           if (!pendingParses.has(id)) return;
-          const graceMs = timeoutMs * (HARD_KILL_MULTIPLIER - 1);
           log(`TIMEOUT: ${filePath} exceeded ${timeoutMs}ms with no result — waiting up to ${graceMs}ms more for a late result before killing the worker`);
           entry.timerExpired = true;
           entry.hardKillTimer = setTimeout(() => {
             if (!pendingParses.has(id)) return;
-            log(`TIMEOUT: ${filePath} got no result after ${timeoutMs * HARD_KILL_MULTIPLIER}ms — killing worker`);
+            log(`TIMEOUT: ${filePath} got no result after ${hardKillMs}ms — killing worker`);
             pendingParses.delete(id);
             // Reject FIRST — worker.terminate() can hang if WASM is stuck
             parseWorker = null;
             workerParseCount = 0;
-            reject(new Error(`Parse timed out after ${timeoutMs * HARD_KILL_MULTIPLIER}ms`));
+            reject(new Error(`Parse timed out after ${hardKillMs}ms`));
             // Fire-and-forget: kill the stuck worker in the background
             worker.terminate().catch(() => {});
           }, graceMs);
@@ -2406,6 +2382,9 @@ export class ExtractionOrchestrator {
             .split('\n')
             .map(line => /^\s*\/\//.test(line) ? '' : line)
             .join('\n');
+          if (stripped === fullContent) {
+            continue;
+          }
 
           let result: ExtractionResult;
           try {
