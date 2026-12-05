@@ -7,6 +7,9 @@ import type { MacroContribution } from './macro-scan';
 import { checkRustMacroArtifact, RUST_MACRO_TARGETS } from './rust-macro-artifact';
 
 const MAX_LINE = 32 * 1024 * 1024;
+export const MAX_RUST_MACRO_REQUEST_BYTES = 8 * 1024 * 1024;
+export const MAX_RUST_MACRO_BATCH_BYTES = 4 * 1024 * 1024;
+export const MAX_RUST_MACRO_BATCH_FILES = 50_000;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 export interface NativeMacroRow {
   protocol: number; path: string; status: 'ok' | 'fallback'; reason: string;
@@ -54,14 +57,60 @@ export function decodeNativeMacroRow(raw: unknown, expectedPath: string): Native
   return row;
 }
 
-/** One process per context; bounded NDJSON records and stdout backpressure. */
-export async function* streamRustMacros(root: string, files: string[]): AsyncGenerator<NativeMacroRow> {
-  const binary = rustMacroBinaryPath();
-  if (!fs.existsSync(binary)) throw new Error('binary-missing');
-  const requestedWorkers = Number(process.env.CODEGRAPH_RUST_MACROS_WORKERS);
-  const workers = Number.isInteger(requestedWorkers) && requestedWorkers >= 1 && requestedWorkers <= 8 ? requestedWorkers : 4;
-  const request = JSON.stringify({ protocol: 1, root: path.resolve(root), paths: files, workers });
-  if (Buffer.byteLength(request) > 8 * 1024 * 1024 || files.length > 250_000) throw new Error('request-limit');
+/**
+ * Split a large path list into helper-sized batches so repos with 100k+ C/C++
+ * files (e.g. Chromium) do not trip the helper's 8 MiB stdin request cap and
+ * fall back to JS file reads. Small/medium repos stay in a single batch.
+ */
+export function splitRustMacroBatches(
+  root: string,
+  files: string[],
+  workers: number,
+  maxBatchBytes = MAX_RUST_MACRO_BATCH_BYTES,
+  maxBatchFiles = MAX_RUST_MACRO_BATCH_FILES,
+): string[][] {
+  if (files.length === 0) return [];
+  const resolvedRoot = path.resolve(root);
+  const headerBytes = Buffer.byteLength(
+    JSON.stringify({ protocol: 1, root: resolvedRoot, paths: [], workers }),
+  );
+  if (headerBytes >= MAX_RUST_MACRO_REQUEST_BYTES) throw new Error('request-limit');
+
+  const byteBudget = Math.min(maxBatchBytes, MAX_RUST_MACRO_REQUEST_BYTES);
+  const fileBudget = Math.min(maxBatchFiles, 250_000);
+  const batches: string[][] = [];
+  let current: string[] = [];
+  let currentBytes = headerBytes;
+
+  for (const file of files) {
+    // `+ 1` accounts for the separating comma (conservative for the first element).
+    const itemBytes = Buffer.byteLength(JSON.stringify(file)) + 1;
+    if (headerBytes + itemBytes > MAX_RUST_MACRO_REQUEST_BYTES) {
+      throw new Error('request-limit');
+    }
+    if (
+      current.length > 0 &&
+      (current.length >= fileBudget || currentBytes + itemBytes > byteBudget)
+    ) {
+      batches.push(current);
+      current = [];
+      currentBytes = headerBytes;
+    }
+    current.push(file);
+    currentBytes += itemBytes;
+  }
+  if (current.length > 0) batches.push(current);
+  return batches;
+}
+
+async function* streamRustMacroBatch(
+  binary: string,
+  resolvedRoot: string,
+  files: string[],
+  workers: number,
+): AsyncGenerator<NativeMacroRow> {
+  const request = JSON.stringify({ protocol: 1, root: resolvedRoot, paths: files, workers });
+  if (Buffer.byteLength(request) > MAX_RUST_MACRO_REQUEST_BYTES || files.length > 250_000) throw new Error('request-limit');
   const child = spawn(binary, [], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   let failure: Error | undefined;
   const stop = (reason: string): void => { failure ??= new Error(reason); child.kill(); };
@@ -108,5 +157,18 @@ export async function* streamRustMacros(root: string, files: string[]): AsyncGen
     clearTimeout(timer);
     child.kill();
     await exited;
+  }
+}
+
+/** One process per bounded batch; bounded NDJSON records and stdout backpressure. */
+export async function* streamRustMacros(root: string, files: string[]): AsyncGenerator<NativeMacroRow> {
+  const binary = rustMacroBinaryPath();
+  if (!fs.existsSync(binary)) throw new Error('binary-missing');
+  const requestedWorkers = Number(process.env.CODEGRAPH_RUST_MACROS_WORKERS);
+  const workers = Number.isInteger(requestedWorkers) && requestedWorkers >= 1 && requestedWorkers <= 8 ? requestedWorkers : 4;
+  const resolvedRoot = path.resolve(root);
+  const batches = splitRustMacroBatches(resolvedRoot, files, workers);
+  for (const batch of batches) {
+    yield* streamRustMacroBatch(binary, resolvedRoot, batch, workers);
   }
 }

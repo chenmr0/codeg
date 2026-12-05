@@ -7342,6 +7342,19 @@ export class TreeSitterExtractor {
    * (most non-decorator-using languages), the function is a no-op.
    */
   private extractDecoratorsFor(declNode: SyntaxNode, decoratedId: string): void {
+    // C/C++/ObjC/Go/Lua have no `@Decorator`/`@Annotation` AST nodes checked
+    // below; skip immediately to avoid unnecessary WASM child/sibling crossings
+    // across millions of C-family declarations.
+    if (
+      this.language === 'c' ||
+      this.language === 'cpp' ||
+      this.language === 'objc' ||
+      this.language === 'go' ||
+      this.language === 'lua'
+    ) {
+      return;
+    }
+
     const consider = (n: SyntaxNode | null): void => {
       if (!n) return;
       // `marker_annotation` is Java's grammar for arg-less annotations
@@ -7414,37 +7427,24 @@ export class TreeSitterExtractor {
 
     // 2. Decorators that are PRECEDING siblings of the declaration
     //    inside the parent's children (TypeScript class style).
-    //    Walk BACKWARDS from the declaration and stop at the first
-    //    non-decorator sibling — without that stop, decorators
-    //    belonging to an EARLIER unrelated declaration leak in
-    //    (e.g. `@A class Foo {} @B class Bar {}` would otherwise
-    //    attribute @A to Bar).
-    //
-    //    Note on identity: tree-sitter web bindings return fresh JS
-    //    wrapper objects from `parent`/`namedChild` navigation, so
-    //    `sibling === declNode` is unreliable — `startIndex` does
-    //    the matching instead.
-    const parent = declNode.parent;
-    if (parent) {
-      const declStart = declNode.startIndex;
-      let declIdx = -1;
-      for (let i = 0; i < parent.namedChildCount; i++) {
-        const sibling = parent.namedChild(i);
-        if (sibling && sibling.startIndex === declStart) {
-          declIdx = i;
-          break;
-        }
+    //    Walk BACKWARDS via `previousNamedSibling` (O(1) per step instead of
+    //    scanning `parent.namedChild(i)` from 0, which is O(i) per call in
+    //    web-tree-sitter and O(M^3) across large containers/ERROR blocks) and
+    //    stop at the first non-decorator sibling — without that stop,
+    //    decorators belonging to an EARLIER unrelated declaration leak in
+    //    (e.g. `@A class Foo {} @B class Bar {}` would otherwise attribute @A
+    //    to Bar).
+    let sibling = declNode.previousNamedSibling;
+    while (sibling) {
+      if (
+        sibling.type !== 'decorator' &&
+        sibling.type !== 'annotation' &&
+        sibling.type !== 'marker_annotation'
+      ) {
+        break; // non-decorator separator → stop consuming
       }
-      if (declIdx > 0) {
-        for (let j = declIdx - 1; j >= 0; j--) {
-          const sibling = parent.namedChild(j);
-          if (!sibling) continue;
-          if (sibling.type !== 'decorator' && sibling.type !== 'annotation' && sibling.type !== 'marker_annotation') {
-            break; // non-decorator separator → stop consuming
-          }
-          consider(sibling);
-        }
-      }
+      consider(sibling);
+      sibling = sibling.previousNamedSibling;
     }
   }
 

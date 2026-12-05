@@ -5,7 +5,12 @@ import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { streamRustMacros } from '../src/extraction/rust-macros';
+import {
+  MAX_RUST_MACRO_BATCH_BYTES,
+  MAX_RUST_MACRO_BATCH_FILES,
+  splitRustMacroBatches,
+  streamRustMacros,
+} from '../src/extraction/rust-macros';
 import { buildMacroContext } from '../src/extraction/macro-scan';
 vi.mock('child_process', () => ({ spawn: vi.fn() }));
 
@@ -64,5 +69,65 @@ describe('bounded macro transport failure recovery', () => {
     const context = await buildMacroContext(root, ['a.h']);
     expect(context.metrics.mode).toBe('fallback'); expect([...context.names]).toEqual(['REAL']);
     expect(context.definitions.map(d => d.name)).toEqual(['REAL']);
+  });
+
+  it('splits large path lists into bounded helper batches without hitting request-limit', () => {
+    const small = ['a.h', 'b.h', 'c.h'];
+    expect(splitRustMacroBatches(root, small, 4)).toEqual([small]);
+
+    // Exceeds byte budget (simulate 150k long Chromium-like paths -> >9 MiB JSON)
+    const many = Array.from(
+      { length: 150_000 },
+      (_, i) => `third_party/blink/renderer/modules/feature_${i}/long_header_name_${i}.h`,
+    );
+    const batches = splitRustMacroBatches(root, many, 4);
+    expect(batches.length).toBeGreaterThan(1);
+    expect(batches.flat()).toEqual(many);
+    for (const batch of batches) {
+      expect(batch.length).toBeLessThanOrEqual(MAX_RUST_MACRO_BATCH_FILES);
+      const payload = JSON.stringify({ protocol: 1, root: path.resolve(root), paths: batch, workers: 4 });
+      expect(Buffer.byteLength(payload)).toBeLessThanOrEqual(MAX_RUST_MACRO_BATCH_BYTES);
+    }
+  });
+
+  it('streams rows in exact order across multiple helper batches', async () => {
+    const files = Array.from({ length: MAX_RUST_MACRO_BATCH_FILES + 2 }, (_, i) => `f${i}.h`);
+    const spawnedBatches: string[][] = [];
+    vi.mocked(spawn).mockImplementation(() => {
+      const child = new EventEmitter();
+      const input = new PassThrough();
+      const out = new PassThrough();
+      const chunks: Buffer[] = [];
+      let closed = false;
+      const done = (code: number) => {
+        if (closed) return;
+        closed = true;
+        out.end();
+        queueMicrotask(() => child.emit('close', code));
+      };
+      input.on('data', (chunk: Buffer) => chunks.push(chunk));
+      input.on('finish', () => {
+        const req = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { paths: string[] };
+        spawnedBatches.push(req.paths);
+        for (const p of req.paths) {
+          out.write(JSON.stringify({
+            protocol: 1, path: p, status: 'ok', reason: 'none', bytes: 1, readMs: 0, scanMs: 0,
+            contribution: { names: [], bodyless: [], definitions: [] },
+          }) + '\n');
+        }
+        done(0);
+      });
+      return Object.assign(child, {
+        stdin: input, stdout: out, stderr: new PassThrough(),
+        kill: () => { done(1); return true; },
+      }) as ReturnType<typeof spawn>;
+    });
+
+    const received: string[] = [];
+    for await (const r of streamRustMacros(root, files)) received.push(r.path);
+    expect(spawnedBatches).toHaveLength(2);
+    expect(spawnedBatches[0]!).toHaveLength(MAX_RUST_MACRO_BATCH_FILES);
+    expect(spawnedBatches[1]!).toHaveLength(2);
+    expect(received).toEqual(files);
   });
 });

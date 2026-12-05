@@ -9,7 +9,7 @@ import { extractFromSource } from '../src/extraction/tree-sitter';
 describe('C/C++ large header & vmlinux.h regressions', () => {
   beforeAll(async () => {
     await initGrammars();
-    await loadGrammarsForLanguages(['c', 'cpp']);
+    await loadGrammarsForLanguages(['c', 'cpp', 'typescript']);
   });
 
   describe('.h C vs C++ disambiguation for kernel/C identifiers', () => {
@@ -139,6 +139,35 @@ describe('C/C++ large header & vmlinux.h regressions', () => {
       expect(byName.get('priv_0')?.visibility).toBe('private');
       expect(byName.get(`priv_${perSection - 1}`)?.visibility).toBe('private');
       expect(elapsedMs).toBeLessThan(10_000);
+    });
+
+    it('extracts many functions under a large C ERROR container and decorated TS classes in linear time', () => {
+      // Simulates php-upb.h where an unclosed/damaged construct leaves thousands
+      // of C inline functions inside one ERROR parent.
+      const cLines = ['int broken_prefix('];
+      for (let i = 0; i < 1_500; i++) {
+        cLines.push(`static inline int upb_fn_${i}(int x) { return x + ${i}; }`);
+      }
+      const cStart = performance.now();
+      const cResult = extractFromSource('php-upb.h', cLines.join('\n'), 'c');
+      const cElapsedMs = performance.now() - cStart;
+      expect(cResult.nodes.length).toBeGreaterThanOrEqual(1_500);
+      expect(cElapsedMs).toBeLessThan(5_000);
+
+      // Large TypeScript file with sibling decorators: O(1) previousNamedSibling
+      // walk must remain fast and preserve exact decorator attribution.
+      const tsLines = ['function Dec(t: any) { return t; }'];
+      for (let i = 0; i < 600; i++) {
+        tsLines.push(`@Dec\nclass Cls_${i} { m_${i}() { return ${i}; } }`);
+      }
+      const tsStart = performance.now();
+      const tsResult = extractFromSource('many-decorated.ts', tsLines.join('\n'), 'typescript');
+      const tsElapsedMs = performance.now() - tsStart;
+      const decorates = tsResult.unresolvedReferences.filter(
+        (r) => r.referenceKind === 'decorates' && r.referenceName === 'Dec'
+      );
+      expect(decorates).toHaveLength(600);
+      expect(tsElapsedMs).toBeLessThan(5_000);
     });
   });
 });
