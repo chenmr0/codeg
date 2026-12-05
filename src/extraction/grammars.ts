@@ -10,6 +10,7 @@ import * as path from 'path';
 import * as fsp from 'fs/promises';
 import { Parser, Language as WasmLanguage } from 'web-tree-sitter';
 import { Language } from '../types';
+import { headerCondition } from './c-header-condition';
 import { getLanguageScope, isLanguageEnabled, type LanguageScope } from './language-scope';
 
 export type GrammarLanguage = Exclude<Language, 'svelte' | 'vue' | 'liquid' | 'razor' | 'yaml' | 'twig' | 'xml' | 'properties' | 'unknown'>;
@@ -335,18 +336,50 @@ export function detectLanguage(filePath: string, source?: string): Language {
 
   // .h files could be C, C++, or Objective-C — check source content
   if (lang === 'c' && ext === '.h' && source) {
-    // Mask once: a C header that matches neither heuristic should not pay for
-    // two complete lexical scans now that detection covers the whole file.
-    const code = maskCStyleCommentsAndLiterals(source);
-    if (looksLikeCpp(code)) return 'cpp';
+    // Directives use spliced tokens. Raw strings still end at the delimiter
+    // in the physical source, so the lexer needs both spellings.
+    const code = maskCSource(source.replace(HEADER_LINE_SPLICE, ''), source);
+    const view = cppHeaderView(code);
+    if (looksLikeCpp(view)) return 'cpp';
     if (looksLikeObjc(code)) return 'objc';
     // Declaration-only C++ headers (#3397) — checked after Objective-C,
     // whose `NSArray<NSString *> *` generics and block parameter lists share
     // its shapes.
-    if (findCppDeclarationSyntax(source) !== null) return 'cpp';
+    if (findCppDeclarationSyntax(view.code) !== null) return 'cpp';
   }
 
   return lang;
+}
+
+const HEADER_LINE_SPLICE = /\\[ \t]*\r?\n/g;
+const RAW_DELIMITER_OPEN = /([^\s()\\]{0,16})\(/y;
+
+function rawStringEnd(source: string, quote: number): number {
+  RAW_DELIMITER_OPEN.lastIndex = quote + 1;
+  const open = RAW_DELIMITER_OPEN.exec(source);
+  if (!open) return -1;
+  const terminator = ')' + open[1] + '"';
+  const close = source.indexOf(terminator, RAW_DELIMITER_OPEN.lastIndex);
+  return close === -1 ? -1 : close + terminator.length;
+}
+
+/** Raw delimiters and contents keep their physical spelling. Match them there,
+ * then resume the logical scan after the real terminator. Both cursors advance. */
+function rawStringEndAfterSplicing(physical: string): (quote: number) => number {
+  const splices = physical.matchAll(HEADER_LINE_SPLICE);
+  let next = splices.next().value;
+  let removed = 0;
+  function consumeSplice(): void {
+    removed += next![0].length;
+    next = splices.next().value;
+  }
+  return quote => {
+    while (next && next.index - removed <= quote) consumeSplice();
+    const end = rawStringEnd(physical, quote + removed);
+    if (end < 0) return -1;
+    while (next && next.index < end) consumeSplice();
+    return end - removed;
+  };
 }
 
 /**
@@ -371,13 +404,26 @@ export function detectLanguage(filePath: string, source?: string): Language {
  * offsets are required.
  */
 export function maskCStyleCommentsAndLiterals(source: string): string {
+  return maskCSource(source);
+}
+
+function maskCSource(source: string, physicalHeader?: string): string {
+  const forHeader = physicalHeader !== undefined;
+  const splicedRawEnd = forHeader && physicalHeader.length !== source.length && source.includes('R"')
+    ? rawStringEndAfterSplicing(physicalHeader) : undefined;
   let out = '';
   let codeStart = 0;
   let i = 0;
 
-  const appendMasked = (start: number, end: number): void => {
+  const appendMasked = (start: number, end: number, literal = false): void => {
     out += source.slice(codeStart, start);
-    out += source.slice(start, end).replace(/[^\r\n]/g, ' ');
+    if (forHeader) {
+      // A comment contributes one space, including any embedded newlines. A
+      // literal remains one opaque operand when evaluating a directive.
+      out += literal ? '""' : ' ';
+    } else {
+      out += source.slice(start, end).replace(/[^\r\n]/g, ' ');
+    }
     codeStart = end;
   };
 
@@ -401,21 +447,17 @@ export function maskCStyleCommentsAndLiterals(source: string): string {
       continue;
     }
 
-    // C++ raw string: R"delimiter(contents)delimiter". Prefixes such as u8R
-    // are harmless because the scanner reaches R after copying `u8` as code.
+    // An encoding prefix can itself span a continuation before the opening quote.
     if (c === 'R' && next === '"') {
-      const openParen = source.indexOf('(', i + 2);
-      if (openParen !== -1 && openParen - (i + 2) <= 16) {
-        const delimiter = source.slice(i + 2, openParen);
-        if (!/[\s\\()]/.test(delimiter)) {
-          const terminator = `)${delimiter}"`;
-          const close = source.indexOf(terminator, openParen + 1);
-          if (close !== -1) {
-            const end = close + terminator.length;
-            appendMasked(i, end);
-            i = end;
-            continue;
-          }
+      let prefix = i;
+      if (i >= 2 && source.startsWith('u8', i - 2)) prefix -= 2;
+      else if (i > 0 && 'uUL'.includes(source[i - 1]!)) prefix--;
+      if (!isIdentContinueBefore(source, prefix)) {
+        const end = splicedRawEnd ? splicedRawEnd(i + 1) : rawStringEnd(source, i + 1);
+        if (end !== -1) {
+          appendMasked(forHeader ? prefix : i, end, true);
+          i = end;
+          continue;
         }
       }
     }
@@ -439,7 +481,7 @@ export function maskCStyleCommentsAndLiterals(source: string): string {
         end++;
         if (q === quote) break;
       }
-      appendMasked(i, end);
+      appendMasked(i, end, true);
       i = end;
       continue;
     }
@@ -451,17 +493,723 @@ export function maskCStyleCommentsAndLiterals(source: string): string {
   return out;
 }
 
-/**
- * Heuristic: does a .h file contain C++ constructs?
- * Scans the complete file after masking comments and literals. A large macro
- * data table before the first namespace/class must not select the C grammar.
- */
-function looksLikeCpp(code: string): boolean {
+const CPP_UNICODE_IDENT_STICKY = /[\p{ID_Start}_$][\p{ID_Continue}$]*/uy;
+const UNICODE_IDENT_CONT_RE = /[\p{ID_Continue}$]/u;
+const CPP_OTHER_RE =
+  /\btemplate\s*<|\b(?:public|private|protected)\s*:|\bvirtual\b|\busing\s+(?:namespace\b|\w+\s*=|\w+::)|\b(?:constexpr|consteval|constinit|noexcept|decltype|nullptr)\b|\benum\s+(?:class|struct)\s+\w+|\b(?:static_cast|reinterpret_cast|const_cast|dynamic_cast)\s*<|\bstd::/;
+
+function isAsciiIdentContinue(code: number): boolean {
   return (
-    /(?<!\b(?:struct|union|enum)\s+)\bnamespace(?:\s*\{|\s+(?:\[\[[^\]]*\]\]\s*)?[A-Za-z_]\w*(?:\s*::\s*(?:inline\s+)?[A-Za-z_]\w*)*\s*[{=])/.test(code) ||
-    /(?<!\b(?:struct|union)\s+)\bclass\s+\w+(?:\s+final)?\s*[:{;]/.test(code) ||
-    /\btemplate\s*<|\b(?:public|private|protected)\s*:|\bvirtual\b|\busing\s+(?:namespace\b|\w+\s*=|\w+::)|\b(?:constexpr|consteval|constinit|noexcept|decltype|nullptr)\b|\benum\s+(?:class|struct)\s+\w+|\b(?:static_cast|reinterpret_cast|const_cast|dynamic_cast)\s*<|\bstd::/.test(code)
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 95 || // _
+    code === 36 // $
   );
+}
+
+function isIdentContinueAt(src: string, idx: number): boolean {
+  if (idx < 0 || idx >= src.length) return false;
+  const code = src.charCodeAt(idx);
+  if (code < 128) return isAsciiIdentContinue(code);
+  const cp = src.codePointAt(idx);
+  if (cp === undefined) return false;
+  return UNICODE_IDENT_CONT_RE.test(String.fromCodePoint(cp));
+}
+
+function isIdentContinueBefore(src: string, idx: number): boolean {
+  if (idx <= 0) return false;
+  const prev = src.charCodeAt(idx - 1);
+  if (prev < 128) return isAsciiIdentContinue(prev);
+  // Handle surrogate pair when scanning backwards across non-ASCII code points.
+  const start =
+    prev >= 0xdc00 && prev <= 0xdfff && idx >= 2 ? idx - 2 : idx - 1;
+  const cp = src.codePointAt(start);
+  if (cp === undefined) return false;
+  return UNICODE_IDENT_CONT_RE.test(String.fromCodePoint(cp));
+}
+
+function skipWs(src: string, pos: number): number {
+  while (pos < src.length) {
+    const c = src.charCodeAt(pos);
+    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11) {
+      pos++;
+    } else {
+      break;
+    }
+  }
+  return pos;
+}
+
+function skipBalancedDelim(
+  src: string,
+  openPos: number,
+  openCh: string,
+  closeCh: string,
+): number {
+  if (src[openPos] !== openCh) return -1;
+  let depth = 0;
+  for (let i = openPos; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === openCh) depth++;
+    else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+function matchUnicodeIdent(src: string, pos: number): number {
+  CPP_UNICODE_IDENT_STICKY.lastIndex = pos;
+  const match = CPP_UNICODE_IDENT_STICKY.exec(src);
+  return match ? pos + match[0].length : -1;
+}
+
+/**
+ * Skip zero or more C++ / GNU / MSVC declaration attributes starting at `pos`:
+ * `[[...]]`, `__attribute__((...))` / `__attribute((...))`, `__declspec(...)`.
+ * Uses balanced delimiter scanning so arbitrary macro call nesting inside
+ * attribute arguments (e.g. `visibility(STR(default))`) is handled in linear time.
+ */
+function skipCppDeclAttrs(
+  src: string,
+  pos: number,
+  requireBoundaryForKeywordAttr: boolean,
+): { end: number; count: number } {
+  let cursor = pos;
+  let count = 0;
+  while (cursor < src.length) {
+    const next = skipWs(src, cursor);
+    if (next >= src.length) break;
+
+    if (src[next] === '[' && src[next + 1] === '[') {
+      const closed = skipBalancedDelim(src, next, '[', ']');
+      if (closed === -1) break;
+      cursor = closed;
+      count++;
+      continue;
+    }
+
+    const canStartKeywordAttr =
+      !requireBoundaryForKeywordAttr ||
+      next > cursor ||
+      count > 0 ||
+      !isIdentContinueBefore(src, next);
+
+    if (canStartKeywordAttr && src.startsWith('__attribute', next)) {
+      let afterKw = next + '__attribute'.length;
+      if (src.startsWith('__', afterKw)) afterKw += 2;
+      if (!isIdentContinueAt(src, afterKw)) {
+        const open1 = skipWs(src, afterKw);
+        if (src[open1] === '(') {
+          const open2 = skipWs(src, open1 + 1);
+          if (src[open2] === '(') {
+            const closed = skipBalancedDelim(src, open1, '(', ')');
+            if (closed !== -1) {
+              cursor = closed;
+              count++;
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    if (canStartKeywordAttr && src.startsWith('__declspec', next)) {
+      const afterKw = next + '__declspec'.length;
+      if (!isIdentContinueAt(src, afterKw)) {
+        const open = skipWs(src, afterKw);
+        if (src[open] === '(') {
+          const closed = skipBalancedDelim(src, open, '(', ')');
+          if (closed !== -1) {
+            cursor = closed;
+            count++;
+            continue;
+          }
+        }
+      }
+    }
+
+    break;
+  }
+  return { end: cursor, count };
+}
+
+function isPrecededByTagKeyword(
+  src: string,
+  pos: number,
+  allowEnum: boolean,
+): boolean {
+  // Walk back over the full whitespace run (which includes masked comments of
+  // arbitrary length) and inspect the immediately preceding identifier token.
+  let end = pos;
+  while (end > 0) {
+    const c = src.charCodeAt(end - 1);
+    if (c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11) {
+      end--;
+    } else {
+      break;
+    }
+  }
+  if (end === pos || end === 0) return false;
+  let start = end;
+  while (start > 0 && isIdentContinueBefore(src, start)) {
+    const prev = src.charCodeAt(start - 1);
+    start -= prev >= 0xdc00 && prev <= 0xdfff && start >= 2 ? 2 : 1;
+  }
+  const word = src.slice(start, end);
+  return word === 'struct' || word === 'union' || (allowEnum && word === 'enum');
+}
+
+const C_TYPE_SPECIFIER_KEYWORDS = new Set([
+  'void', 'char', 'short', 'int', 'long', 'float', 'double',
+  'signed', 'unsigned', '_Bool', 'bool', '_Complex', '_Imaginary',
+  '__int8', '__int16', '__int32', '__int64', '__int128',
+  '__int128_t', '__uint128_t',
+  '_Float16', '_Float32', '_Float64', '_Float128',
+  '__float80', '__float128',
+  '_Decimal32', '_Decimal64', '_Decimal128',
+  'wchar_t', 'char8_t', 'char16_t', 'char32_t',
+  '__auto_type', '_BitInt',
+  'typeof', 'typeof_unqual', '__typeof', '__typeof__',
+]);
+
+const C_TYPE_SPECIFIER_WITH_PARENS = new Set([
+  'typeof', 'typeof_unqual', '__typeof', '__typeof__', '_BitInt',
+]);
+
+const C_DECL_QUALIFIERS = new Set([
+  'const', 'volatile', 'restrict', '__restrict', '__restrict__',
+  '_Atomic', '_Alignas', 'alignas',
+  'inline', '__inline', '__inline__', 'extern', 'static',
+  'register', 'auto', '__extension__', '__signed', '__signed__',
+]);
+
+const C_DECLARATOR_MODIFIERS = new Set([
+  'const', 'volatile', 'restrict', '__restrict', '__restrict__',
+  '_Atomic', '__cdecl', '__stdcall', '__fastcall', '__vectorcall',
+  '__thiscall', '__ptr32', '__ptr64', '__unaligned', '_Nonnull', '_Nullable',
+]);
+
+type TypedefToken =
+  | { kind: 'ident'; text: string }
+  | { kind: 'star' }
+  | { kind: 'comma' }
+  | { kind: 'paren'; innerStart: number; innerEnd: number }
+  | { kind: 'bracket' }
+  | { kind: 'brace' }
+  | { kind: 'other' };
+
+function tokenizeTypedefRange(
+  code: string,
+  start: number,
+  end: number,
+): TypedefToken[] {
+  const tokens: TypedefToken[] = [];
+  let i = start;
+  while (i < end) {
+    i = skipWs(code, i);
+    if (i >= end) break;
+
+    const attrs = skipCppDeclAttrs(code, i, false);
+    if (attrs.count > 0 && attrs.end <= end) {
+      i = attrs.end;
+      continue;
+    }
+
+    const ch = code[i]!;
+    if (ch === ';') break;
+    if (ch === ',') {
+      tokens.push({ kind: 'comma' });
+      i++;
+      continue;
+    }
+    if (ch === '*') {
+      tokens.push({ kind: 'star' });
+      i++;
+      continue;
+    }
+    if (ch === '{') {
+      const closed = skipBalancedDelim(code, i, '{', '}');
+      if (closed === -1 || closed > end) break;
+      tokens.push({ kind: 'brace' });
+      i = closed;
+      continue;
+    }
+    if (ch === '[') {
+      const closed = skipBalancedDelim(code, i, '[', ']');
+      if (closed === -1 || closed > end) break;
+      tokens.push({ kind: 'bracket' });
+      i = closed;
+      continue;
+    }
+    if (ch === '(') {
+      const closed = skipBalancedDelim(code, i, '(', ')');
+      if (closed === -1 || closed > end) break;
+      tokens.push({ kind: 'paren', innerStart: i + 1, innerEnd: closed - 1 });
+      i = closed;
+      continue;
+    }
+
+    const identEnd = matchUnicodeIdent(code, i);
+    if (identEnd !== -1 && identEnd <= end) {
+      tokens.push({ kind: 'ident', text: code.slice(i, identEnd) });
+      i = identEnd;
+      continue;
+    }
+
+    tokens.push({ kind: 'other' });
+    i++;
+  }
+  return tokens;
+}
+
+function extractDeclaratorNameFromTokens(
+  code: string,
+  tokens: TypedefToken[],
+  startIndex: number,
+): string | null {
+  let i = startIndex;
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    if (tok.kind === 'star') {
+      i++;
+      continue;
+    }
+    if (tok.kind === 'ident' && C_DECLARATOR_MODIFIERS.has(tok.text)) {
+      i++;
+      continue;
+    }
+    break;
+  }
+  if (i >= tokens.length) return null;
+  const first = tokens[i]!;
+  if (first.kind === 'ident') {
+    // Everything following the declared identifier (`(void)`, `[4]`, trailing
+    // macro annotations such as `LABEL(class)`) is suffix/annotation, never
+    // the declarator's own name.
+    return first.text;
+  }
+  if (first.kind === 'paren') {
+    // Parenthesized declarators such as `(*class)(void)` or `(class)`.
+    const inner = tokenizeTypedefRange(code, first.innerStart, first.innerEnd);
+    return extractDeclaratorNameFromTokens(code, inner, 0);
+  }
+  return null;
+}
+
+/**
+ * Extract the declared alias names from a single C `typedef ... ;` statement
+ * spanning `[afterTypedef, semiPos)`.
+ */
+function extractCTypedefNames(
+  code: string,
+  afterTypedef: number,
+  semiPos: number,
+): string[] {
+  const allTokens = tokenizeTypedefRange(code, afterTypedef, semiPos);
+  if (allTokens.length === 0) return [];
+
+  // Split top-level declarators on commas.
+  const groups: TypedefToken[][] = [[]];
+  for (const tok of allTokens) {
+    if (tok.kind === 'comma') {
+      groups.push([]);
+    } else {
+      groups[groups.length - 1]!.push(tok);
+    }
+  }
+
+  const firstGroup = groups[0]!;
+  let i = 0;
+  let hasTypeSpecifier = false;
+
+  // Consume declaration specifiers from the first declarator group.
+  while (i < firstGroup.length) {
+    const tok = firstGroup[i]!;
+    if (tok.kind === 'ident' && C_DECL_QUALIFIERS.has(tok.text)) {
+      i++;
+      if (tok.text === '_Atomic' && firstGroup[i]?.kind === 'paren') {
+        // C11 `_Atomic(type-name)` is a type specifier, not a parenthesized declarator.
+        hasTypeSpecifier = true;
+        i++;
+      } else if (
+        (tok.text === '_Alignas' || tok.text === 'alignas') &&
+        firstGroup[i]?.kind === 'paren'
+      ) {
+        i++;
+      }
+      continue;
+    }
+    if (tok.kind === 'ident' && C_TYPE_SPECIFIER_KEYWORDS.has(tok.text)) {
+      hasTypeSpecifier = true;
+      i++;
+      if (
+        C_TYPE_SPECIFIER_WITH_PARENS.has(tok.text) &&
+        firstGroup[i]?.kind === 'paren'
+      ) {
+        i++;
+      }
+      continue;
+    }
+    if (
+      tok.kind === 'ident' &&
+      (tok.text === 'struct' || tok.text === 'union' || tok.text === 'enum')
+    ) {
+      hasTypeSpecifier = true;
+      i++;
+      if (
+        firstGroup[i]?.kind === 'ident' &&
+        (firstGroup[i + 1]?.kind === 'brace' || i + 1 < firstGroup.length)
+      ) {
+        i++;
+      }
+      if (firstGroup[i]?.kind === 'brace') i++;
+      continue;
+    }
+    // C++ elaborated class typedef: `typedef [const] class Foo Bar;`
+    if (
+      tok.kind === 'ident' &&
+      tok.text === 'class' &&
+      !hasTypeSpecifier &&
+      firstGroup[i + 1]?.kind === 'ident'
+    ) {
+      hasTypeSpecifier = true;
+      i += 2;
+      if (firstGroup[i]?.kind === 'brace') i++;
+      continue;
+    }
+    // User-defined type name (e.g. `typedef size_t class;`) — at most one when
+    // no built-in/tag type specifier was seen yet, and only if another token
+    // remains to serve as the declarator.
+    if (tok.kind === 'ident' && !hasTypeSpecifier && i + 1 < firstGroup.length) {
+      hasTypeSpecifier = true;
+      i++;
+      continue;
+    }
+    break;
+  }
+
+  if (!hasTypeSpecifier) return [];
+
+  const names: string[] = [];
+  const firstName = extractDeclaratorNameFromTokens(code, firstGroup, i);
+  if (firstName) names.push(firstName);
+  for (let g = 1; g < groups.length; g++) {
+    const name = extractDeclaratorNameFromTokens(code, groups[g]!, 0);
+    if (name) names.push(name);
+  }
+  return names;
+}
+
+const CLASS_TYPEDEF = 1;
+const NAMESPACE_TYPEDEF = 2;
+
+interface HeaderDirective {
+  end: number;
+  kind: 'if' | 'alternate' | 'endif';
+  cActive: boolean;
+}
+
+interface ConditionalFrame {
+  parentC: boolean;
+  parentCpp: boolean;
+  remainingC: boolean;
+  remainingCpp: boolean;
+}
+
+interface HeaderTypedef {
+  at: number;
+  mask: number;
+  until: number;
+}
+
+interface AliasScope {
+  classEnd: number;
+  namespaceEnd: number;
+}
+
+const NO_HEADER_ALIASES: AliasScope = { classEnd: 0, namespaceEnd: 0 };
+
+interface CppHeaderView {
+  code: string;
+  aliases: Array<AliasScope & { at: number }>;
+}
+
+// Only detection uses this view. Replacing an entire logical line preserves
+// offsets for the typedef cursor and the line boundary for the regex heuristics.
+function blankHeaderRange(code: string, start: number, end: number): string {
+  if (start === end) return '';
+  return code[end - 1] === '\n'
+    ? ' '.repeat(end - start - 1) + '\n' : ' '.repeat(end - start);
+}
+
+function readHeaderDirectives(code: string, collectTypedefs: boolean) {
+  const directives: HeaderDirective[] = [];
+  const declarations: string[] = [];
+  const cppParts: string[] = [];
+  const stack: ConditionalFrame[] = [];
+  let copiedC = 0;
+  let copiedCpp = 0;
+  let c = true;
+  let cpp = true;
+  const line = /^[ \t\v\f\r]*#[ \t\v\f\r]*([a-zA-Z_]\w*)?/gm;
+  let match: RegExpExecArray | null;
+  while ((match = line.exec(code)) !== null) {
+    const args = line.lastIndex;
+    const newline = code.indexOf('\n', args);
+    const end = newline < 0 ? code.length : newline + 1;
+    line.lastIndex = end;
+    if (collectTypedefs) {
+      declarations.push(c ? code.slice(copiedC, match.index) : blankHeaderRange(code, copiedC, match.index),
+        blankHeaderRange(code, match.index, end));
+      copiedC = end;
+    }
+
+    const keyword = match[1];
+    let condition: readonly [boolean | undefined, boolean | undefined];
+    if (keyword === 'if' || keyword === 'elif') {
+      condition = headerCondition(code.slice(args, end));
+    } else if (keyword === 'ifdef' || keyword === 'ifndef' || keyword === 'elifdef' || keyword === 'elifndef') {
+      const negated = keyword.endsWith('ndef');
+      condition = code.slice(args, end).trim() === '__cplusplus' ? [negated, !negated] : [undefined, undefined];
+    } else if (keyword === 'else' || keyword === 'endif') {
+      condition = [true, true];
+    } else {
+      continue;
+    }
+
+    cppParts.push(cpp ? code.slice(copiedCpp, match.index) : blankHeaderRange(code, copiedCpp, match.index),
+      blankHeaderRange(code, match.index, end));
+    copiedCpp = end;
+
+    const [cTest, cppTest] = condition;
+    let kind: HeaderDirective['kind'];
+    if (keyword === 'if' || keyword === 'ifdef' || keyword === 'ifndef') {
+      kind = 'if';
+      stack.push({
+        parentC: c, parentCpp: cpp,
+        remainingC: c && cTest !== true, remainingCpp: cpp && cppTest !== true,
+      });
+      c = c && cTest !== false;
+      cpp = cpp && cppTest !== false;
+    } else {
+      const frame = stack.at(-1);
+      if (!frame) continue;
+      if (keyword === 'endif') {
+        kind = 'endif';
+        stack.pop();
+        c = frame.parentC;
+        cpp = frame.parentCpp;
+      } else {
+        kind = 'alternate';
+        c = frame.remainingC && cTest !== false;
+        cpp = frame.remainingCpp && cppTest !== false;
+        if (cTest === true) frame.remainingC = false;
+        if (cppTest === true) frame.remainingCpp = false;
+      }
+    }
+    directives.push({ end, kind, cActive: c });
+  }
+  if (declarations.length) declarations.push(c ? code.slice(copiedC) : blankHeaderRange(code, copiedC, code.length));
+  if (cppParts.length) cppParts.push(cpp ? code.slice(copiedCpp) : blankHeaderRange(code, copiedCpp, code.length));
+  return {
+    directives,
+    declarations: declarations.length ? declarations.join('') : code,
+    cppCode: cppParts.length ? cppParts.join('') : code,
+  };
+}
+
+/** Scan disjoint typedef statements once; only two names affect language selection. */
+function collectHeaderAliases(code: string): HeaderTypedef[] {
+  const aliases: HeaderTypedef[] = [];
+  let pos = 0;
+  while ((pos = code.indexOf('typedef', pos)) !== -1) {
+    const after = pos + 'typedef'.length;
+    if (isIdentContinueBefore(code, pos) || isIdentContinueAt(code, after)) {
+      pos = after;
+      continue;
+    }
+    let end = after;
+    while (end < code.length && code[end] !== ';') {
+      if (code[end] === '{') {
+        const close = skipBalancedDelim(code, end, '{', '}');
+        if (close < 0) return aliases;
+        end = close;
+      } else {
+        end++;
+      }
+    }
+    if (end === code.length) break;
+    if (/class|namespace/.test(code.slice(after, end))) {
+      const names = extractCTypedefNames(code, after, end);
+      const mask = (names.includes('class') ? CLASS_TYPEDEF : 0)
+        | (names.includes('namespace') ? NAMESPACE_TYPEDEF : 0);
+      if (mask) aliases.push({ at: end + 1, mask, until: code.length });
+    }
+    pos = end + 1;
+  }
+  return aliases;
+}
+
+/** Restrict aliases to proven brace scopes. Some generated headers spell a
+ * single closing brace in multiple #if arms. A brace that crosses an arm
+ * boundary cannot prove where an alias expires for every C configuration. */
+function limitAliasScopes(code: string, directives: HeaderDirective[], aliases: HeaderTypedef[]): void {
+  if (!code.includes('}')) return;
+  interface BraceScope { outer?: BraceScope; aliases: HeaderTypedef[] }
+  let scope: BraceScope | undefined;
+  const branches: Array<{ entry?: BraceScope; balanced: boolean }> = [];
+  let alias = 0;
+  let directive = 0;
+  for (let i = 0; i <= code.length; i++) {
+    const next = directives[directive];
+    if (next?.end === i) {
+      directive++;
+      if (next.kind === 'if') {
+        branches.push({ entry: scope, balanced: true });
+      } else {
+        const branch = branches[branches.length - 1]!;
+        if (scope !== branch.entry) branch.balanced = false;
+        if (next.kind === 'alternate') {
+          scope = branch.entry;
+        } else {
+          branches.pop();
+          if (!branch.balanced) scope = undefined;
+        }
+      }
+    }
+    if (code[i] === '{') {
+      scope = { outer: scope, aliases: [] };
+    } else if (code[i] === '}' && scope) {
+      const branch = branches.at(-1);
+      if (branch && scope === branch.entry) {
+        branch.balanced = false;
+        scope = undefined;
+      } else {
+        for (const local of scope.aliases) local.until = i;
+        scope = scope.outer;
+      }
+    } else if (aliases[alias]?.at === i + 1) {
+      scope?.aliases.push(aliases[alias]!);
+      alias++;
+    }
+  }
+}
+
+function mergeAliasScopes(a: AliasScope, b: AliasScope): AliasScope {
+  return { classEnd: Math.max(a.classEnd, b.classEnd), namespaceEnd: Math.max(a.namespaceEnd, b.namespaceEnd) };
+}
+
+/**
+ * Merge typedefs and conditional directives in source order. Siblings start
+ * with the same incoming typedefs. At #endif, any typedef in a reachable C
+ * branch can be visible afterwards. C++-only code sees none of these aliases.
+ */
+function cppHeaderView(code: string): CppHeaderView {
+  const needsAliases = code.includes('typedef') && /class|namespace/.test(code);
+  const { directives, declarations, cppCode } = readHeaderDirectives(code, needsAliases);
+  const definitions = needsAliases ? collectHeaderAliases(declarations) : [];
+  const aliases: CppHeaderView['aliases'] = [];
+  if (!definitions.length) return { code: cppCode, aliases };
+  limitAliasScopes(declarations, directives, definitions);
+  const stack: Array<{ entry: AliasScope; exits: AliasScope }> = [];
+  let nextAlias = 0;
+  let current = NO_HEADER_ALIASES;
+  let visible = NO_HEADER_ALIASES;
+  let cActive = true;
+
+  function record(at: number): void {
+    const next = cActive ? current : NO_HEADER_ALIASES;
+    if (next.classEnd !== visible.classEnd || next.namespaceEnd !== visible.namespaceEnd) {
+      aliases.push({ at, ...next });
+      visible = next;
+    }
+  }
+
+  function consumeAliases(end: number): void {
+    while (nextAlias < definitions.length && definitions[nextAlias]!.at <= end) {
+      const alias = definitions[nextAlias++]!;
+      current = mergeAliasScopes(current, {
+        classEnd: alias.mask & CLASS_TYPEDEF ? alias.until : 0,
+        namespaceEnd: alias.mask & NAMESPACE_TYPEDEF ? alias.until : 0,
+      });
+      record(alias.at);
+    }
+  }
+
+  for (const directive of directives) {
+    consumeAliases(directive.end);
+    if (directive.kind === 'if') {
+      stack.push({ entry: current, exits: current });
+    } else {
+      const frame = stack[stack.length - 1]!;
+      if (cActive) frame.exits = mergeAliasScopes(frame.exits, current);
+      if (directive.kind === 'endif') {
+        current = frame.exits;
+        stack.pop();
+      } else {
+        current = frame.entry;
+      }
+    }
+    cActive = directive.cActive;
+    record(directive.end);
+  }
+  consumeAliases(code.length);
+  return { code: cppCode, aliases };
+}
+
+function hasNamespaceDeclarator(code: string, afterName: number, aliasMask: number): boolean {
+  let cur = afterName;
+  while (true) {
+    const separator = skipWs(code, cur);
+    if (!code.startsWith('::', separator)) break;
+    let next = skipWs(code, separator + 2);
+    if (code.startsWith('inline', next) && !isIdentContinueAt(code, next + 6)) {
+      next = skipWs(code, next + 6);
+    }
+    cur = matchUnicodeIdent(code, next);
+    if (cur < 0) return false;
+  }
+  const end = skipWs(code, skipCppDeclAttrs(code, cur, true).end);
+  if (code[end] === '{') return true;
+  if (code[end] !== '=' || (aliasMask & NAMESPACE_TYPEDEF)) return false;
+  const rhs = skipWs(code, end + 1);
+  return code.startsWith('::', rhs) || matchUnicodeIdent(code, rhs) !== -1;
+}
+
+function looksLikeCpp({ code, aliases }: CppHeaderView): boolean {
+  if (CPP_OTHER_RE.test(code)) return true;
+  let nextAlias = 0;
+  let visible = NO_HEADER_ALIASES;
+  for (const match of code.matchAll(/class|namespace/g)) {
+    const pos = match.index!;
+    const after = pos + match[0].length;
+    const namespace = match[0] === 'namespace';
+    if (isIdentContinueBefore(code, pos) || isIdentContinueAt(code, after)
+      || isPrecededByTagKeyword(code, pos, namespace)) continue;
+
+    while (nextAlias < aliases.length && aliases[nextAlias]!.at <= pos) {
+      visible = aliases[nextAlias++]!;
+    }
+    const mask = (pos < visible.classEnd ? CLASS_TYPEDEF : 0) | (pos < visible.namespaceEnd ? NAMESPACE_TYPEDEF : 0);
+    const leading = skipCppDeclAttrs(code, after, true);
+    const name = skipWs(code, leading.end);
+    if (namespace && code[name] === '{') return true;
+    if (!leading.count && name === after) continue;
+    const endName = matchUnicodeIdent(code, name);
+    if (endName < 0) continue;
+    if (namespace) {
+      if (hasNamespaceDeclarator(code, endName, mask)) return true;
+    } else {
+      const end = skipWs(code, skipCppDeclAttrs(code, endName, true).end);
+      const final = code.startsWith('final', end) && !isIdentContinueAt(code, end + 5);
+      const term = code[final ? skipWs(code, end + 5) : end];
+      if (term === '{' || ((term === ';' || term === ':') && (final || !(mask & CLASS_TYPEDEF)))) return true;
+    }
+  }
+  return false;
 }
 
 const C_NOISE_RE = /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"(?:[^"\\\n]|\\(?:\r\n|[\s\S]))*"|'(?:[^'\\\n]|\\(?:\r\n|[\s\S]))*'/g;

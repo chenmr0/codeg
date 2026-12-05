@@ -31,7 +31,7 @@ import { validatePathWithinRoot, normalizePath, canonicalFilePath, clearCanonica
 import ignore, { Ignore } from 'ignore';
 import { detectFrameworks } from '../resolution/frameworks';
 import type { ResolutionContext } from '../resolution/types';
-import { ParseWorkerPool, computeParseTimeoutBudget, resolveParsePoolSize } from './parse-pool';
+import { ParseWorkerPool, computeParseTimeoutBudget, resolveParsePoolSize, resolveParseTimeoutMs } from './parse-pool';
 import { orderedParallelMap, type WeightedInput, type OrderedPipelineMetrics } from './ordered-pipeline';
 import { estimateExtractionBytes, resolveParseBufferBudget } from './extraction-size';
 import { memoryBudgetBytes } from '../resolution/memory-budget';
@@ -128,14 +128,6 @@ function formatExtractionTimings(timings: ExtractionTimings): string {
  * back to the default 10s).
  */
 const PARSE_TIMEOUT_MS = resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEOUT_MS);
-
-function resolveParseTimeoutMs(envVal: string | undefined): number {
-  if (envVal !== undefined && envVal !== '') {
-    const n = Number(envVal);
-    if (Number.isFinite(n) && n > 0) return Math.floor(n);
-  }
-  return 10_000;
-}
 
 /**
  * Number of files to parse before recycling the worker thread.

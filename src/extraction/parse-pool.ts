@@ -34,6 +34,8 @@ const DEFAULT_TIMEOUT_MS = 10_000;
 const MAX_TIMEOUT_MS = 60_000;
 const HARD_KILL_MULTIPLIER = 3;
 const MAX_GRACE_MS = 30_000;
+// Node.js timers clamp delays above 2^31 - 1 ms to 1 ms (TimeoutOverflowWarning).
+export const MAX_PARSE_TIMER_MS = 2_147_483_647;
 const MAX_CONCURRENT_SPAWN = 2;
 const CRASH_BUDGET = 100;
 
@@ -47,8 +49,9 @@ export interface ParseTimeoutBudget {
  * Compute soft timeout and hard-kill grace window for a file parse.
  *
  * The soft timeout scales with file size (base + 10s per 100KB, capped at
- * MAX_TIMEOUT_MS unless baseTimeoutMs itself is larger). The grace window
- * absorbs main-thread SQLite stalls without turning large-file timeouts into
+ * MAX_TIMEOUT_MS unless baseTimeoutMs itself is larger, and never exceeding
+ * Node's 32-bit timer ceiling MAX_PARSE_TIMER_MS). The grace window absorbs
+ * main-thread SQLite stalls without turning large-file timeouts into
  * multi-minute stalls: normal 10s budgets retain the 20s grace (30s hard kill),
  * while larger budgets cap grace at MAX_GRACE_MS (30s).
  */
@@ -56,15 +59,24 @@ export function computeParseTimeoutBudget(
   baseTimeoutMs: number,
   contentLength: number,
 ): ParseTimeoutBudget {
+  const safeBaseMs = Math.min(
+    Math.max(
+      1,
+      Math.floor(Number.isFinite(baseTimeoutMs) ? baseTimeoutMs : DEFAULT_TIMEOUT_MS),
+    ),
+    MAX_PARSE_TIMER_MS,
+  );
   const scaledTimeoutMs =
-    baseTimeoutMs + Math.floor(contentLength / 100_000) * 10_000;
+    safeBaseMs + Math.floor(Math.max(0, contentLength) / 100_000) * 10_000;
   const timeoutMs = Math.min(
     scaledTimeoutMs,
-    Math.max(baseTimeoutMs, MAX_TIMEOUT_MS),
+    Math.max(safeBaseMs, MAX_TIMEOUT_MS),
+    MAX_PARSE_TIMER_MS,
   );
   const graceMs = Math.min(
     timeoutMs * (HARD_KILL_MULTIPLIER - 1),
     MAX_GRACE_MS,
+    MAX_PARSE_TIMER_MS,
   );
   return {
     timeoutMs,
@@ -76,7 +88,9 @@ export function computeParseTimeoutBudget(
 export function resolveParseTimeoutMs(value: string | undefined): number {
   if (value !== undefined && value !== '') {
     const parsed = Number(value);
-    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.min(Math.floor(parsed), MAX_PARSE_TIMER_MS);
+    }
   }
   return DEFAULT_TIMEOUT_MS;
 }

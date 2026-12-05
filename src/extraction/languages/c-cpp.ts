@@ -1738,7 +1738,8 @@ function isCppDeclaratorConst(declaration: SyntaxNode, declarator: SyntaxNode): 
   let current: SyntaxNode | null = declarator;
 
   while (current) {
-    if (current.type === 'init_declarator' || current.type === 'parenthesized_declarator') {
+    if (current.type === 'init_declarator' || current.type === 'parenthesized_declarator'
+        || current.type === 'attributed_declarator') {
       current = getChildByField(current, 'declarator') ?? current.namedChild(0);
       continue;
     }
@@ -1907,27 +1908,130 @@ function visitNsChildren(ctx: ExtractorContext, parent: SyntaxNode): void {
 const CPP_PREPROC_CONTAINERS = new Set([
   'preproc_if',
   'preproc_ifdef',
+  'preproc_ifndef',
   'preproc_else',
   'preproc_elif',
   'preproc_elifdef',
+  'preproc_elifndef',
+]);
+
+const CPP_PREPROC_ALTERNATIVES = new Set([
+  'preproc_else',
+  'preproc_elif',
+  'preproc_elifdef',
+  'preproc_elifndef',
 ]);
 
 type CppVisibility = 'public' | 'private' | 'protected';
-type AccessSpecifierEntry = { startIndex: number; visibility: CppVisibility };
+// Exact 4-bit power-set lattice over possible exit visibilities of a C++
+// preprocessor conditional block:
+// - VIS_UNCHANGED: at least one path exits without an explicit access specifier
+// - VIS_PUBLIC / VIS_PRIVATE / VIS_PROTECTED: at least one path exits in that state
+const VIS_UNCHANGED = 1 << 0;
+const VIS_PUBLIC = 1 << 1;
+const VIS_PRIVATE = 1 << 2;
+const VIS_PROTECTED = 1 << 3;
 
-// Cache access specifiers per (tree, containerId). Keying on SyntaxNode directly
-// fails because web-tree-sitter creates a fresh wrapper object on every `.parent`
-// call, whereas `tree` identity and numeric `id` are stable for the parse tree.
+// Cumulative 4-bit state-transformer entry inside a single container:
+// Applying `entry.mask` to an incoming visibility mask `state` yields:
+//   (entry.mask & ~VIS_UNCHANGED) | ((entry.mask & VIS_UNCHANGED) ? state : 0)
+type AccessSpecifierEntry = {
+  startIndex: number;
+  mask: number;
+};
+
+// Cache access specifiers and conditional exit masks per (tree, nodeId).
+// Keying on SyntaxNode directly fails because web-tree-sitter creates a fresh
+// wrapper object on every `.parent` call, whereas `tree` identity and numeric
+// `id` are stable for the parse tree.
 const cppAccessSpecifiersByTree = new WeakMap<
   Tree,
   Map<number, AccessSpecifierEntry[]>
 >();
+const cppPreprocVisMaskByTree = new WeakMap<Tree, Map<number, number>>();
 
 function parseCppAccessSpecifier(text: string): CppVisibility | undefined {
   if (text.includes('public')) return 'public';
   if (text.includes('private')) return 'private';
   if (text.includes('protected')) return 'protected';
   return undefined;
+}
+
+function visibilityToBit(vis: CppVisibility): number {
+  if (vis === 'public') return VIS_PUBLIC;
+  if (vis === 'private') return VIS_PRIVATE;
+  return VIS_PROTECTED;
+}
+
+function singletonMaskToVisibility(mask: number): CppVisibility | undefined {
+  if (mask === VIS_PUBLIC) return 'public';
+  if (mask === VIS_PRIVATE) return 'private';
+  if (mask === VIS_PROTECTED) return 'protected';
+  return undefined;
+}
+
+const CPP_PREPROC_BRANCH_HEADS = new Set([
+  'preproc_if',
+  'preproc_ifdef',
+  'preproc_ifndef',
+]);
+
+function evalPreprocVisMask(preprocHead: SyntaxNode): number {
+  let byNodeId = cppPreprocVisMaskByTree.get(preprocHead.tree);
+  if (!byNodeId) {
+    byNodeId = new Map<number, number>();
+    cppPreprocVisMaskByTree.set(preprocHead.tree, byNodeId);
+  }
+  const cached = byNodeId.get(preprocHead.id);
+  if (cached !== undefined) return cached;
+
+  let hasElse = false;
+  let combinedMask = 0;
+  let branch: SyntaxNode | null = preprocHead;
+
+  while (branch) {
+    if (branch.type === 'preproc_else') hasElse = true;
+    let branchMask = VIS_UNCHANGED;
+    let nextBranch: SyntaxNode | null = null;
+
+    for (let i = 0; i < branch.namedChildCount; i++) {
+      const child = branch.namedChild(i);
+      if (!child) continue;
+      if (CPP_PREPROC_ALTERNATIVES.has(child.type)) {
+        nextBranch = child;
+        continue;
+      }
+      if (child.type === 'access_specifier') {
+        const vis = parseCppAccessSpecifier(child.text);
+        if (vis) branchMask = visibilityToBit(vis);
+      } else if (CPP_PREPROC_BRANCH_HEADS.has(child.type)) {
+        const nestedMask = evalPreprocVisMask(child);
+        // Sequential composition: explicit exit states from the nested block
+        // always arise; prior `branchMask` states survive ONLY if the nested
+        // block has an unchanged path.
+        branchMask =
+          (nestedMask & ~VIS_UNCHANGED) |
+          (nestedMask & VIS_UNCHANGED ? branchMask : 0);
+      }
+    }
+
+    combinedMask |= branchMask;
+    branch = nextBranch;
+  }
+
+  if (!hasElse) {
+    combinedMask |= VIS_UNCHANGED;
+  }
+
+  byNodeId.set(preprocHead.id, combinedMask);
+  return combinedMask;
+}
+
+function composeVisMask(incomingMask: number, transformerMask: number): number {
+  return (
+    (transformerMask & ~VIS_UNCHANGED) |
+    (transformerMask & VIS_UNCHANGED ? incomingMask : 0)
+  );
 }
 
 function getCppContainerAccessSpecifiers(
@@ -1942,22 +2046,37 @@ function getCppContainerAccessSpecifiers(
   if (cached) return cached;
 
   const entries: AccessSpecifierEntry[] = [];
+  let cumMask = VIS_UNCHANGED;
   for (let i = 0; i < container.namedChildCount; i++) {
     const child = container.namedChild(i);
-    if (child?.type !== 'access_specifier') continue;
-    const visibility = parseCppAccessSpecifier(child.text);
-    if (visibility) {
-      entries.push({ startIndex: child.startIndex, visibility });
+    if (!child) continue;
+    if (child.type === 'access_specifier') {
+      const visibility = parseCppAccessSpecifier(child.text);
+      if (visibility) {
+        cumMask = visibilityToBit(visibility);
+        entries.push({ startIndex: child.startIndex, mask: cumMask });
+      }
+    } else if (CPP_PREPROC_BRANCH_HEADS.has(child.type)) {
+      const blockMask = evalPreprocVisMask(child);
+      if (blockMask === VIS_UNCHANGED) {
+        // No branch inside this conditional contains an access specifier.
+        continue;
+      }
+      cumMask = composeVisMask(cumMask, blockMask);
+      entries.push({
+        startIndex: Math.max(child.startIndex, child.endIndex - 1),
+        mask: cumMask,
+      });
     }
   }
   byNodeId.set(container.id, entries);
   return entries;
 }
 
-function findPrecedingCppVisibility(
+function findPrecedingCppVisibilityEntry(
   entries: AccessSpecifierEntry[],
   startIndex: number,
-): CppVisibility | undefined {
+): AccessSpecifierEntry | undefined {
   if (entries.length === 0) return undefined;
   let lo = 0;
   let hi = entries.length - 1;
@@ -1971,7 +2090,7 @@ function findPrecedingCppVisibility(
       hi = mid - 1;
     }
   }
-  return best >= 0 ? entries[best]!.visibility : undefined;
+  return best >= 0 ? entries[best] : undefined;
 }
 
 function cppGetVisibility(node: SyntaxNode): CppVisibility | undefined {
@@ -1988,32 +2107,53 @@ function cppGetVisibility(node: SyntaxNode): CppVisibility | undefined {
   if (!parent) return undefined;
 
   if (parent.type === 'field_declaration_list') {
-    return findPrecedingCppVisibility(
+    const entry = findPrecedingCppVisibilityEntry(
       getCppContainerAccessSpecifiers(parent),
       memberNode.startIndex,
     );
+    return entry ? singletonMaskToVisibility(entry.mask) : undefined;
   }
 
   if (!CPP_PREPROC_CONTAINERS.has(parent.type)) return undefined;
-  const preprocChain: SyntaxNode[] = [];
+  const activeBlocks: SyntaxNode[] = [];
+  let prev: SyntaxNode = memberNode;
   let ancestor: SyntaxNode | null = parent;
   while (ancestor && CPP_PREPROC_CONTAINERS.has(ancestor.type)) {
-    preprocChain.push(ancestor);
+    // In tree-sitter-cpp, `#elif` / `#else` branches are nested inside the
+    // preceding `#if` / `#elif` node. Skipping any ancestor entered from an
+    // alternative branch prevents access specifiers in mutually exclusive
+    // branches from leaking across `#if` / `#elif` / `#else`.
+    if (!CPP_PREPROC_ALTERNATIVES.has(prev.type)) {
+      activeBlocks.push(ancestor);
+    }
+    prev = ancestor;
     ancestor = ancestor.parent;
   }
   if (ancestor?.type !== 'field_declaration_list') return undefined;
 
-  for (const block of preprocChain) {
-    const local = findPrecedingCppVisibility(
-      getCppContainerAccessSpecifiers(block),
-      memberNode.startIndex,
-    );
-    if (local) return local;
-  }
-  return findPrecedingCppVisibility(
+  // Compose cumulative visibility transformers from outermost container
+  // (`field_declaration_list`) down through each active enclosing conditional
+  // block so inner optional specifiers repeating the already-known outer
+  // visibility preserve it, while conflicting or partial changes become
+  // ambiguous (`undefined`).
+  let state = VIS_UNCHANGED;
+  const outerEntry = findPrecedingCppVisibilityEntry(
     getCppContainerAccessSpecifiers(ancestor),
     memberNode.startIndex,
   );
+  if (outerEntry) {
+    state = composeVisMask(state, outerEntry.mask);
+  }
+  for (let i = activeBlocks.length - 1; i >= 0; i--) {
+    const entry = findPrecedingCppVisibilityEntry(
+      getCppContainerAccessSpecifiers(activeBlocks[i]!),
+      memberNode.startIndex,
+    );
+    if (entry) {
+      state = composeVisMask(state, entry.mask);
+    }
+  }
+  return singletonMaskToVisibility(state);
 }
 
 export const cppExtractor: LanguageExtractor = {

@@ -130,4 +130,56 @@ describe('bounded macro transport failure recovery', () => {
     expect(spawnedBatches[1]!).toHaveLength(2);
     expect(received).toEqual(files);
   });
+
+  it('enforces a single shared CODEGRAPH_RUST_MACROS_TIMEOUT_MS deadline across batches', async () => {
+    vi.stubEnv('CODEGRAPH_RUST_MACROS_TIMEOUT_MS', '250');
+    // Trigger 2 batches via MAX_RUST_MACRO_BATCH_BYTES with few paths so mock I/O stays <5ms
+    const pad = 'a'.repeat(1_000);
+    const files = Array.from({ length: 4_500 }, (_, i) => `${pad}_${i}.h`);
+    expect(splitRustMacroBatches(root, files, 4).length).toBeGreaterThanOrEqual(2);
+    let batchIndex = 0;
+    vi.mocked(spawn).mockImplementation(() => {
+      const currentBatch = batchIndex++;
+      const child = new EventEmitter();
+      const input = new PassThrough();
+      const out = new PassThrough();
+      const chunks: Buffer[] = [];
+      let closed = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const done = (code: number) => {
+        if (closed) return;
+        closed = true;
+        if (timer) clearTimeout(timer);
+        out.end();
+        queueMicrotask(() => child.emit('close', code));
+      };
+      input.on('data', (chunk: Buffer) => chunks.push(chunk));
+      input.on('finish', () => {
+        const req = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { paths: string[] };
+        // Each batch individually fits under 250ms, but together (150ms + 180ms = 330ms) they exceed the shared deadline.
+        const delayMs = currentBatch === 0 ? 150 : 180;
+        timer = setTimeout(() => {
+          if (closed) return;
+          for (const p of req.paths) {
+            out.write(JSON.stringify({
+              protocol: 1, path: p, status: 'ok', reason: 'none', bytes: 1, readMs: 0, scanMs: 0,
+              contribution: { names: [], bodyless: [], definitions: [] },
+            }) + '\n');
+          }
+          done(0);
+        }, delayMs);
+      });
+      return Object.assign(child, {
+        stdin: input, stdout: out, stderr: new PassThrough(),
+        kill: () => { done(1); return true; },
+      }) as ReturnType<typeof spawn>;
+    });
+
+    await expect((async () => {
+      const rows = [];
+      for await (const r of streamRustMacros(root, files)) rows.push(r);
+      return rows;
+    })()).rejects.toThrow('timeout');
+    expect(batchIndex).toBeGreaterThanOrEqual(2);
+  });
 });

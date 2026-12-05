@@ -108,6 +108,7 @@ async function* streamRustMacroBatch(
   resolvedRoot: string,
   files: string[],
   workers: number,
+  timeoutMs: number,
 ): AsyncGenerator<NativeMacroRow> {
   const request = JSON.stringify({ protocol: 1, root: resolvedRoot, paths: files, workers });
   if (Buffer.byteLength(request) > MAX_RUST_MACRO_REQUEST_BYTES || files.length > 250_000) throw new Error('request-limit');
@@ -121,9 +122,7 @@ async function* streamRustMacroBatch(
     if (code !== 0) failure ??= new Error('process-failed');
     resolve();
   }));
-  const configured = Number(process.env.CODEGRAPH_RUST_MACROS_TIMEOUT_MS);
-  const timeoutMs = Number.isFinite(configured) && configured >= 100 && configured <= 120_000 ? configured : 60_000;
-  const timer = setTimeout(() => stop('timeout'), timeoutMs);
+  const timer = setTimeout(() => stop('timeout'), Math.max(1, timeoutMs));
   child.stdin.end(request);
   let parts: Buffer[] = [], size = 0, index = 0;
   try {
@@ -168,7 +167,12 @@ export async function* streamRustMacros(root: string, files: string[]): AsyncGen
   const workers = Number.isInteger(requestedWorkers) && requestedWorkers >= 1 && requestedWorkers <= 8 ? requestedWorkers : 4;
   const resolvedRoot = path.resolve(root);
   const batches = splitRustMacroBatches(resolvedRoot, files, workers);
+  const configured = Number(process.env.CODEGRAPH_RUST_MACROS_TIMEOUT_MS);
+  const totalTimeoutMs = Number.isFinite(configured) && configured >= 100 && configured <= 120_000 ? configured : 60_000;
+  const deadlineMs = Date.now() + totalTimeoutMs;
   for (const batch of batches) {
-    yield* streamRustMacroBatch(binary, resolvedRoot, batch, workers);
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) throw new Error('timeout');
+    yield* streamRustMacroBatch(binary, resolvedRoot, batch, workers, remainingMs);
   }
 }

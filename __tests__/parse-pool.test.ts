@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  MAX_PARSE_TIMER_MS,
   ParseWorkerPool,
   computeParseTimeoutBudget,
   resolveParsePoolSize,
+  resolveParseTimeoutMs,
   type ParsePoolWorker,
   type ParseTask,
 } from '../src/extraction/parse-pool';
@@ -211,6 +213,30 @@ describe('ParseWorkerPool', () => {
       graceMs: 100,
       hardKillMs: 150,
     });
+    expect(resolveParseTimeoutMs('2147483648')).toBe(MAX_PARSE_TIMER_MS);
+    expect(resolveParseTimeoutMs(String(Number.MAX_SAFE_INTEGER))).toBe(MAX_PARSE_TIMER_MS);
+    expect(computeParseTimeoutBudget(2_147_483_648, 100)).toEqual({
+      timeoutMs: MAX_PARSE_TIMER_MS,
+      graceMs: 30_000,
+      hardKillMs: MAX_PARSE_TIMER_MS + 30_000,
+    });
+  });
+
+  it('clamps oversized parseTimeoutMs so Node timers never overflow to 1ms', async () => {
+    const pool = new ParseWorkerPool({
+      languages: ['typescript'],
+      size: 1,
+      parseTimeoutMs: 2_147_483_648,
+      createWorker: () =>
+        new FakeWorker(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return result(77);
+        }),
+    });
+
+    const parsed = await pool.requestParse(task('slow-but-ok.ts'));
+    expect(parsed.durationMs).toBe(77);
+    await pool.destroy();
   });
 
   it('terminates a hung worker on hard timeout and recovers with a fresh worker', async () => {

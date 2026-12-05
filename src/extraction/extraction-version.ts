@@ -30,4 +30,7 @@
 // C++ overload edges affected by comments in source-spelled macro signatures.
 // v46: Re-resolve ordinary C++ overload calls using the call's argument count.
 // v47: Rebuild stored call edges after retiring ordinary C++ overload refinement.
-export const EXTRACTION_VERSION = 47;
+// v48: Refresh pure-C headers previously misclassified as C++ and C++ member visibility.
+// v49: Re-evaluate guarded .h declarations and C function-type aliases in existing indexes.
+// v50: Refresh headers with raw strings, multiline guards, local typedefs or attributed declarations.
+export const EXTRACTION_VERSION = 50;

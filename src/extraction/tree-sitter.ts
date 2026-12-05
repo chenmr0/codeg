@@ -793,6 +793,7 @@ function cppCallableDeclaratorName(node: SyntaxNode, source: string): string | n
   let declarator = getChildByField(fn, 'declarator') ?? fn.namedChild(0);
   while (declarator && (declarator.type === 'pointer_declarator'
     || declarator.type === 'reference_declarator'
+    || declarator.type === 'attributed_declarator'
     || declarator.type === 'parenthesized_declarator')) {
     declarator = getChildByField(declarator, 'declarator') ?? declarator.namedChild(0);
   }
@@ -939,6 +940,35 @@ function restrictTransformToScopes(
   return parts.join('');
 }
 
+interface NamedDeclarator {
+  name: string;
+  operator: string | null;
+}
+
+interface TypedefNames {
+  aliases: NamedDeclarator[];
+  tag?: SyntaxNode;
+}
+
+/** The constructor nearest the name distinguishes F(void) from (*F)(void). */
+function readCNamedDeclarator(root: SyntaxNode, source: string): NamedDeclarator | undefined {
+  let node: SyntaxNode | null = root;
+  let operator: string | null = null;
+  while (node) {
+    if (node.type === 'identifier' || node.type === 'type_identifier') {
+      return { name: getNodeText(node, source), operator };
+    }
+    if (node.type === 'parenthesized_declarator' || node.type === 'attributed_declarator') {
+      node = getChildByField(node, 'declarator') ?? node.namedChildren.find(child =>
+        child.type === 'identifier' || child.type === 'type_identifier' || child.type.includes('declarator')) ?? null;
+    } else {
+      operator = node.type;
+      node = getChildByField(node, 'declarator');
+    }
+  }
+  return undefined;
+}
+
 /**
  * TreeSitterExtractor - Main extraction class
  */
@@ -949,8 +979,11 @@ export class TreeSitterExtractor {
   private tree: Tree | null = null;
   private nodes: Node[] = [];
   private nodesById: Map<string, Node> = new Map();
+  private lastCreatedNode: Node | undefined = undefined;
   private namespaceNodes: Node[] = [];
   private typeOwnerByName: Map<string, Node> = new Map();
+  // File-scope function typedefs, keyed by their declaring preprocessor arm.
+  private cFunctionTypedefs = new Map<string, Set<number>>();
   private cppEnumEvidence = new CppEnumEvidence();
   private localMacroProof: Map<string, { offset: number; empty: boolean; callable: boolean }> | null = null;
   private localMacroProofEnd = Infinity;
@@ -960,14 +993,15 @@ export class TreeSitterExtractor {
   private timings: ExtractionTimings = {};
   private extractor: LanguageExtractor | null = null;
   private nodeStack: string[] = []; // Stack of parent node IDs
+  private scopeNodeStack: Array<Node | undefined> = []; // Active Node per nodeStack frame
   // A C++ file whose tree has errors is walked in the scopes its braces open
   // (see visitInCppBraceScope): the scan of them, null for every other file,
   // and the class/namespace nodes extracted so far by the braces of their bodies.
   private cppBraceScopes: CppBraceScopes | null = null;
   private cppBraceNamespacePrefix: string[] | null = null;
-  private cppClassScopes = new NestedIntervals<string>();
+  private cppClassScopes = new NestedIntervals<Node>();
   private cppClassScopeIds = new Set<string>();
-  private cppNamespaceScopes = new NestedIntervals<string>();
+  private cppNamespaceScopes = new NestedIntervals<Node>();
   private cppNamespaceScopeIds = new Set<string>();
   private fnRefSpec: FnRefSpec | undefined;
   private fnRefCandidates: Array<FnRefCandidate & { fromNodeId: string }> = [];
@@ -1127,8 +1161,12 @@ export class TreeSitterExtractor {
     try {
       // Reset per-file state
       this.nodesById.clear();
+      this.lastCreatedNode = undefined;
+      this.nodeStack = [];
+      this.scopeNodeStack = [];
       this.namespaceNodes = [];
       this.typeOwnerByName.clear();
+      this.cFunctionTypedefs.clear();
       this.currentLocalNames.clear();
       this.fileMacroNames.clear();
       this.source = this.originalSource;
@@ -1137,9 +1175,9 @@ export class TreeSitterExtractor {
       this.cppRecoveredDeclarations.clear();
       this.cppBraceScopes = null;
       this.cppBraceNamespacePrefix = null;
-      this.cppClassScopes = new NestedIntervals<string>();
+      this.cppClassScopes = new NestedIntervals<Node>();
       this.cppClassScopeIds.clear();
-      this.cppNamespaceScopes = new NestedIntervals<string>();
+      this.cppNamespaceScopes = new NestedIntervals<Node>();
       this.cppNamespaceScopeIds.clear();
       this.fnRefSpec = FN_REF_SPECS[this.language];
       this.fnRefCandidates = [];
@@ -1156,8 +1194,8 @@ export class TreeSitterExtractor {
 
       // Keep C data macros intact in the tree used for symbol extraction.
       let parseOptions: ParseOptions | undefined;
+      const excluded: SourceRange[] = [];
       if (this.language === 'c') {
-        const excluded: SourceRange[] = [];
         this.source = blankDefineBodyComments(this.source, excluded);
         if (excluded.length) parseOptions = { includedRanges: complementParseRanges(this.source, excluded) };
       }
@@ -1249,11 +1287,19 @@ export class TreeSitterExtractor {
             });
           }
 
+          let retryOptions = parseOptions;
+          const prefixGaps = commentedConditionalPrefixGaps(baseSource, rawTree.rootNode);
+          if (prefixGaps.length) {
+            const gaps = excluded.length ? [...excluded, ...prefixGaps].sort((a, b) => a.start - b.start) : prefixGaps;
+            retryOptions = { includedRanges: complementParseRanges(baseSource, gaps) };
+            candidates.push({ parseSource: baseSource, extractionSource: baseSource });
+          }
+
           let bestTree: Tree = rawTree;
           let bestDamage = originalDamage;
           let bestSource = baseSource;
           for (const candidate of candidates) {
-            const candidateTree = parser.parse(candidate.parseSource, undefined, parseOptions) ?? null;
+            const candidateTree = parser.parse(candidate.parseSource, undefined, retryOptions) ?? null;
             if (!candidateTree) continue;
             const candidateDamage = measureParseDamage(
               candidateTree.rootNode,
@@ -1318,7 +1364,7 @@ export class TreeSitterExtractor {
       this.recordNode(fileNode);
 
       // Push file node onto stack so top-level declarations get contains edges
-      this.nodeStack.push(fileNode.id);
+      this.pushScope(fileNode);
 
       // The parser input has proven X-macro definitions blanked so the enum
       // grammar can recover. Recreate those definitions from originalSource as
@@ -1337,7 +1383,7 @@ export class TreeSitterExtractor {
       // qualifiedName carries the FQN — required for cross-file import
       // resolution on JVM languages where filename ≠ class name.
       const packageNodeId = this.extractFilePackage(this.tree.rootNode);
-      if (packageNodeId) this.nodeStack.push(packageNodeId);
+      if (packageNodeId) this.pushScope(packageNodeId);
 
       if (this.language === 'cpp' && this.tree.rootNode.hasError) {
         this.cppBraceScopes =
@@ -1358,8 +1404,8 @@ export class TreeSitterExtractor {
       // qualified definitions whose body delimiter is still unambiguous.
       this.recoverSourceSpelledCppMethodDefinitions();
 
-      if (packageNodeId) this.nodeStack.pop();
-      this.nodeStack.pop();
+      if (packageNodeId) this.popScope();
+      this.popScope();
       this.timings.primaryExtractionMs = performance.now() - primaryExtractionStarted;
 
       this.recoverDeclarationMacroNodes();
@@ -1588,16 +1634,16 @@ export class TreeSitterExtractor {
             if (tree.rootNode.hasError || children.length !== 1 || !fn || !this.extractor!.macroTypes?.includes(fn.type)) {
               skipped(); continue;
             }
-            this.nodeStack.push(file.id);
-            try { this.extractMacro(fn); } finally { this.nodeStack.pop(); }
+            this.pushScope(file);
+            try { this.extractMacro(fn); } finally { this.popScope(); }
             continue;
           }
           if (tree.rootNode.hasError || children.length !== 1 || fn?.type !== 'function_definition'
             || fn.childForFieldName('declarator')?.startIndex !== range.declarator) { skipped(); continue; }
           if (this.nodes.some(n => n.kind === 'function' && n.startLine === fn.startPosition.row + 1
             && n.startColumn === fn.startPosition.column && n.name === extractName(fn, this.source, this.extractor!))) continue;
-          this.nodeStack.push(file.id);
-          try { this.extractFunction(fn); } finally { this.nodeStack.pop(); }
+          this.pushScope(file);
+          try { this.extractFunction(fn); } finally { this.popScope(); }
         } finally { tree.delete(); }
       }
     } finally {
@@ -1652,6 +1698,7 @@ export class TreeSitterExtractor {
       const ranges: SourceRange[] = [];
       this.lexicalDirectiveRanges = [];
       let depth = 0, opening = 0, position = 0, continuation = false, row = 0;
+      const branches: Array<{ entry: number; previousExit?: number }> = [];
       for (const line of maskCStyleCommentsAndLiterals(this.originalSource).split('\n')) {
         const continued = continuation;
         const directive: boolean = continuation || /^[ \t]*#/.test(line);
@@ -1662,7 +1709,29 @@ export class TreeSitterExtractor {
           const previous = this.lexicalDirectiveRanges[this.lexicalDirectiveRanges.length - 1];
           if (continued && previous) { previous.end = end; previous.endPosition = endPosition; }
           else this.lexicalDirectiveRanges.push({start:position, end, row, endPosition});
-          if (depth === 0) ranges.push({start:position, end:position + line.length + 1});
+          if (depth === 0) ranges.push({start:position, end});
+          // Sibling arms start at the same depth. Two alternative function
+          // headers can each open the one brace closed after their #endif.
+          if (!continued) {
+            const keyword = /^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|elifdef|elifndef|else|endif)\b/.exec(line)?.[1];
+            const branch = branches.at(-1);
+            let nextDepth = depth;
+            if (keyword === 'if' || keyword === 'ifdef' || keyword === 'ifndef') {
+              branches.push({ entry: depth });
+            } else if (keyword && branch) {
+              const deepestExit = Math.max(branch.previousExit ?? depth, depth);
+              if (keyword === 'endif') {
+                branches.pop();
+                nextDepth = deepestExit;
+              } else {
+                branch.previousExit = deepestExit;
+                nextDepth = branch.entry;
+              }
+            }
+            if (depth > 0 && nextDepth === 0) ranges.push({ start: opening, end });
+            if (depth === 0 && nextDepth > 0) opening = end;
+            depth = nextDepth;
+          }
         } else {
           for (let i = 0; i < line.length; i++) {
             if (line[i] === '{') { if (depth++ === 0) opening = position + i + 1; }
@@ -2333,7 +2402,7 @@ export class TreeSitterExtractor {
         primaryIdChanges.set(previousId, finalId);
         if (this.nodesById.get(previousId) === node) this.nodesById.delete(previousId);
         node.id = finalId;
-        this.nodesById.set(finalId, node);
+        if (!this.nodesById.has(finalId)) this.nodesById.set(finalId, node);
       }
     }
     for (const edge of this.edges) {
@@ -2395,7 +2464,7 @@ export class TreeSitterExtractor {
       if (this.nodesById.get(previousId) === original) this.nodesById.delete(previousId);
       original.id = node.id;
       existingIds.add(node.id); existingById.set(node.id, original);
-      this.nodesById.set(node.id, original);
+      if (!this.nodesById.has(node.id)) this.nodesById.set(node.id, original);
     }
     if (adoptedIds.size) {
       for (const edge of this.edges) {
@@ -2515,6 +2584,7 @@ export class TreeSitterExtractor {
     const prevNamespaces = this.cppBraceNamespacePrefix;
     this.cppBraceNamespacePrefix = scopes.namespacesAt(at);
     const stack = this.nodeStack;
+    const nodeStack = this.scopeNodeStack;
     let base = stack.length;
     while (
       base > 1 &&
@@ -2523,21 +2593,32 @@ export class TreeSitterExtractor {
     ) {
       base--;
     }
-    let walked: string[] | null = null;
+    let walkedIds: string[] | null = null;
+    let walkedNodes: Array<Node | undefined> | null = null;
     if (base === 1) {
       const namespaces = this.cppNamespaceScopes.at(at);
       const classes = this.cppClassScopes.at(at);
       const desired = [...namespaces, ...classes];
       if (
         desired.length !== stack.length - base ||
-        desired.some((id, i) => stack[base + i] !== id)
+        desired.some(
+          (scopeNode, i) =>
+            stack[base + i] !== scopeNode.id || nodeStack[base + i] !== scopeNode,
+        )
       ) {
-        walked = stack.splice(base);
-        stack.push(...desired);
+        walkedIds = stack.splice(base);
+        walkedNodes = nodeStack.splice(base);
+        for (const scopeNode of desired) {
+          stack.push(scopeNode.id);
+          nodeStack.push(scopeNode);
+        }
       }
     }
     this.dispatchNode(node);
-    if (walked) stack.splice(base, stack.length - base, ...walked);
+    if (walkedIds && walkedNodes) {
+      stack.splice(base, stack.length - base, ...walkedIds);
+      nodeStack.splice(base, nodeStack.length - base, ...walkedNodes);
+    }
     this.cppBraceNamespacePrefix = prevNamespaces;
   }
 
@@ -2551,7 +2632,7 @@ export class TreeSitterExtractor {
   private openCppClassScope(node: Node, body: SyntaxNode | null | undefined): void {
     if (!body) return;
     const close = this.cppBraceScopes?.closeOf(body.startIndex);
-    if (close !== undefined && this.cppClassScopes.add(body.startIndex, close, node.id)) {
+    if (close !== undefined && this.cppClassScopes.add(body.startIndex, close, node)) {
       this.cppClassScopeIds.add(node.id);
     }
   }
@@ -2559,7 +2640,7 @@ export class TreeSitterExtractor {
   private openCppNamespaceScope(node: Node, body: SyntaxNode | null | undefined): void {
     if (!body) return;
     const close = this.cppBraceScopes?.closeOf(body.startIndex);
-    if (close !== undefined && this.cppNamespaceScopes.add(body.startIndex, close, node.id)) {
+    if (close !== undefined && this.cppNamespaceScopes.add(body.startIndex, close, node)) {
       this.cppNamespaceScopeIds.add(node.id);
     }
   }
@@ -3526,7 +3607,13 @@ export class TreeSitterExtractor {
 
   private recordNode(node: Node): void {
     this.nodes.push(node);
-    this.nodesById.set(node.id, node);
+    this.lastCreatedNode = node;
+    // Preserve first-seen semantics of `this.nodes.find((n) => n.id === id)` so
+    // ID lookups never lose an outer scope entry when same-line same-name
+    // declarations collide on deterministic ID.
+    if (!this.nodesById.has(node.id)) {
+      this.nodesById.set(node.id, node);
+    }
     if (node.kind === 'namespace') {
       this.namespaceNodes.push(node);
     } else if (
@@ -3535,6 +3622,38 @@ export class TreeSitterExtractor {
     ) {
       this.typeOwnerByName.set(node.name, node);
     }
+  }
+
+  private pushScope(scope: Node | string): void {
+    if (typeof scope === 'string') {
+      this.nodeStack.push(scope);
+      const node = this.lastCreatedNode?.id === scope
+        ? this.lastCreatedNode
+        : this.nodesById.get(scope);
+      this.scopeNodeStack.push(node);
+    } else {
+      this.nodeStack.push(scope.id);
+      this.scopeNodeStack.push(scope);
+    }
+  }
+
+  private popScope(): { id: string; node: Node | undefined } | undefined {
+    const id = this.nodeStack.pop();
+    if (id === undefined) return undefined;
+    const node = this.scopeNodeStack.pop();
+    return { id, node };
+  }
+
+  private restoreScope(saved: { id: string; node: Node | undefined }): void {
+    this.nodeStack.push(saved.id);
+    this.scopeNodeStack.push(saved.node);
+  }
+
+  private scopeNodeAt(index: number): Node | undefined {
+    const id = this.nodeStack[index];
+    const direct = this.scopeNodeStack[index];
+    if (direct && direct.id === id) return direct;
+    return id ? this.nodesById.get(id) : undefined;
   }
 
   /**
@@ -3548,8 +3667,7 @@ export class TreeSitterExtractor {
     // type definition such as `class Outer::Inner`, whose simple node name is
     // only `Inner`.
     for (let i = this.nodeStack.length - 1; i >= 0; i--) {
-      const id = this.nodeStack[i];
-      const node = id ? this.nodesById.get(id) : undefined;
+      const node = this.scopeNodeAt(i);
       if (node && node.kind !== 'file') {
         if (node.kind === 'namespace' && this.cppBraceNamespacePrefix !== null) {
           return this.cppBraceNamespacePrefix.length > 0
@@ -3580,8 +3698,7 @@ export class TreeSitterExtractor {
       }
     }
     for (let i = this.nodeStack.length - 1; i >= 0; i--) {
-      const id = this.nodeStack[i];
-      const scope = id ? this.nodesById.get(id) : undefined;
+      const scope = this.scopeNodeAt(i);
       if (scope?.kind !== 'namespace') continue;
       namespace ??= scope;
       break;
@@ -3657,8 +3774,7 @@ export class TreeSitterExtractor {
       const originalLine = this.originalSource.slice(this.originalLineStart(node.startPosition.row + 1),
         this.originalLineStart(node.startPosition.row + 2) || undefined).trimStart();
       if (originalLine.startsWith(name) && /^\s*\(/.test(originalLine.slice(name.length))) {
-        const ownerId = this.nodeStack.at(-1);
-        const owner = ownerId ? this.nodesById.get(ownerId) : undefined;
+        const owner = this.nodeStack.length > 0 ? this.scopeNodeAt(this.nodeStack.length - 1) : undefined;
         if (!owner || !['class', 'struct'].includes(owner.kind) || owner.name.replace(/<.*$/, '') !== name) return true;
       }
     }
@@ -3676,8 +3792,8 @@ export class TreeSitterExtractor {
       visitNode: (node) => self.visitNode(node),
       visitFunctionBody: (body, functionId) => self.visitFunctionBody(body, functionId),
       addUnresolvedReference: (ref) => self.unresolvedReferences.push(ref),
-      pushScope: (nodeId) => self.nodeStack.push(nodeId),
-      popScope: () => self.nodeStack.pop(),
+      pushScope: (nodeId) => self.pushScope(nodeId),
+      popScope: () => { self.popScope(); },
       get filePath() { return self.filePath; },
       get source() { return self.source; },
       get nodeStack() { return self.nodeStack; },
@@ -3691,9 +3807,7 @@ export class TreeSitterExtractor {
    */
   private isInsideClassLikeNode(): boolean {
     if (this.nodeStack.length === 0) return false;
-    const parentId = this.nodeStack[this.nodeStack.length - 1];
-    if (!parentId) return false;
-    const parentNode = this.nodesById.get(parentId);
+    const parentNode = this.scopeNodeAt(this.nodeStack.length - 1);
     if (!parentNode) return false;
     return (
       parentNode.kind === 'class' ||
@@ -3711,11 +3825,11 @@ export class TreeSitterExtractor {
    * when a declaration node sits inside a recognized function body.
    */
   private isInsideFunctionNode(): boolean {
-    if (this.nodeStack.length === 0) return false;
-    return this.nodeStack.some((id) => {
-      const node = this.nodesById.get(id);
-      return node?.kind === 'function' || node?.kind === 'method';
-    });
+    for (let i = 0; i < this.nodeStack.length; i++) {
+      const node = this.scopeNodeAt(i);
+      if (node?.kind === 'function' || node?.kind === 'method') return true;
+    }
+    return false;
   }
 
   /**
@@ -4041,7 +4155,7 @@ export class TreeSitterExtractor {
     }
 
     // Push to stack and visit body
-    this.nodeStack.push(funcNode.id);
+    this.pushScope(funcNode);
     const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
       ?? getChildByField(node, this.extractor.bodyField);
     if (body) {
@@ -4066,7 +4180,7 @@ export class TreeSitterExtractor {
           const leakedGlobalNames = new Set<string>();
           const preVisitedNodes = new Set<number>();
 
-          this.nodeStack.pop(); // remove funcNode — process at file scope
+          this.popScope(); // remove funcNode — process at file scope
 
           for (let i = firstLeakIndex; i < body.namedChildCount; i++) {
             const child = body.namedChild(i);
@@ -4088,7 +4202,7 @@ export class TreeSitterExtractor {
             }
           }
 
-          this.nodeStack.push(funcNode.id); // restore func scope
+          this.pushScope(funcNode); // restore func scope
           this.visitFunctionBody(body, funcNode.id, leakedGlobalNames, preVisitedNodes);
         } else {
           this.visitFunctionBody(body, funcNode.id);
@@ -4098,7 +4212,7 @@ export class TreeSitterExtractor {
       }
     }
     this.currentLocalNames.clear();
-    this.nodeStack.pop();
+    this.popScope();
   }
 
   /** True only for a directly-written C/C++ forward declaration. */
@@ -4251,7 +4365,7 @@ export class TreeSitterExtractor {
     this.extractDecoratorsFor(node, classNode.id);
 
     // Push to stack and visit body
-    this.nodeStack.push(classNode.id);
+    this.pushScope(classNode);
     // Visit all children for methods and properties
     for (let i = 0; i < body!.namedChildCount; i++) {
       const child = body!.namedChild(i);
@@ -4259,7 +4373,7 @@ export class TreeSitterExtractor {
         this.visitNode(child);
       }
     }
-    this.nodeStack.pop();
+    this.popScope();
   }
 
   /**
@@ -4296,8 +4410,9 @@ export class TreeSitterExtractor {
     let name = extractName(node, this.source, this.extractor);
     if (this.language === 'cpp') {
       name = cppCallableDeclaratorName(node, this.source) ?? name;
-      const enclosingId = this.nodeStack[this.nodeStack.length - 1];
-      const enclosingNode = enclosingId ? this.nodesById.get(enclosingId) : undefined;
+      const enclosingNode = this.nodeStack.length > 0
+        ? this.scopeNodeAt(this.nodeStack.length - 1)
+        : undefined;
       name = normalizeCppCallableName(
         name,
         receiverType ?? enclosingNode?.name,
@@ -4361,7 +4476,7 @@ export class TreeSitterExtractor {
     this.extractDecoratorsFor(node, methodNode.id);
 
     // Push to stack and visit body
-    this.nodeStack.push(methodNode.id);
+    this.pushScope(methodNode);
     const body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
       ?? getChildByField(node, this.extractor.bodyField);
     if (body) {
@@ -4378,7 +4493,7 @@ export class TreeSitterExtractor {
         this.visitFunctionBody(body, methodNode.id);
       }
     }
-    this.nodeStack.pop();
+    this.popScope();
   }
 
   /**
@@ -4403,7 +4518,7 @@ export class TreeSitterExtractor {
     this.extractInheritance(node, interfaceNode.id);
 
     // Visit body children for interface methods and nested types
-    this.nodeStack.push(interfaceNode.id);
+    this.pushScope(interfaceNode);
     let body = this.extractor.resolveBody?.(node, this.extractor.bodyField)
       ?? getChildByField(node, this.extractor.bodyField);
     if (!body) body = node;
@@ -4413,7 +4528,7 @@ export class TreeSitterExtractor {
         this.visitNode(child);
       }
     }
-    this.nodeStack.pop();
+    this.popScope();
   }
 
   /**
@@ -4464,7 +4579,7 @@ export class TreeSitterExtractor {
       this.extractCsharpPrimaryCtorParamRefs(node, structNode.id);
 
       // Push to stack for field extraction
-      this.nodeStack.push(structNode.id);
+      this.pushScope(structNode);
     }
     for (let i = 0; i < body!.namedChildCount; i++) {
       const child = body!.namedChild(i);
@@ -4472,7 +4587,7 @@ export class TreeSitterExtractor {
         this.visitNode(child);
       }
     }
-    if (structNode && !anonymousName) this.nodeStack.pop();
+    if (structNode && !anonymousName) this.popScope();
   }
 
   /**
@@ -4518,7 +4633,7 @@ export class TreeSitterExtractor {
       this.extractInheritance(node, enumNode.id);
 
       // Push to stack and visit body children (enum members, nested types, methods)
-      this.nodeStack.push(enumNode.id);
+      this.pushScope(enumNode);
     }
 
     const memberTypes = this.extractor.enumMemberTypes;
@@ -4569,7 +4684,7 @@ export class TreeSitterExtractor {
         }
       }
     }
-    if (enumNode && !anonymousName) this.nodeStack.pop();
+    if (enumNode && !anonymousName) this.popScope();
   }
 
   /**
@@ -5115,7 +5230,7 @@ export class TreeSitterExtractor {
 
     this.extractInheritance(node, structNode.id);
 
-    this.nodeStack.push(structNode.id);
+    this.pushScope(structNode);
     const bodyField = this.extractor.bodyField;
     for (let i = 0; i < body.namedChildCount; i++) {
       const child = body.namedChild(i);
@@ -5152,7 +5267,7 @@ export class TreeSitterExtractor {
       }
       this.visitNode(child);
     }
-    this.nodeStack.pop();
+    this.popScope();
   }
 
   /**
@@ -5399,9 +5514,9 @@ export class TreeSitterExtractor {
         // leaking to the file node (which reads as "no caller"), issue #693.
         const valueField = getChildByField(spec, 'value');
         if (valueField) {
-          if (varNode) this.nodeStack.push(varNode.id);
+          if (varNode) this.pushScope(varNode);
           this.visitFunctionBody(valueField, varNode?.id ?? '');
-          if (varNode) this.nodeStack.pop();
+          if (varNode) this.popScope();
         }
       }
 
@@ -5460,6 +5575,11 @@ export class TreeSitterExtractor {
        *  identifier node, or the deepest unwrapped node if no identifier found. */
       const unwrapDeclarator = (n: SyntaxNode): SyntaxNode | null => {
         if (n.type === 'identifier' || n.type === 'type_identifier') return n;
+        if (n.type === 'attributed_declarator') {
+          // The grammar puts the declarator first, followed by attribute names/arguments.
+          const inner = getChildByField(n, 'declarator') ?? n.namedChild(0);
+          return inner ? unwrapDeclarator(inner) : null;
+        }
         if (n.type === 'init_declarator') {
           const d = getChildByField(n, 'declarator');
           return d ? unwrapDeclarator(d) : null;
@@ -5562,7 +5682,7 @@ export class TreeSitterExtractor {
       const DECLARATOR_TYPES = new Set([
         'init_declarator', 'identifier', 'pointer_declarator',
         'array_declarator', 'reference_declarator', 'function_declarator',
-        'parenthesized_declarator', 'qualified_identifier',
+        'parenthesized_declarator', 'attributed_declarator', 'qualified_identifier',
       ]);
 
       // Track whether this declaration uses `extern`. An `extern` declarator
@@ -5576,6 +5696,9 @@ export class TreeSitterExtractor {
       // `extern` decl was the only place the symbol existed. The header↔.c pair
       // is bridged by a `defines` edge in cCppVarDeclDefEdges.
       const isExtern = this.hasStorageClass(node, 'extern');
+      const usesFunctionType = this.language === 'c' && this.cFunctionTypedefs.size > 0
+        && node.type === 'declaration' && !node.hasError
+        && this.isCFunctionType(getChildByField(node, 'type'));
 
       outer: for (const child of node.namedChildren) {
         if (!DECLARATOR_TYPES.has(child.type)) continue;
@@ -5589,6 +5712,17 @@ export class TreeSitterExtractor {
         const declaratorKind: NodeKind = (
           this.extractor.isDeclaratorConst?.(node, child) ?? isConst
         ) ? 'constant' : 'variable';
+
+        if (usesFunctionType && !child.hasError) {
+          const declared = readCNamedDeclarator(child, this.source);
+          if (declared && declared.operator === null && !C_CPP_KEYWORD_NAMES.has(declared.name)) {
+            this.createNode('function', declared.name, node, {
+              docstring, signature: getNodeText(node, this.source),
+              isExported: isExported || !isExtern, isDeclaration: true,
+            });
+            continue;
+          }
+        }
 
         // Handle function declarations (forward declarations, prototypes).
         // Tree-sitter parses `int foo();` as `declaration` containing a
@@ -5829,7 +5963,7 @@ export class TreeSitterExtractor {
     const path: number[] = [];
     let alternative: number | undefined;
     for (let parent = node.parent; parent; parent = parent.parent) {
-      if (['preproc_else', 'preproc_elif', 'preproc_elifdef'].includes(parent.type)) {
+      if (['preproc_else', 'preproc_elif', 'preproc_elifdef', 'preproc_elifndef'].includes(parent.type)) {
         alternative ??= parent.id;
       } else if (['preproc_if', 'preproc_ifdef', 'preproc_ifndef'].includes(parent.type)) {
         path.push(alternative ?? parent.id);
@@ -5861,11 +5995,12 @@ export class TreeSitterExtractor {
   private extractTypeAlias(node: SyntaxNode): boolean {
     if (!this.extractor) return false;
 
-    const name = node.type === 'type_definition'
+    const typedef = node.type === 'type_definition'
       && ['c', 'cpp', 'objc'].includes(this.language)
-      ? this.collectTypedefNames(node).aliases[0] ?? extractName(node, this.source, this.extractor)
-      : extractName(node, this.source, this.extractor);
+      ? this.collectTypedefNames(node) : undefined;
+    const name = typedef?.aliases[0]?.name ?? extractName(node, this.source, this.extractor);
     if (name === '<anonymous>') return false;
+    if (this.language === 'c' && typedef) this.recordCFunctionTypes(node, typedef);
     const docstring = getPrecedingDocstring(node, this.source);
     const isExported = this.extractor.isExported?.(node, this.source);
 
@@ -5877,7 +6012,7 @@ export class TreeSitterExtractor {
       const structNode = this.createNode('struct', name, node, { docstring, isExported });
       if (!structNode) return true;
       // Visit body children for field extraction
-      this.nodeStack.push(structNode.id);
+      this.pushScope(structNode);
       // Try Go-style 'type' field first, then find inner struct child (C typedef struct)
       const typeChild = getChildByField(node, 'type')
         || this.findChildByTypes(node, this.extractor.structTypes);
@@ -5894,15 +6029,15 @@ export class TreeSitterExtractor {
           if (child) this.visitNode(child);
         }
       }
-      this.nodeStack.pop();
-      this.emitTypedefAliasNodes(node, structNode, name);
+      this.popScope();
+      this.emitTypedefAliasNodes(node, structNode, name, typedef);
       return true;
     }
 
     if (resolvedKind === 'enum') {
       const enumNode = this.createNode('enum', name, node, { docstring, isExported });
       if (!enumNode) return true;
-      this.nodeStack.push(enumNode.id);
+      this.pushScope(enumNode);
       // Find the inner enum type child (e.g. C: typedef enum { ... } name)
       const innerEnum = this.findChildByTypes(node, this.extractor.enumTypes);
       if (innerEnum) {
@@ -5926,8 +6061,8 @@ export class TreeSitterExtractor {
           }
         }
       }
-      this.nodeStack.pop();
-      this.emitTypedefAliasNodes(node, enumNode, name);
+      this.popScope();
+      this.emitTypedefAliasNodes(node, enumNode, name, typedef);
       return true;
     }
 
@@ -5972,24 +6107,20 @@ export class TreeSitterExtractor {
         }
       }
     }
-    this.emitTypedefAliasNodes(node, typeAliasNode, name);
+    this.emitTypedefAliasNodes(node, typeAliasNode, name, typedef);
     return false;
   }
 
   /** Read only declarator slots, never the aliased type or parameter names. */
-  private collectTypedefNames(node: SyntaxNode): { aliases: string[]; tag?: SyntaxNode } {
-    const aliases: string[] = [];
+  private collectTypedefNames(node: SyntaxNode): TypedefNames {
+    const aliases: NamedDeclarator[] = [];
     let tag: SyntaxNode | undefined;
     for (let i = 0; i < node.namedChildCount; i++) {
       const child = node.namedChild(i);
       if (!child) continue;
       if (node.fieldNameForNamedChild(i) === 'declarator') {
-        let declarator: SyntaxNode | null = child;
-        while (declarator && !['type_identifier', 'identifier'].includes(declarator.type)) {
-          declarator = getChildByField(declarator, 'declarator')
-            ?? (declarator.type === 'parenthesized_declarator' ? declarator.namedChild(0) : null);
-        }
-        if (declarator) aliases.push(getNodeText(declarator, this.source));
+        const declarator = readCNamedDeclarator(child, this.source);
+        if (declarator) aliases.push(declarator);
       } else if (['struct_specifier', 'union_specifier', 'enum_specifier'].includes(child.type)) {
         const nameNode = getChildByField(child, 'name');
         if (nameNode && nameNode.type === 'type_identifier'
@@ -5999,6 +6130,29 @@ export class TreeSitterExtractor {
       }
     }
     return { aliases, tag };
+  }
+
+  private isCFunctionType(type: SyntaxNode | null): boolean {
+    if (type?.type !== 'type_identifier') return false;
+    const arms = this.cFunctionTypedefs.get(getNodeText(type, this.source));
+    return !!arms && (arms.has(0) || this.cppConditionalPath(type).some(id => arms.has(id)));
+  }
+
+  private recordCFunctionTypes(node: SyntaxNode, typedef: TypedefNames): void {
+    if (node.hasError) return;
+    const derivesFunction = this.cFunctionTypedefs.size > 0 && this.isCFunctionType(getChildByField(node, 'type'));
+    const functions = typedef.aliases.filter(({ operator }) =>
+      operator === 'function_declarator' || (operator === null && derivesFunction));
+    if (!functions.length) return;
+    let parent = node.parent;
+    while (parent?.type.startsWith('preproc_')) parent = parent.parent;
+    if (parent?.type !== 'translation_unit') return;
+    const arm = this.cppConditionalPath(node).at(-1) ?? 0;
+    for (const { name } of functions) {
+      const arms = this.cFunctionTypedefs.get(name);
+      if (arms) arms.add(arm);
+      else this.cFunctionTypedefs.set(name, new Set([arm]));
+    }
   }
 
   /**
@@ -6016,12 +6170,10 @@ export class TreeSitterExtractor {
     typeDefNode: SyntaxNode,
     primaryNode: Node | null,
     primaryName: string,
+    typedef: TypedefNames | undefined,
   ): void {
-    if (!primaryNode) return;
-    if (this.language !== 'c' && this.language !== 'cpp' && this.language !== 'objc') return;
-    if (typeDefNode.type !== 'type_definition') return;
-
-    const { aliases, tag } = this.collectTypedefNames(typeDefNode);
+    if (!primaryNode || !typedef) return;
+    const { aliases, tag } = typedef;
     const seen = new Set<string>([primaryName]);
     const emit = (aliasName: string) => {
       if (!aliasName || seen.has(aliasName)) return;
@@ -6030,7 +6182,7 @@ export class TreeSitterExtractor {
         isExported: primaryNode.isExported,
       });
     };
-    for (const a of aliases) emit(a);
+    for (const alias of aliases) emit(alias.name);
     if (tag) {
       const nameNode = getChildByField(tag, 'name');
       const name = nameNode && getNodeText(nameNode, this.source);
@@ -6049,7 +6201,7 @@ export class TreeSitterExtractor {
    * are `type_identifier`s, not methods, and are left to inheritance extraction.
    */
   private extractGoInterfaceMethods(interfaceType: SyntaxNode, ifaceId: string): void {
-    this.nodeStack.push(ifaceId);
+    this.pushScope(ifaceId);
     for (let i = 0; i < interfaceType.namedChildCount; i++) {
       const m = interfaceType.namedChild(i);
       if (!m || (m.type !== 'method_elem' && m.type !== 'method_spec')) continue;
@@ -6062,7 +6214,7 @@ export class TreeSitterExtractor {
         });
       }
     }
-    this.nodeStack.pop();
+    this.popScope();
   }
 
   /**
@@ -6085,7 +6237,7 @@ export class TreeSitterExtractor {
       return;
     }
 
-    this.nodeStack.push(typeAliasNode.id);
+    this.pushScope(typeAliasNode);
     for (const objType of objectTypes) {
       for (let i = 0; i < objType.namedChildCount; i++) {
         const child = objType.namedChild(i);
@@ -6118,7 +6270,7 @@ export class TreeSitterExtractor {
         this.extractTypeAnnotations(child, typeAliasNode.id);
       }
     }
-    this.nodeStack.pop();
+    this.popScope();
   }
 
   /**
@@ -6161,7 +6313,7 @@ export class TreeSitterExtractor {
     collectTuples(value, 0);
     if (tuples.length === 0) return;
 
-    this.nodeStack.push(typeAliasNode.id);
+    this.pushScope(typeAliasNode);
     for (const tuple of tuples) {
       for (let i = 0; i < tuple.namedChildCount; i++) {
         const entry = tuple.namedChild(i);
@@ -6187,7 +6339,7 @@ export class TreeSitterExtractor {
         }
       }
     }
-    this.nodeStack.pop();
+    this.popScope();
   }
 
   /**
@@ -7318,12 +7470,12 @@ export class TreeSitterExtractor {
 
     // Walk the body's children so method_declaration nodes inside become
     // method nodes scoped to the anon class.
-    this.nodeStack.push(classNode.id);
+    this.pushScope(classNode);
     for (let i = 0; i < body.namedChildCount; i++) {
       const child = body.namedChild(i);
       if (child) this.visitNode(child);
     }
-    this.nodeStack.pop();
+    this.popScope();
   }
 
   /**
@@ -7548,9 +7700,9 @@ export class TreeSitterExtractor {
       if (this.language === 'cpp' && nodeType === 'template_instantiation'
         && !this.cppSourceScope().isExecutable(node.startIndex)
         && !this.cppSourceScope().isDirective(node.startIndex)) {
-        const saved = _functionId && this.nodeStack.at(-1) === _functionId ? this.nodeStack.pop() : undefined;
+        const saved = _functionId && this.nodeStack.at(-1) === _functionId ? this.popScope() : undefined;
         try { this.extractCppTemplateInstantiation(node); }
-        finally { if (saved) this.nodeStack.push(saved); }
+        finally { if (saved) this.restoreScope(saved); }
         return;
       }
 
@@ -7566,7 +7718,7 @@ export class TreeSitterExtractor {
         && !this.isInsideClassLikeNode()) {
         // Suppressed macro wrappers never pushed a function node. Preserve
         // their namespace (and any intact inline type in this declaration).
-        const saved = _functionId && this.nodeStack.at(-1) === _functionId ? this.nodeStack.pop() : undefined;
+        const saved = _functionId && this.nodeStack.at(-1) === _functionId ? this.popScope() : undefined;
         try {
           const inlineType = getChildByField(node, 'type');
           if (inlineType && getChildByField(inlineType, 'body')
@@ -7575,7 +7727,7 @@ export class TreeSitterExtractor {
           }
           this.extractVariable(node);
         if (this.fnRefSpec) this.scanFnRefSubtree(node, 0);
-        } finally { if (saved) this.nodeStack.push(saved); }
+        } finally { if (saved) this.restoreScope(saved); }
         return;
       }
 
@@ -7762,10 +7914,10 @@ export class TreeSitterExtractor {
 
         // Extract g_ prefixed variables even inside function bodies
         if (hasG_PrefixVar) {
-          const saved = this.nodeStack.pop();
+          const saved = this.popScope();
           this.extractVariable(node);
         if (this.fnRefSpec) this.scanFnRefSubtree(node, 0);
-          if (saved) this.nodeStack.push(saved);
+          if (saved) this.restoreScope(saved);
         }
 
         // Don't return — children (initializers, etc.) may contain
@@ -8861,23 +9013,23 @@ export class TreeSitterExtractor {
         // Extract inheritance from typeref children of declClass
         this.extractPascalInheritance(declClass, classNode.id);
         // Visit class body
-        this.nodeStack.push(classNode.id);
+        this.pushScope(classNode);
         for (let i = 0; i < declClass.namedChildCount; i++) {
           const child = declClass.namedChild(i);
           if (child) this.visitNode(child);
         }
-        this.nodeStack.pop();
+        this.popScope();
       }
     } else if (declIntf) {
       const ifaceNode = this.createNode('interface', name, node);
       if (ifaceNode) {
         // Visit interface members
-        this.nodeStack.push(ifaceNode.id);
+        this.pushScope(ifaceNode);
         for (let i = 0; i < declIntf.namedChildCount; i++) {
           const child = declIntf.namedChild(i);
           if (child) this.visitNode(child);
         }
-        this.nodeStack.pop();
+        this.popScope();
       }
     } else if (typeChild) {
       // Check if it contains a declEnum
@@ -8888,7 +9040,7 @@ export class TreeSitterExtractor {
         const enumNode = this.createNode('enum', name, node);
         if (enumNode) {
           // Extract enum members
-          this.nodeStack.push(enumNode.id);
+          this.pushScope(enumNode);
           for (let i = 0; i < declEnum.namedChildCount; i++) {
             const child = declEnum.namedChild(i);
             if (child?.type === 'declEnumValue') {
@@ -8898,7 +9050,7 @@ export class TreeSitterExtractor {
               }
             }
           }
-          this.nodeStack.pop();
+          this.popScope();
         }
       } else {
         // Simple type alias: type TFoo = string / type TFoo = Integer
@@ -9029,9 +9181,9 @@ export class TreeSitterExtractor {
       (c: SyntaxNode) => c.type === 'block'
     );
     if (block) {
-      this.nodeStack.push(parentId);
+      this.pushScope(parentId);
       this.visitPascalBlock(block);
-      this.nodeStack.pop();
+      this.popScope();
     }
   }
 
@@ -9295,6 +9447,29 @@ function visitCommentedDefines(source: string, visit: (start: number, end: numbe
   if (defineStart >= 0) finishDirective(logical.length);
 }
 
+/** The C/C++ grammar reads the hash and conditional keyword as one token.
+ * Omit intervening comment tokens on a damaged parse, keeping source positions. */
+function commentedConditionalPrefixGaps(source: string, root: SyntaxNode): SourceRange[] {
+  const gaps: SourceRange[] = [];
+  if (!source.includes('/*')) return gaps;
+  const heads = /^[ \t\v\f]*#[ \t\v\f]*(?=\/\*)/gm;
+  const keyword = /(?:if(?:n?def)?|elif(?:n?def)?|else|endif)\b/y;
+  let head: RegExpExecArray | null;
+  while ((head = heads.exec(source)) !== null) {
+    let at = heads.lastIndex;
+    while (source.startsWith('/*', at)) {
+      const comment = root.descendantForIndex(at, at + 2);
+      if (comment?.type !== 'comment' || comment.startIndex !== at) break;
+      at = comment.endIndex;
+      while (at < source.length && ' \t\v\f'.includes(source[at]!)) at++;
+    }
+    heads.lastIndex = at;
+    keyword.lastIndex = at;
+    if (keyword.test(source)) gaps.push({ start: head.index + head[0].indexOf('#') + 1, end: at });
+  }
+  return gaps;
+}
+
 /** Construct tree-sitter ranges in physical coordinates. Both offsets and
  * columns use the UTF-16 units expected by web-tree-sitter. */
 function complementParseRanges(source: string, excluded: SourceRange[]): ParseRange[] {
@@ -9313,9 +9488,11 @@ function complementParseRanges(source: string, excluded: SourceRange[]): ParseRa
   const ranges: ParseRange[] = [];
   let startIndex = 0;
   for (const gap of excluded) {
-    ranges.push({ startIndex, startPosition: pointAt(startIndex),
-      endIndex: gap.start, endPosition: pointAt(gap.start) });
-    startIndex = gap.end;
+    if (gap.start > startIndex) {
+      ranges.push({ startIndex, startPosition: pointAt(startIndex),
+        endIndex: gap.start, endPosition: pointAt(gap.start) });
+    }
+    startIndex = Math.max(startIndex, gap.end);
   }
   ranges.push({ startIndex, startPosition: pointAt(startIndex),
     endIndex: source.length, endPosition: pointAt(source.length) });
