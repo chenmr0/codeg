@@ -1,0 +1,14 @@
+package.json
+  h_c3bba608a1045f 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6+huawei.1",
+  "base_commit_sha": "f7640d0c3548639d36914974d5ad1cbdf936a72b",
+  "prompts": {},
+  "humans": {
+    "h_c3bba608a1045f": {
+      "author": "c00909920 <chenhao553@huawei.com>"
+    }
+  }
+}
