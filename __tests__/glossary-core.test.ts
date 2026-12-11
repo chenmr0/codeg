@@ -1,9 +1,17 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { describe, it, expect } from 'vitest';
 import {
   buildHarnessArgs,
   classifyStem,
+  clearGlossaryCache,
+  expandQueryWithGlossary,
   extractJsonFromLLMText,
+  isLikelyEnglishTypo,
   isNoiseToken,
+  loadRepoGlossary,
+  matchQueryAgainstGlossary,
   parseGlossaryYaml,
   resolveHarnessBinary,
   RoninSplitter,
@@ -235,5 +243,133 @@ contexts:
 
     // Explicit path resolution returns null cleanly for non-existent binary
     expect(resolveHarnessBinary('codeagent', '/nonexistent/path/codeagentcli')).toBeNull();
+  });
+});
+
+describe('Glossary Hint Scope-Term Relevance & English Synonym Matching', () => {
+  it('ranks query-relevant low-frequency scope terms ahead of high-frequency boilerplate and omits already-matched stems', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-glossary-hint-'));
+    try {
+      const glossDir = path.join(tmpDir, 'glossaries');
+      fs.mkdirSync(glossDir, { recursive: true });
+      const doc: ScopedGlossaryDocument = {
+        scope: 'lib/pfcp',
+        name: 'lib/pfcp',
+        domainVisionStatement: 'PFCP library implementing 3GPP TS 29.244 rules (PDR/FAR/QER/URR/BAR).',
+        paths: ['lib/pfcp/**'],
+        scopeAliases: ['lib/pfcp', 'pfcp', '分组转发控制协议'],
+        terms: [
+          {
+            stem: 'pfcp', name: 'PFCP', english: 'Packet Forwarding Control Protocol', zh: '分组转发控制协议',
+            definition: '控制面与用户面之间的 PFCP 协议。', aliases: ['pfcp', '分组转发控制协议'],
+            category: 'domain', verification: 'verified', frequency: 1900, sampleSymbols: [],
+          },
+          {
+            stem: 'tlv', name: 'TLV', english: 'Type-Length-Value', zh: '类型-长度-值编码',
+            definition: '消息信元编解码格式。', aliases: ['tlv', '类型-长度-值编码'],
+            category: 'domain', verification: 'verified', frequency: 1300, sampleSymbols: [],
+          },
+          {
+            stem: 'ies', name: 'IES', english: 'Information Elements', zh: '信息元素集合',
+            definition: '分组信元集合。', aliases: ['ies', '信息元素集合'],
+            category: 'domain', verification: 'conventional', frequency: 400, sampleSymbols: [],
+          },
+          {
+            stem: 'measurement', name: 'measurement', english: 'Measurement', zh: '测量',
+            definition: '流量体积与时延测量。', aliases: ['measurement', '测量'],
+            category: 'domain', verification: 'verified', frequency: 300, sampleSymbols: [],
+          },
+          {
+            stem: 'n6', name: 'N6', english: 'N6 Interface', zh: 'N6接口',
+            definition: '用户面到数据网络接口。', aliases: ['n6', 'N6接口'],
+            category: 'domain', verification: 'conventional', frequency: 200, sampleSymbols: [],
+          },
+          {
+            stem: 'pdr', name: 'PDR', english: 'Packet Detection Rule', zh: '数据包检测规则',
+            definition: '匹配入站数据包并关联 FAR/QER/URR 的规则。', aliases: ['pdr', 'Packet Detection Rule', '数据包检测规则'],
+            category: 'domain', verification: 'verified', frequency: 94, sampleSymbols: [],
+          },
+          {
+            stem: 'far', name: 'FAR', english: 'Forwarding Action Rule', zh: '转发动作规则',
+            definition: '定义转发、丢弃、缓存等动作的规则。', aliases: ['far', 'Forwarding Action Rule', '转发动作规则'],
+            category: 'domain', verification: 'verified', frequency: 81, sampleSymbols: [],
+          },
+          {
+            stem: 'bar', name: 'BAR', english: 'Buffering Action Rule', zh: '缓存动作规则',
+            definition: '指示用户面在终端空闲期间如何缓存下行数据包的 Buffering Action Rule。',
+            aliases: ['bar', 'Buffering Action Rule', '缓存动作规则', '下行数据缓存规则'],
+            category: 'domain', verification: 'verified', frequency: 12, sampleSymbols: [],
+          },
+        ],
+      };
+      fs.writeFileSync(path.join(glossDir, 'lib-pfcp.glossary.yml'), serializeGlossaryYaml(doc), 'utf8');
+      clearGlossaryCache();
+      const loaded = loadRepoGlossary(tmpDir);
+      expect(loaded).not.toBeNull();
+
+      // 1) English query with base-form synonym `cache` -> connects to `bar` (Buffering Action Rule)
+      //    and surfaces remaining `* Rule` terms ahead of high-frequency `tlv`/`ies`, omitting `pfcp`.
+      const m1 = matchQueryAgainstGlossary(loaded!, 'PFCP downlink cache rule build');
+      expect(m1.domainStems).toContain('bar');
+      expect(m1.usedFuzzyFallback).toBe(true);
+      const pfcpHint1 = m1.scopeHints.find(h => h.scope === 'lib/pfcp');
+      expect(pfcpHint1).toBeDefined();
+      const hintStems1 = pfcpHint1!.terms.map(t => t.stem);
+      expect(hintStems1).not.toContain('pfcp');
+      expect(new Set(hintStems1.slice(0, 2))).toEqual(new Set(['pdr', 'far']));
+
+      // 2) Chinese semi-hit query with unmatched token `寻呼空闲缓存` -> low-frequency `bar`
+      //    ranks #1 in Scope terms ahead of 1300-freq `tlv` and 400-freq `ies`!
+      const m2 = matchQueryAgainstGlossary(loaded!, 'PFCP 终端空闲缓存策略');
+      const pfcpHint2 = m2.scopeHints.find(h => h.scope === 'lib/pfcp');
+      expect(pfcpHint2).toBeDefined();
+      expect(pfcpHint2!.terms[0]!.stem).toBe('bar');
+      expect(pfcpHint2!.terms.map(t => t.stem)).not.toContain('pfcp');
+
+      // 3) Mixed query with literal C++ identifiers must not flag CamelCase/snake_case symbols as Unmatched
+      const m3 = matchQueryAgainstGlossary(loaded!, 'PFCP ObPfcpRuleMgr pfcp_build_rule 证书签发');
+      expect(m3.unmatchedTokens).toContain('证书签发');
+      expect(m3.unmatchedTokens).not.toContain('obpfcprulemgr');
+      expect(m3.unmatchedTokens).not.toContain('pfcp_build_rule');
+
+      // 4) Pure code-identifier bag with no CJK stays silent (returns null before DB access)
+      const silent = expandQueryWithGlossary(
+        loaded!,
+        {} as never,
+        'ObPfcpRuleMgr pfcp_build_create_bar ObPacketDetectionRule',
+      );
+      expect(silent).toBeNull();
+    } finally {
+      clearGlossaryCache();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('filters edit-distance-1 developer typos while preserving real domain terms, inflections, and acronyms', () => {
+    const typos = [
+      'tenand', 'partitoin', 'tranverse', 'recieve', 'listenner',
+      'compeleted', 'inverval', 'threashold', 'acccepted', 'serivce',
+      'defult', 'inital', 'maping', 'reclain', 'pricision',
+    ];
+    for (const w of typos) {
+      expect(isLikelyEnglishTypo(w, 0), `expected typo: ${w}`).toBe(true);
+      expect(classifyStem(w, { uppercaseRatio: 0 })).toBe('standard');
+    }
+
+    const legitimateDomainTerms = [
+      'tablet', 'tablets', 'sstable', 'unblock', 'sharding', 'freezer', 'flusher',
+      'fetcher', 'merger', 'sorter', 'palf', 'guami', 'scell', 'candi', 'subnet',
+      'writev', 'linger', 'compar', 'memtable', 'backfill', 'reconfirm', 'committer',
+      'blocksstable',
+    ];
+    for (const w of legitimateDomainTerms) {
+      expect(isLikelyEnglishTypo(w, 0), `must NOT drop domain term: ${w}`).toBe(false);
+      expect(classifyStem(w, { uppercaseRatio: 0 })).toBe('domain');
+    }
+
+    // Short uppercase acronyms (<= 5 chars) are immune; 6+ char macro typos (e.g. TENAND, INVERVAL) are still caught
+    expect(isLikelyEnglishTypo('scell', 1.0)).toBe(false);
+    expect(isLikelyEnglishTypo('tenand', 0.8)).toBe(true);
+    expect(isLikelyEnglishTypo('inverval', 0.8)).toBe(true);
   });
 });

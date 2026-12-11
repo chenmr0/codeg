@@ -40,7 +40,7 @@ import type {
 import { parseGlossaryYaml } from './yaml-format';
 
 const MAX_GLOSSARY_FILE_BYTES = 2 * 1024 * 1024;
-const MAX_GLOSSARY_FILES = 128;
+const MAX_GLOSSARY_FILES = 512;
 const MAX_CACHE_PROJECTS = 16;
 
 const HAS_CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
@@ -102,25 +102,40 @@ const QUERY_FILLER_EN = new Set<string>([
  * connects to `"Buffering Action Rule"` (`bar`) or `"Usage Reporting Rule"` (`urr`).
  */
 const EN_FUZZY_SYNONYMS: Record<string, string[]> = {
-  cach: ['buffer'],
-  buffer: ['cach'],
+  cache: ['buffer', 'buff'],
+  cach: ['buffer', 'buff'],
+  buffer: ['cache', 'cach', 'buff'],
+  buff: ['cache', 'cach', 'buffer'],
+  route: ['forward'],
   rout: ['forward'],
-  forward: ['rout'],
+  forward: ['route', 'rout'],
+  proxy: ['relay'],
   prox: ['relay'],
-  relay: ['prox'],
-  bill: ['charg', 'account'],
+  relay: ['proxy', 'prox'],
+  bill: ['charge', 'charg', 'account'],
+  charge: ['bill', 'account'],
   charg: ['bill', 'account'],
-  account: ['charg', 'bill'],
+  account: ['charge', 'charg', 'bill'],
+  quota: ['usage', 'limit', 'report'],
   roam: ['inter', 'plmn'],
+  subscribe: ['user', 'ue'],
   subscrib: ['user', 'ue'],
+  page: ['wake'],
   pag: ['wake'],
+  handover: ['switch'],
   handov: ['switch'],
-  verif: ['authent', 'auth'],
-  authent: ['auth', 'verif'],
+  verify: ['authent', 'authentic', 'auth'],
+  verif: ['authent', 'authentic', 'auth'],
+  authent: ['auth', 'verify', 'verif'],
+  authentic: ['auth', 'verify', 'verif'],
+  cipher: ['encrypt', 'crypt'],
   ciph: ['encrypt', 'crypt'],
-  encrypt: ['ciph', 'crypt'],
+  encrypt: ['cipher', 'ciph', 'crypt'],
+  firewall: ['ipfw', 'filter'],
   firewal: ['ipfw', 'filter'],
+  tunnel: ['gtp', 'tun', 'teid'],
   tunn: ['gtp', 'tun', 'teid'],
+  packet: ['pkt', 'pkbuf'],
   pack: ['pkt', 'pkbuf'],
 };
 
@@ -171,6 +186,8 @@ export interface LoadedRepoGlossary {
   scopeVisions: IndexedScopeVision[];
   /** Layer-1/3 fuzzy term index */
   fuzzyTerms: IndexedFuzzyTerm[];
+  /** Per-scope lookup into `fuzzyTerms` for O(|scope|) hint ranking */
+  fuzzyTermsByScope: Map<string, IndexedFuzzyTerm[]>;
   /** IDF weights for CJK bigrams and English stems across glossary corpus */
   featureIdf: Map<string, number>;
   /** Map scopeId -> ScopedGlossaryDocument */
@@ -277,6 +294,29 @@ const CJK_CORE_ACTION_BRIDGE: ReadonlyArray<[string, string[]]> = [
   ['选择', ['select', 'selection']],
   ['重传', ['retransmit', 'retry']],
   ['缓存', ['buffer', 'buffering', 'cache']],
+  ['阻塞', ['block', 'wait']],
+  ['等待', ['wait', 'block']],
+  ['流控', ['flow', 'control', 'throttle']],
+  ['两阶段提交', ['two', 'phase', 'commit', 'committer', '2pc']],
+  ['提交', ['commit', 'submit']],
+  ['回滚', ['rollback', 'abort']],
+  ['冻结', ['freeze']],
+  ['合并', ['merge', 'compact', 'compaction']],
+  ['压缩', ['compact', 'compaction', 'compress']],
+  ['转储', ['dump', 'minor', 'flush']],
+  ['回放', ['replay']],
+  ['追加', ['append']],
+  ['扫描', ['scan', 'iter', 'iterator']],
+  ['排序', ['sort']],
+  ['加锁', ['lock', 'latch']],
+  ['同步', ['sync']],
+  ['异步', ['async']],
+  ['恢复', ['recover', 'recovery', 'restore']],
+  ['备份', ['backup']],
+  ['调度', ['schedule', 'scheduler']],
+  ['淘汰', ['evict', 'wash', 'gc']],
+  ['写入', ['write', 'put', 'insert']],
+  ['读取', ['read', 'get', 'fetch']],
 ];
 
 // -----------------------------------------------------------------------------
@@ -474,6 +514,7 @@ export function loadRepoGlossary(dataDir: string, projectRoot?: string): LoadedR
   const scopeTriggers: LoadedRepoGlossary['scopeTriggers'] = [];
   const scopeVisions: IndexedScopeVision[] = [];
   const fuzzyTerms: IndexedFuzzyTerm[] = [];
+  const fuzzyTermsByScope = new Map<string, IndexedFuzzyTerm[]>();
   const allStems = new Set<string>();
   const featureDocFreq = new Map<string, number>();
 
@@ -558,14 +599,21 @@ export function loadRepoGlossary(dataDir: string, projectRoot?: string): LoadedR
           ]);
           bumpDf(termAllFeats);
 
-          fuzzyTerms.push({
+          const indexedTerm: IndexedFuzzyTerm = {
             term,
             doc,
             defBigrams,
             defEnStems,
             aliasBigrams: termAliasBigrams,
             aliasEnStems: termAliasEnStems,
-          });
+          };
+          fuzzyTerms.push(indexedTerm);
+          let scopeList = fuzzyTermsByScope.get(doc.scope);
+          if (!scopeList) {
+            scopeList = [];
+            fuzzyTermsByScope.set(doc.scope, scopeList);
+          }
+          scopeList.push(indexedTerm);
         }
       }
     } catch {
@@ -594,6 +642,7 @@ export function loadRepoGlossary(dataDir: string, projectRoot?: string): LoadedR
     scopeTriggers,
     scopeVisions,
     fuzzyTerms,
+    fuzzyTermsByScope,
     featureIdf,
     byScope,
     allStems,
@@ -640,6 +689,14 @@ function scopeToPathPrefix(scope: string): string | null {
   return cleaned ? `${cleaned}/` : null;
 }
 
+function isCodeShapedIdentifier(tok: string): boolean {
+  if (!tok || tok.length < 3) return false;
+  if (tok.includes('_') || tok.includes('::') || tok.includes('.')) return true;
+  // CamelCase / PascalCase with internal transition (e.g. `ObPlanCache`, `ObTxDesc`, `getMemHold`)
+  if (/[a-z][A-Z]/.test(tok) || /[A-Z]{2,}[a-z]/.test(tok)) return true;
+  return false;
+}
+
 /**
  * Extract high-information tokens from `query` that were NOT covered by any
  * matched alias, scope trigger, CJK action bridge, or conversational filler.
@@ -649,6 +706,18 @@ function extractUnmatchedTokens(
   query: string,
   consumedPhrases: string[],
 ): string[] {
+  // Collect literal code-shaped C/C++ identifiers (`ObPlanCache`, `rollback_to_explicit_savepoint`)
+  // BEFORE lowercasing so we don't falsely call valid code symbols "Unmatched" in mixed queries.
+  const codeIdentsLower = new Set<string>();
+  if (consumedPhrases.length > 0) {
+    for (const rawTok of query.split(/\s+/).filter(Boolean)) {
+      const stripped = rawTok.replace(/^[("'\[`]+|[)"'\]`,;:.]+$/g, '');
+      if (isCodeShapedIdentifier(stripped)) {
+        codeIdentsLower.add(stripped.toLowerCase());
+      }
+    }
+  }
+
   let residual = normalizeQueryText(query);
   // Strip consumed phrases longest-first
   const sortedConsumed = [...new Set(consumedPhrases)]
@@ -685,11 +754,12 @@ function extractUnmatchedTokens(
       seen.add(cjk);
       unmatched.push(cjk);
     }
-    // Extract ASCII identifier/acronym tokens of length >= 2 (ignoring filler English)
+    // Extract ASCII identifier/acronym tokens of length >= 2 (ignoring filler English & known code identifiers)
     for (const ascii of part.match(/[a-z0-9][a-z0-9_]{1,64}/gi) ?? []) {
       const low = ascii.toLowerCase();
       if (/^\d+$/.test(low)) continue;
       if (QUERY_FILLER_EN.has(low)) continue;
+      if (codeIdentsLower.has(low)) continue;
       if (seen.has(low)) continue;
       seen.add(low);
       unmatched.push(ascii);
@@ -701,16 +771,134 @@ function extractUnmatchedTokens(
 
 /**
  * Pick top core domain terms for a scope to display in a compact Just-in-Time Hint.
+ * Ranks terms by lexical relevance to `unmatchedTokens` (primary) and `rawQuery`
+ * (secondary) across `english`/`zh`/`aliases`/`definition`, skips stems already
+ * displayed in the Glossary banner when alternatives exist, and fills remaining
+ * slots by corpus frequency so high-value low-frequency terms (e.g. `bar`, `urr`,
+ * `arp`) surface ahead of unrelated high-frequency boilerplate (`tlv`, `ies`).
  */
-function getTopDomainTermsForScope(
+function selectHintDomainTermsForScope(
+  glossary: LoadedRepoGlossary,
   doc: ScopedGlossaryDocument,
-  limit = 5,
+  options: {
+    limit?: number;
+    unmatchedTokens: string[];
+    rawQuery: string;
+    alreadyMatchedStems: ReadonlySet<string>;
+  },
 ): Array<{ stem: string; zh: string; english: string }> {
-  return doc.terms
-    .filter(t => t.category === 'domain' && t.stem.length >= 2)
-    .sort((a, b) => (b.frequency ?? 0) - (a.frequency ?? 0))
-    .slice(0, limit)
-    .map(t => ({ stem: t.stem, zh: t.zh, english: t.english }));
+  const limit = options.limit ?? 5;
+  const domainTerms = doc.terms.filter(t => t.category === 'domain' && t.stem.length >= 2);
+  if (domainTerms.length === 0) return [];
+
+  const unmatchedText = options.unmatchedTokens.join(' ');
+  const primaryFeats = new Set<string>([
+    ...extractCjkBigrams(unmatchedText, true),
+    ...extractFuzzyEnStems(unmatchedText, true, true),
+  ]);
+  // Preserve 2-char unmatched CJK tokens even if not split into multiple bigrams
+  const unmatchedCjkChunks: string[] = [];
+  const unmatchedEnStems = new Set<string>();
+  for (const tok of options.unmatchedTokens) {
+    if (HAS_CJK_RE.test(tok)) {
+      const compact = normalizeCjkCompact(tok);
+      if (compact.length >= 2) {
+        unmatchedCjkChunks.push(compact);
+        for (const bg of extractCjkBigrams(compact, false)) {
+          if (!FUZZY_CJK_STOPWORDS.has(bg.slice(3))) primaryFeats.add(bg);
+        }
+      }
+    } else {
+      for (const st of extractFuzzyEnStems(tok, false, true)) {
+        unmatchedEnStems.add(st);
+        primaryFeats.add(st);
+      }
+    }
+  }
+
+  const secondaryFeats = new Set<string>([
+    ...extractCjkBigrams(options.rawQuery, true),
+    ...extractFuzzyEnStems(options.rawQuery, true, true),
+  ]);
+
+  const indexedByStem = new Map<string, IndexedFuzzyTerm>();
+  for (const ft of glossary.fuzzyTermsByScope.get(doc.scope) ?? []) {
+    indexedByStem.set(ft.term.stem, ft);
+  }
+
+  const scored = domainTerms.map(term => {
+    const ft = indexedByStem.get(term.stem);
+    const aliasFeats = ft
+      ? new Set<string>([...ft.aliasBigrams, ...ft.aliasEnStems])
+      : new Set<string>([
+          ...extractCjkBigrams(`${term.zh} ${term.aliases.join(' ')}`, false),
+          ...extractFuzzyEnStems(`${term.english} ${term.aliases.join(' ')}`, true, false),
+        ]);
+    const defFeats = ft
+      ? new Set<string>([...ft.defBigrams, ...ft.defEnStems])
+      : new Set<string>([
+          ...extractCjkBigrams(term.definition, true),
+          ...extractFuzzyEnStems(`${term.english} ${term.definition}`, true, false),
+        ]);
+
+    let relevance = 0;
+    if (primaryFeats.size > 0) {
+      const aliasOv = scoreFeatureOverlap(primaryFeats, aliasFeats, glossary.featureIdf);
+      const defOv = scoreFeatureOverlap(primaryFeats, defFeats, glossary.featureIdf);
+      relevance += aliasOv.score * 2.2 + defOv.score * 1.1;
+    }
+    if (secondaryFeats.size > 0) {
+      const secAliasOv = scoreFeatureOverlap(secondaryFeats, aliasFeats, glossary.featureIdf);
+      const secDefOv = scoreFeatureOverlap(secondaryFeats, defFeats, glossary.featureIdf);
+      relevance += secAliasOv.score * 0.55 + secDefOv.score * 0.25;
+    }
+
+    // Direct CJK substring match against zh/aliases/definition for unmatched tokens
+    if (unmatchedCjkChunks.length > 0) {
+      const zhAliasText = normalizeCjkCompact(`${term.zh} ${term.aliases.join(' ')}`);
+      const defText = normalizeCjkCompact(term.definition);
+      for (const chunk of unmatchedCjkChunks) {
+        if (zhAliasText.includes(chunk)) {
+          relevance += 3.5;
+        } else if (defText.includes(chunk)) {
+          relevance += 1.8;
+        }
+      }
+    }
+
+    // Direct English stem match against raw `english` words (captures e.g. `rule` in `* Rule`)
+    if (unmatchedEnStems.size > 0) {
+      const rawEngStems = extractFuzzyEnStems(term.english, false, false);
+      for (const st of unmatchedEnStems) {
+        if (rawEngStems.has(st)) relevance += 2.0;
+      }
+    }
+
+    const freq = term.frequency ?? 0;
+    const freqPrior = Math.log10(freq + 1) * 0.55;
+    const alreadyMatched = options.alreadyMatchedStems.has(term.stem);
+    return {
+      term,
+      relevance,
+      totalScore: relevance + freqPrior,
+      freq,
+      alreadyMatched,
+    };
+  });
+
+  const compare = (a: (typeof scored)[number], b: (typeof scored)[number]): number =>
+    b.totalScore - a.totalScore || b.freq - a.freq || a.term.stem.localeCompare(b.term.stem);
+
+  const fresh = scored.filter(s => !s.alreadyMatched).sort(compare);
+  const picked = fresh.length > 0
+    ? fresh.slice(0, limit)
+    : scored.sort(compare).slice(0, limit);
+
+  return picked.map(s => ({
+    stem: s.term.stem,
+    zh: s.term.zh,
+    english: s.term.english,
+  }));
 }
 
 /**
@@ -986,7 +1174,7 @@ export function matchQueryAgainstGlossary(
   //    positives like "区块链 共识算法" -> `cbc` from matching "块链"+"算法" in
   //    definition prose). Feeds candidate scope hints for Agent 2nd-hop guidance.
   // ---------------------------------------------------------------------------
-  let usedFuzzyFallback = false;
+  let usedFuzzyFallback = rawHits.some(h => h.source === 'fuzzy_alias');
   const defHintMatches: Array<{ doc: ScopedGlossaryDocument; term: GlossaryTermEntry; score: number }> = [];
 
   if (queryFeatsFiltered.size >= 2) {
@@ -1188,13 +1376,19 @@ export function matchQueryAgainstGlossary(
   // 9. Detect Unmatched High-Information Tokens & Build Candidate Scope Hints
   // ---------------------------------------------------------------------------
   const unmatchedTokens = extractUnmatchedTokens(query, consumedPhrases);
+  const alreadyMatchedStems = new Set<string>(matches.map(m => m.stem));
   const scopeHints: GlossaryScopeHint[] = [];
 
   if (routedScopes.length > 0) {
     for (const sc of routedScopes.slice(0, 2)) {
       const doc = glossary.byScope.get(sc);
       if (!doc) continue;
-      const topTerms = getTopDomainTermsForScope(doc, 5);
+      const topTerms = selectHintDomainTermsForScope(glossary, doc, {
+        limit: 5,
+        unmatchedTokens,
+        rawQuery: query,
+        alreadyMatchedStems,
+      });
       if (topTerms.length > 0) scopeHints.push({ scope: sc, terms: topTerms });
     }
   } else {
@@ -1210,7 +1404,12 @@ export function matchQueryAgainstGlossary(
     for (const [sc] of topHintScopes) {
       const doc = glossary.byScope.get(sc);
       if (!doc) continue;
-      const topTerms = getTopDomainTermsForScope(doc, 4);
+      const topTerms = selectHintDomainTermsForScope(glossary, doc, {
+        limit: 4,
+        unmatchedTokens,
+        rawQuery: query,
+        alreadyMatchedStems,
+      });
       if (topTerms.length > 0) scopeHints.push({ scope: sc, terms: topTerms });
     }
   }
@@ -1258,7 +1457,7 @@ const ENTRY_HANDLER_NAME_RE =
   /(?:^|_)(?:handle|handler|hdlr|recv|receive|dispatch|state|sm|fsm|cb|callback|proc|process|entry|main|init|build|send|find|lookup|alloc|create|setup|add|mod|modify|del|remove|release|compile|open)(?:_|$)/i;
 
 const TEST_OR_VENDOR_PATH_RE =
-  /(?:^|\/)(?:tests?|specs?|__tests__|testdata|mocks?|fixtures?|subprojects|third[-_]party|vendor|asn1c|openapi)\//i;
+  /(?:^|\/)(?:tests?|specs?|__tests__|testdata|unittest|unittests|mittest|mittests|gtest|gmock|mocks?|fixtures?|subprojects|third[-_]party|vendor|asn1c|openapi)\//i;
 
 const KIND_BOOST: Record<string, number> = {
   function: 3.0,
@@ -1341,9 +1540,19 @@ export function expandQueryWithGlossary(
   options: { maxSeeds?: number; onlyWhenCjkOrTranslated?: boolean } = {},
 ): GlossaryQueryExpansion | null {
   const maxSeeds = options.maxSeeds ?? 10;
+  const hasCjk = HAS_CJK_RE.test(query);
+
+  // Stay 100% silent on pure code-identifier bags (`ObTxDesc ObTxSavePoint rollback_to_explicit_savepoint`)
+  // with no CJK and no natural-language English words — Explore's native exact resolver handles them directly.
+  if (options.onlyWhenCjkOrTranslated !== false && !hasCjk) {
+    const rawTokens = query.trim().split(/\s+/).filter(Boolean);
+    if (rawTokens.length > 0 && rawTokens.every(t => isCodeShapedIdentifier(t.replace(/^[("'\[`]+|[)"'\]`,;:.]+$/g, '')))) {
+      return null;
+    }
+  }
+
   const matched = matchQueryAgainstGlossary(glossary, query);
 
-  const hasCjk = HAS_CJK_RE.test(query);
   const hasTranslation = matched.matches.some(m => {
     const qNorm = normalizeQueryText(m.queryTerm);
     return HAS_CJK_RE.test(qNorm) || qNorm !== m.stem || m.matchSource !== 'exact_alias';
@@ -1490,6 +1699,9 @@ export function expandQueryWithGlossary(
     'delete', 'remove', 'init', 'setup', 'establish', 'establishment', 'attach', 'detach',
     'register', 'registration', 'deregister', 'deregistration', 'verify', 'check', 'derive',
     'compile', 'open', 'close', 'reply',
+    'block', 'wait', 'commit', 'rollback', 'abort', 'freeze', 'merge', 'compact', 'compaction',
+    'dump', 'flush', 'replay', 'append', 'scan', 'sort', 'lock', 'sync', 'recover', 'restore',
+    'schedule', 'evict', 'write', 'read',
   ]);
   const hasActionIntent = matched.cjkSupplementStems.some(s => ACTION_QUERY_STEMS.has(s));
 
@@ -1500,56 +1712,85 @@ export function expandQueryWithGlossary(
 
   if (queryStems.length === 0) return null;
 
-  // Step A: Fast B-tree intersection in `name_segment_vocab`
+  // Step A: Fast weighted B-tree intersection in `name_segment_vocab`
   const candidateNames = new Map<string, Set<string>>();
   const useVocab = hasVocabTable(db);
 
   if (useVocab) {
     const placeholders = queryStems.map(() => '?').join(',');
+    // Weight each segment inside SQL so high-weight domain stems (e.g. `dtl`, `dfc`, `palf`)
+    // always outrank ubiquitous low-weight stems (e.g. `get` + `add`) on million-symbol repos.
+    const caseWhenSql = queryStems
+      .map(s => `WHEN '${s.replace(/'/g, "''")}' THEN ${(stemWeights.get(s) ?? 1).toFixed(2)}`)
+      .join(' ');
     const multiRows = db.prepare(
-      `SELECT name, GROUP_CONCAT(segment) AS segs, COUNT(DISTINCT segment) AS cnt
+      `SELECT name, GROUP_CONCAT(segment) AS segs,
+              COUNT(DISTINCT segment) AS cnt,
+              SUM(CASE segment ${caseWhenSql} ELSE 1.0 END) AS wsum
        FROM name_segment_vocab
        WHERE segment IN (${placeholders})
        GROUP BY name
        HAVING cnt >= 2
-       ORDER BY cnt DESC, length(name) ASC
-       LIMIT 420`,
-    ).all(...queryStems) as Array<{ name: string; segs: string; cnt: number }>;
+       ORDER BY wsum DESC, cnt DESC, length(name) ASC
+       LIMIT 500`,
+    ).all(...queryStems) as Array<{ name: string; segs: string; cnt: number; wsum: number }>;
 
     for (const row of multiRows) {
       candidateNames.set(row.name, new Set(row.segs.split(',').filter(Boolean)));
     }
 
-    // Supplement with top single-stem hits for rare/exclusive domain stems
-    if (candidateNames.size < 60) {
-      const topDomainStems = [...stemWeights.entries()]
-        .filter(([, w]) => w >= 3.0)
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 8)
-        .map(([s]) => s);
-      for (const st of topDomainStems) {
-        const singleRows = db.prepare(
-          `SELECT name FROM name_segment_vocab WHERE segment = ? ORDER BY length(name) ASC LIMIT 45`,
-        ).all(st) as Array<{ name: string }>;
-        for (const r of singleRows) {
-          let s = candidateNames.get(r.name);
-          if (!s) { s = new Set(); candidateNames.set(r.name, s); }
-          s.add(st);
-        }
+    // Always supplement with top single-stem hits for high-weight domain stems (so single-stem
+    // C++ classes like `ObDtlDfc` or `ObPalfHandleImpl` are never crowded out by multi-stem noise),
+    // and broaden to top 8 stems when multi-stem candidate count is small.
+    const topDomainStems = [...stemWeights.entries()]
+      .filter(([, w]) => w >= (candidateNames.size < 60 ? 3.0 : 3.5))
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, candidateNames.size < 60 ? 8 : 5)
+      .map(([s]) => s);
+    const singleLimit = candidateNames.size < 60 ? 45 : 30;
+    for (const st of topDomainStems) {
+      const singleRows = db.prepare(
+        `SELECT name FROM name_segment_vocab WHERE segment = ? ORDER BY length(name) ASC LIMIT ?`,
+      ).all(st, singleLimit) as Array<{ name: string }>;
+      for (const r of singleRows) {
+        let s = candidateNames.get(r.name);
+        if (!s) { s = new Set(); candidateNames.set(r.name, s); }
+        s.add(st);
       }
     }
   }
 
   // Step B: Load concrete candidate nodes from `nodes`
+  // When routed scopes are known, fetch in-scope definitions FIRST so test/unrelated
+  // overloads on large C++ repos cannot exhaust the row cap before production symbols load.
   const hasGenCol = hasFilesGeneratedColumn(db);
   const genSelect = hasGenCol ? 'f.generated' : 'NULL AS generated';
   const nodeRowsById = new Map<string, CandidateNodeRow>();
 
   const loadNodesByNames = (names: string[]) => {
     const CHUNK = 150;
+    const hasRouted = matched.routedPathPrefixes.length > 0;
+    const pathClauses = hasRouted
+      ? matched.routedPathPrefixes.map(() => "REPLACE(n.file_path, '\\', '/') LIKE ?").join(' OR ')
+      : '';
+    const pathArgs = hasRouted ? matched.routedPathPrefixes.map(p => `${p}%`) : [];
+
     for (let i = 0; i < names.length; i += CHUNK) {
       const chunk = names.slice(i, i + CHUNK);
       const ph = chunk.map(() => '?').join(',');
+      if (hasRouted) {
+        const scopedRows = db.prepare(
+          `SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path, n.start_line, n.end_line,
+                  n.is_declaration, ${genSelect}
+           FROM nodes n
+           LEFT JOIN files f ON f.path = n.file_path
+           WHERE n.name IN (${ph})
+             AND (${pathClauses})
+             AND n.kind NOT IN ('file', 'import', 'export', 'parameter')
+           LIMIT 450`,
+        ).all(...chunk, ...pathArgs) as CandidateNodeRow[];
+        for (const r of scopedRows) nodeRowsById.set(r.id, r);
+      }
       const rows = db.prepare(
         `SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path, n.start_line, n.end_line,
                 n.is_declaration, ${genSelect}
@@ -1565,6 +1806,79 @@ export function expandQueryWithGlossary(
 
   if (candidateNames.size > 0) {
     loadNodesByNames([...candidateNames.keys()]);
+  }
+
+  // Step B2 (C++ method rescue): In C++ codebases, method names (`block_on_increase_size`,
+  // `commit`, `append`) rarely repeat their owning class name (`ObDtlDfc`, `ObPartTransCtx`,
+  // `ObPalfHandleImpl`). Expand 1-hop `contains` methods of the top matched classes/structs
+  // whenever they hit at least one query stem, so C++ methods compete directly as Top seeds.
+  const splitIdentifierSegments = (text: string): Set<string> => {
+    const out = new Set<string>();
+    if (!text) return out;
+    const spaced = text
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+      .toLowerCase();
+    for (const seg of spaced.split(/[^a-z0-9]+/)) {
+      if (seg.length >= 2) out.add(seg);
+    }
+    return out;
+  };
+
+  if (nodeRowsById.size > 0) {
+    const routedLowerTmp = matched.routedPathPrefixes.map(p => p.toLowerCase());
+    const classCandidates: Array<{ id: string; score: number }> = [];
+    for (const row of nodeRowsById.values()) {
+      if (row.kind !== 'class' && row.kind !== 'struct') continue;
+      if (row.is_declaration) continue;
+      const normPath = row.file_path.replace(/\\/g, '/');
+      if (row.generated === 1 || isGeneratedFile(normPath) || TEST_OR_VENDOR_PATH_RE.test(normPath)) continue;
+      const pathLower = normPath.toLowerCase();
+      const inScope = routedLowerTmp.length === 0 || routedLowerTmp.some(p => pathLower.startsWith(p));
+      const segs = splitIdentifierSegments(row.name);
+      let s = 0;
+      for (const [st, w] of stemWeights) {
+        if (segs.has(st)) s += w;
+      }
+      if (s < 3.0) continue;
+      classCandidates.push({ id: row.id, score: inScope ? s * 1.8 : s });
+    }
+    classCandidates.sort((a, b) => b.score - a.score);
+    const topClassIds = classCandidates.slice(0, 16).map(c => c.id);
+    if (topClassIds.length > 0) {
+      try {
+        const ph = topClassIds.map(() => '?').join(',');
+        const methodRows = db.prepare(
+          `SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path, n.start_line, n.end_line,
+                  n.is_declaration, ${genSelect}
+           FROM edges e
+           JOIN nodes n ON n.id = e.target
+           LEFT JOIN files f ON f.path = n.file_path
+           WHERE e.source IN (${ph})
+             AND e.kind = 'contains'
+             AND n.kind = 'method'
+             AND n.is_declaration = 0
+           LIMIT 500`,
+        ).all(...topClassIds) as CandidateNodeRow[];
+        for (const mr of methodRows) {
+          if (nodeRowsById.has(mr.id)) continue;
+          const mSegs = splitIdentifierSegments(mr.name);
+          const mLower = mr.name.toLowerCase();
+          let hitsAnyQueryStem = false;
+          for (const [st] of stemWeights) {
+            if (mSegs.has(st) || (st.length >= 5 && mLower.includes(st))) {
+              hitsAnyQueryStem = true;
+              break;
+            }
+          }
+          if (hitsAnyQueryStem) {
+            nodeRowsById.set(mr.id, mr);
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
   }
 
   // Fallback LIKE scan when `name_segment_vocab` is empty or very few hits
@@ -1684,16 +1998,23 @@ export function expandQueryWithGlossary(
     const pathLower = normPath.toLowerCase();
 
     const nameSegs = new Set<string>(candidateNames.get(row.name) ?? []);
-    for (const seg of nameLower.split(/[^a-z0-9]+/)) {
-      if (seg.length >= 2) nameSegs.add(seg);
+    for (const seg of splitIdentifierSegments(row.name)) {
+      nameSegs.add(seg);
     }
+    // Credit enclosing C++ class/namespace segments from `qualified_name` (e.g.
+    // `oceanbase::sql::dtl::ObDtlDfc::block_on_increase_size`) at 0.85x stem weight.
+    const qualSegs = row.qualified_name && row.qualified_name !== row.name
+      ? splitIdentifierSegments(row.qualified_name)
+      : new Set<string>();
 
     const hitStems: string[] = [];
     const hitConcepts = new Set<string>();
     let stemScore = 0;
     let domainHitCount = 0;
     let actionHitCount = 0;
+    let ownNameHitCount = 0;
 
+    // Pass 1: match symbol's own name segments
     for (const [stem, weight] of stemWeights) {
       let hit = nameSegs.has(stem);
       if (!hit && stem.length >= 5 && nameLower.includes(stem)) {
@@ -1705,11 +2026,26 @@ export function expandQueryWithGlossary(
       hitConcepts.add(conceptId);
       hitStems.push(stem);
       stemScore += weight;
+      ownNameHitCount++;
       if (weight >= 3.0) domainHitCount++;
       else actionHitCount++;
     }
 
-    if (hitStems.length === 0) continue;
+    if (ownNameHitCount === 0) continue;
+
+    // Pass 2: credit enclosing C++ class/namespace segments ONLY when the symbol's own name matched
+    if (qualSegs.size > 0) {
+      for (const [stem, weight] of stemWeights) {
+        if (!qualSegs.has(stem)) continue;
+        const conceptId = weight >= 2.2 ? `stem_${stem}` : (stemToConcept.get(stem) ?? `stem_${stem}`);
+        if (hitConcepts.has(conceptId)) continue;
+        hitConcepts.add(conceptId);
+        hitStems.push(stem);
+        stemScore += weight * 0.85;
+        if (weight >= 3.0) domainHitCount++;
+        else actionHitCount++;
+      }
+    }
 
     // Require at least one translated domain stem hit when domain stems exist
     const hasTranslatedDomainStems = matched.domainStems.length > 0;

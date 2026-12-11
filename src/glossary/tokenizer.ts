@@ -639,6 +639,165 @@ export function isNoiseToken(lower: string, raw?: string): boolean {
   return false;
 }
 
+// Precomputed length-bucketed index of standard English words (length >= 6)
+// for sub-millisecond Damerau-Levenshtein distance-1 typo detection.
+const STANDARD_WORDS_BY_LEN: Map<number, string[]> = (() => {
+  const map = new Map<number, string[]>();
+  for (const w of STANDARD_ENGLISH_WORDS) {
+    if (w.length < 6 || !/^[a-z]+$/.test(w)) continue;
+    const list = map.get(w.length);
+    if (list) list.push(w);
+    else map.set(w.length, [w]);
+  }
+  return map;
+})();
+
+const COMPOUND_PREFIXES = ['un', 're', 'in', 'im', 'de', 'di', 'pre', 'sub', 'non', 'out', 'over', 'co', 'bi', 'ex', 'ss'];
+
+/**
+ * Exact Damerau-Levenshtein distance <= 1 check (single substitution, insertion,
+ * deletion, or adjacent character transposition). Returns the 0-based index of
+ * the first differing character, or -1 if distance > 1.
+ */
+function damerauDist1FirstDiff(a: string, b: string): number {
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > 1) return -1;
+
+  let i = 0;
+  while (i < la && i < lb && a[i] === b[i]) i++;
+  if (i === la && i === lb) return -1; // identical (distance 0)
+
+  if (la === lb) {
+    // 1) Adjacent transposition: a[i]===b[i+1] && a[i+1]===b[i], rest identical
+    if (i + 1 < la && a[i] === b[i + 1] && a[i + 1] === b[i] && a.slice(i + 2) === b.slice(i + 2)) {
+      return i;
+    }
+    // 2) Single substitution: rest after i identical
+    if (a.slice(i + 1) === b.slice(i + 1)) {
+      return i;
+    }
+    return -1;
+  }
+
+  // Insertion or deletion: skip 1 char in the longer string
+  if (la > lb) {
+    return a.slice(i + 1) === b.slice(i) ? i : -1;
+  }
+  return a.slice(i) === b.slice(i + 1) ? i : -1;
+}
+
+/**
+ * Returns true if `lower` is a regular English inflection or valid prefix
+ * compound of an existing dictionary word (e.g. `sharding`, `freezer`, `flusher`,
+ * `fetcher`, `merger`, `sorter`, `sstable`, `unblock`, `reconfirm`), which must
+ * NEVER be misclassified as a typo.
+ */
+const COMPOUND_GLUE_SKIP = new Set<string>([
+  'and', 'for', 'the', 'not', 'but', 'are', 'was', 'has', 'had', 'can', 'may',
+  'did', 'its', 'too', 'yet', 'nor', 'all', 'any', 'ten', 'one', 'two', 'six',
+]);
+
+function isRegularInflectionOrCompound(lower: string): boolean {
+  // Regular morphological suffixes: base + (s|es|ed|d|er|r|or|ing)
+  for (const suf of ['ing', 'ers', 'er', 'or', 'ed', 'es', 's', 'r', 'd']) {
+    if (lower.endsWith(suf) && lower.length - suf.length >= 4) {
+      const base = lower.slice(0, -suf.length);
+      if (STANDARD_ENGLISH_WORDS.has(base) || STANDARD_ENGLISH_WORDS.has(`${base}e`)) {
+        return true;
+      }
+    }
+  }
+  // C/POSIX single-letter variant suffix on a >=5-char standard verb/noun (e.g. `writev`, `pread`, `readv`)
+  if (lower.length >= 6 && STANDARD_ENGLISH_WORDS.has(lower.slice(0, -1))) {
+    return true;
+  }
+  // Intentional prefix truncation of a longer standard word (e.g. `compar` -> `compare`)
+  const longerWords = STANDARD_WORDS_BY_LEN.get(lower.length + 1);
+  if (longerWords?.some(w => w.startsWith(lower))) {
+    return true;
+  }
+  // Valid compound prefix + standard word (e.g. `sstable` = `s`+`stable`, `unblock` = `un`+`block`)
+  for (const pre of COMPOUND_PREFIXES) {
+    if (lower.startsWith(pre) && lower.length - pre.length >= 4) {
+      const rest = lower.slice(pre.length);
+      if (STANDARD_ENGLISH_WORDS.has(rest)) return true;
+    }
+  }
+  if (lower.length >= 7 && lower[0] === lower[1] && STANDARD_ENGLISH_WORDS.has(lower.slice(1))) {
+    return true;
+  }
+  // Two-part standard word compound (e.g. `subnet` = `sub` + `net`, `rowkey` = `row` + `key`)
+  for (let cut = 3; cut <= lower.length - 3; cut++) {
+    const left = lower.slice(0, cut);
+    const right = lower.slice(cut);
+    if (COMPOUND_GLUE_SKIP.has(left) || COMPOUND_GLUE_SKIP.has(right)) continue;
+    if (STANDARD_ENGLISH_WORDS.has(left) && STANDARD_ENGLISH_WORDS.has(right)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Detect developer spelling typos in legacy C/C++ identifiers (e.g. `tenand`,
+ * `partitoin`, `tranverse`, `recieve`, `listenner`, `compeleted`, `inverval`,
+ * `threashold`, `acccepted`, `exectue`, `serivce`, `defult`, `inital`, `maping`,
+ * `reclain`, `pricision`, `incomplate`).
+ *
+ * Strict safeguards to guarantee ~0% false drops on real domain acronyms/terms:
+ *   - Length >= 6 and pure [a-z] (all 2-5 char acronyms like `palf`, `guami`, `scell`, `candi` are immune)
+ *   - Requires matching first character (protects `caster` vs `master`)
+ *   - Protects regular inflections & valid compounds (`sharding`, `freezer`, `flusher`, `sstable`, `unblock`, `subnet`, `tablets`)
+ *   - Never treats trailing prefix truncation or trailing plural/tense diffs (`compar`/`compare`, `analytic`/`analytics`, `elapse`/`elapsed`, `writev`/`writes`) as typos
+ *   - Only compares against standard dictionary words of length >= 6 (protects `tablet` vs `table`)
+ */
+export function isLikelyEnglishTypo(lower: string, uppercaseRatio = 0): boolean {
+  if (lower.length < 6 || !/^[a-z]+$/.test(lower)) return false;
+  if (uppercaseRatio >= 0.4 && lower.length <= 5) return false;
+  if (STANDARD_ENGLISH_WORDS.has(lower) || GENERIC_ENGINEERING_STEMS.has(lower)) return false;
+  if (isRegularInflectionOrCompound(lower)) return false;
+
+  const firstChar = lower[0]!;
+  for (const targetLen of [lower.length - 1, lower.length, lower.length + 1]) {
+    const bucket = STANDARD_WORDS_BY_LEN.get(targetLen);
+    if (!bucket) continue;
+    for (const word of bucket) {
+      if (word[0] !== firstChar) continue;
+      // When both are plurals (`tablets` vs `tables`), only judge their singular roots (`tablet` vs `table` -> safe)
+      if (lower.endsWith('s') && word.endsWith('s') && lower.length !== word.length) {
+        if (word.length - 1 < 6) continue;
+      }
+      const diffIdx = damerauDist1FirstDiff(lower, word);
+      if (diffIdx < 1) continue;
+      // Never treat trailing truncation/extension at the very end as a typo (`compar`/`compare`, `analytic`/`analytics`, `elapse`/`elapsed`)
+      if (lower.length !== word.length && diffIdx >= Math.min(lower.length, word.length)) {
+        continue;
+      }
+      if (lower.length === word.length) {
+        const isTransposition = diffIdx + 1 < lower.length &&
+          lower[diffIdx] === word[diffIdx + 1] &&
+          lower[diffIdx + 1] === word[diffIdx];
+        if (!isTransposition) {
+          // Avoid distinct trailing inflection swaps (`tablet`/`tables`, `writev`/`writes`, `flusher`/`flushed`)
+          if (diffIdx === lower.length - 1) {
+            if (word.endsWith('s') || lower.endsWith('s')) continue;
+            const pair = `${lower[diffIdx]}${word[diffIdx]}`;
+            if (pair === 'rd' || pair === 'dr' || pair === 'rs' || pair === 'sr' || pair === 'ds' || pair === 'sd') {
+              continue;
+            }
+          } else if (lower.length < 7) {
+            // Avoid colliding distinct 6-letter English words differing by 1 internal letter (`linger` vs `longer`)
+            continue;
+          }
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Classify a token as standard English, generic engineering boilerplate, or domain candidate.
  *
@@ -663,6 +822,9 @@ export function classifyStem(
     if (lower.length <= AMBIGUOUS_ENGLISH_ACRONYM_MAX_LEN && (upper >= 0.35 || spec >= 0.55 || (upper >= 0.2 && spec >= 0.35))) {
       return 'domain';
     }
+    return 'standard';
+  }
+  if (isLikelyEnglishTypo(lower, options.uppercaseRatio ?? 0)) {
     return 'standard';
   }
   return 'domain';

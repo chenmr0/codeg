@@ -46,12 +46,16 @@ const CONTAINER_DIRS = new Set<string>([
  */
 const DEFAULT_EXCLUDED_SEGMENTS = new Set<string>([
   'test', 'tests', '__tests__', 'testdata', 'fixtures', 'mocks', 'mock',
+  'unittest', 'unittests', 'mittest', 'mittests', 'gtest', 'gmock',
+  'integration_test', 'integration_tests', 'e2e', 'ftest',
   'third-party', 'third_party', 'thirdparty', 'vendor', 'vendors',
   'subprojects', 'external', 'deps', 'node_modules', 'dist', 'build',
   'target', 'out', 'docs', 'doc', 'examples', 'example', 'samples',
   'bench', 'benchmarks', 'fuzz', 'vagrant', 'debian', 'docker', 'misc',
-  'webui',
+  'script', 'scripts', 'webui',
 ]);
+
+const TEST_DIR_SEGMENT_RE = /(?:^|[-_])(?:unit|mit|int|func|perf|reg|smoke|e2e)tests?$/i;
 
 /** Extra codegen header markers common in C/C++ repos (ASN.1, OpenAPI, Flex/Bison, SWIG) */
 const EXTRA_GENERATED_HEADER_RE =
@@ -136,7 +140,10 @@ function normalizeRelPath(filePath: string): string {
 function isExcludedPath(relPath: string, extraExcludes: string[]): boolean {
   const parts = relPath.toLowerCase().split('/');
   for (const seg of parts.slice(0, -1)) {
+    if (!seg) continue;
+    if (seg.startsWith('.')) return true;
     if (DEFAULT_EXCLUDED_SEGMENTS.has(seg)) return true;
+    if (TEST_DIR_SEGMENT_RE.test(seg)) return true;
   }
   const fileName = parts[parts.length - 1] ?? '';
   if (/(?:_test|_spec|\.test|\.spec)\.[a-z0-9]+$/i.test(fileName)) return true;
@@ -149,6 +156,92 @@ function isExcludedPath(relPath: string, extraExcludes: string[]): boolean {
     }
   }
   return false;
+}
+
+const ADAPTIVE_SPLIT_MIN_PARENT_FILES = 400;
+const ADAPTIVE_SPLIT_MIN_CHILD_FILES = 30;
+const ADAPTIVE_SPLIT_MIN_CHILDREN = 3;
+const ADAPTIVE_SPLIT_MAX_DEPTH = 4;
+
+/**
+ * In large multi-million-line monorepos (e.g. OceanBase's `src/sql` with 3,500+
+ * files or `src/storage` with 2,300+ files), a single depth-2 scope is too coarse:
+ * dozens of distinct subsystems (`dtl`, `das`, `px`, `tx`, `compaction`, `palf`)
+ * would fight for 80 stem slots and lose directory-level routing precision.
+ *
+ * When `scopeDepth` is not explicitly pinned, recursively promotes immediate child
+ * subdirectories (>= 30 files) of any mega-scope (>= 400 files, up to depth 4)
+ * whenever >= 3 substantial children account for >= 50% of its files.
+ * Smaller repos (e.g. Open5GS where max scope is ~60 files) are untouched.
+ */
+function adaptivelySplitMegaScopes(
+  activeFiles: Array<{ rawPath: string; normPath: string }>,
+  fileScopeMap: Map<string, string>,
+  scopeFileLists: Map<string, string[]>,
+): number {
+  let splitCount = 0;
+  const promotedPrefixes = new Map<string, Set<string>>();
+
+  for (let pass = 0; pass < ADAPTIVE_SPLIT_MAX_DEPTH - 2; pass++) {
+    let splitThisPass = false;
+
+    for (const [scopeId, files] of scopeFileLists) {
+      if (scopeId === GLOBAL_SCOPE_ID) continue;
+      if (promotedPrefixes.has(scopeId)) continue;
+      const depth = scopeId.split('/').length;
+      if (depth >= ADAPTIVE_SPLIT_MAX_DEPTH) continue;
+      if (files.length < ADAPTIVE_SPLIT_MIN_PARENT_FILES) continue;
+
+      const prefix = `${scopeId}/`;
+      const childCounts = new Map<string, number>();
+      for (const norm of files) {
+        if (!norm.startsWith(prefix)) continue;
+        const rest = norm.slice(prefix.length);
+        const slashIdx = rest.indexOf('/');
+        if (slashIdx <= 0) continue;
+        const childScope = `${scopeId}/${rest.slice(0, slashIdx)}`;
+        childCounts.set(childScope, (childCounts.get(childScope) ?? 0) + 1);
+      }
+
+      const substantial = [...childCounts.entries()].filter(([, cnt]) => cnt >= ADAPTIVE_SPLIT_MIN_CHILD_FILES);
+      const coveredFiles = substantial.reduce((acc, [, cnt]) => acc + cnt, 0);
+      if (substantial.length >= ADAPTIVE_SPLIT_MIN_CHILDREN && coveredFiles >= files.length * 0.5) {
+        promotedPrefixes.set(scopeId, new Set(substantial.map(([c]) => c)));
+        splitCount++;
+        splitThisPass = true;
+      }
+    }
+
+    if (!splitThisPass) break;
+
+    scopeFileLists.clear();
+    fileScopeMap.clear();
+    for (const { rawPath, normPath } of activeFiles) {
+      let scope = detectScopeForPath(normPath);
+      for (let d = 2; d < ADAPTIVE_SPLIT_MAX_DEPTH; d++) {
+        const children = promotedPrefixes.get(scope);
+        if (!children) break;
+        const prefix = `${scope}/`;
+        if (!normPath.startsWith(prefix)) break;
+        const rest = normPath.slice(prefix.length);
+        const slashIdx = rest.indexOf('/');
+        if (slashIdx <= 0) break;
+        const candidate = `${scope}/${rest.slice(0, slashIdx)}`;
+        if (children.has(candidate)) {
+          scope = candidate;
+        } else {
+          break;
+        }
+      }
+      fileScopeMap.set(rawPath, scope);
+      fileScopeMap.set(normPath, scope);
+      const list = scopeFileLists.get(scope);
+      if (list) list.push(normPath);
+      else scopeFileLists.set(scope, [normPath]);
+    }
+  }
+
+  return splitCount;
 }
 
 /**
@@ -604,6 +697,7 @@ export function extractGlossaryCandidates(
   // Filter active files and assign each to a subsystem scope
   const fileScopeMap = new Map<string, string>();
   const scopeFileLists = new Map<string, string[]>();
+  const activeFileEntries: Array<{ rawPath: string; normPath: string }> = [];
 
   for (const f of allFiles) {
     const norm = normalizeRelPath(f.path);
@@ -620,6 +714,7 @@ export function extractGlossaryCandidates(
     }
 
     const scope = detectScopeForPath(norm, scopeDepth);
+    activeFileEntries.push({ rawPath: f.path, normPath: norm });
     fileScopeMap.set(f.path, scope);
     fileScopeMap.set(norm, scope);
 
@@ -628,18 +723,25 @@ export function extractGlossaryCandidates(
     else scopeFileLists.set(scope, [norm]);
   }
 
-  // Read all non-file, non-import symbols belonging to active files
+  if (scopeDepth === undefined) {
+    const splits = adaptivelySplitMegaScopes(activeFileEntries, fileScopeMap, scopeFileLists);
+    if (splits > 0) {
+      onProgress?.(`Adaptively split ${splits} large mega-scopes into ${scopeFileLists.size} bounded subsystem scopes`);
+    }
+  }
+
+  // Read only high-value symbol kinds directly from SQLite to keep memory low on million-node repos
+  const kindListSql = [...HIGH_VALUE_KINDS].map(k => `'${k}'`).join(', ');
   const allNodes = db.prepare(
     `SELECT id, kind, name, qualified_name, file_path, start_line, end_line, docstring, signature, is_declaration
      FROM nodes
-     WHERE kind NOT IN ('file', 'import', 'export', 'parameter')`,
+     WHERE kind IN (${kindListSql})`,
   ).all() as RawNodeRow[];
 
   const activeNodes: Array<{ row: RawNodeRow; scope: string; normPath: string }> = [];
   const scopeSymbolCounts = new Map<string, number>();
 
   for (const row of allNodes) {
-    if (!HIGH_VALUE_KINDS.has(row.kind)) continue;
     const normPath = normalizeRelPath(row.file_path);
     const scope = fileScopeMap.get(row.file_path) ?? fileScopeMap.get(normPath);
     if (!scope) continue;
