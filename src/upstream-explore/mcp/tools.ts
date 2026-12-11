@@ -3072,7 +3072,8 @@ export class ToolHandler {
       } catch { /* the note must never fail an explore call */ }
     }
     if (unseenNames.length > 0) lines.push(notInIndexNote(unseenNames, true), '');
-    if (glossaryExpansion?.banner) lines.push(glossaryExpansion.banner, '');
+    const glossaryHeader = glossaryExpansion?.banner || glossaryExpansion?.hintLine;
+    if (glossaryHeader) lines.push(glossaryHeader, '');
 
     // A named COBOL copybook's include sites, ALL of them (#2342) — the source
     // below has room for a few include windows, and "what includes X" is the
@@ -3401,8 +3402,9 @@ export class ToolHandler {
       if (unseenNames.length > 0) {
         locateOut.push(`> Not in index: ${unseenNames.map((n) => `\`${n}\``).join(', ')}.`, '');
       }
-      if (glossaryExpansion?.banner) {
-        locateOut.push(glossaryExpansion.banner, '');
+      const locateGlossaryHeader = glossaryExpansion?.banner || glossaryExpansion?.hintLine;
+      if (locateGlossaryHeader) {
+        locateOut.push(locateGlossaryHeader, '');
       }
       if (copybookSection) locateOut.push(copybookSection);
       locateOut.push('**Located Files & Symbols (locate mode — source omitted)**', '', ...keptEntries.map((e) => e.line));

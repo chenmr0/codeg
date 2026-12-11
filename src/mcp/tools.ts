@@ -891,13 +891,13 @@ export const tools: ToolDefinition[] = [
   },
   {
     name: 'explore',
-    description: 'Explore related code from space-separated symbols, file names/paths, or short code terms. Default returns call flow + relevant source; set includeCode=false for lightweight locate mode (~2–4KB: Flow, ranked files with symbol :start-end ranges, Subtypes, Callers/Tests, no source bodies).',
+    description: 'Explore code from space-separated symbols, file paths, or Chinese/domain business terms (pass Chinese terms directly when symbols are unknown—do NOT guess English identifiers). Default returns flow + source; includeCode=false gives lightweight locate mode (~2–4KB: Flow, files + :start-end, Callers/Tests).',
     inputSchema: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: 'Space-separated symbols, file names/paths, or short code/business terms. Keep original Chinese/domain terms as space-separated core nouns and actions (strip conversational filler; do not translate domain terms into guessed English identifiers—the repo glossary expands them automatically).',
+          description: 'Space-separated exact symbols/file paths (when already known), OR original Chinese/domain business nouns and actions separated by spaces (e.g. "连接池 超时 重试 熔断" — strip filler words; NEVER translate unknown Chinese terms into guessed English C++ identifiers, because the repo glossary expands Chinese business terms into codebase stems automatically).',
         },
         includeCode: {
           type: 'boolean',
@@ -1164,11 +1164,45 @@ export class ToolHandler {
         : this.cg.getStats().fileCount;
       const budget = getExploreBudget(fileCount);
 
+      let glossaryNote = '';
+      if (process.env.CODEGRAPH_DISABLE_GLOSSARY !== '1') {
+        try {
+          const { loadRepoGlossary } = require('../glossary') as typeof import('../glossary');
+          const glossary = loadRepoGlossary(this.cg.getDataDirectory(), this.cg.getProjectRoot());
+          if (glossary && glossary.documents.length > 0) {
+            const totalTerms = glossary.documents.reduce((sum, d) => sum + d.terms.length, 0);
+            if (totalTerms > 0) {
+              const subScopes = glossary.documents
+                .map(d => d.scope)
+                .filter(s => s !== '_global')
+                .slice(0, 6);
+              const scopePreview = subScopes.length > 0 ? `: ${subScopes.join(', ')}` : '';
+              glossaryNote = ` [Active repo glossary: ${totalTerms} terms across ${glossary.documents.length} scopes${scopePreview} — pass Chinese business terms directly instead of guessing English snake_case identifiers.]`;
+            }
+          }
+        } catch {
+          // Optional glossary check must never fail tools/list.
+        }
+      }
+
       return visible.map(tool => {
         if (tool.name === 'explore') {
+          const queryProp = tool.inputSchema.properties.query as { type: string; description: string } | undefined;
           return {
             ...tool,
             description: `${tool.description} Exploration guidance — advisory only, NOT a quota: ~${budget} focused calls usually cover this project (${fileCount.toLocaleString()} files indexed), and extra calls are never rejected or rate-limited.`,
+            inputSchema: glossaryNote && queryProp
+              ? {
+                  ...tool.inputSchema,
+                  properties: {
+                    ...tool.inputSchema.properties,
+                    query: {
+                      ...queryProp,
+                      description: `${queryProp.description}${glossaryNote}`,
+                    },
+                  },
+                }
+              : tool.inputSchema,
           };
         }
         return tool;

@@ -18,7 +18,7 @@ export const CODEGRAPH_INSTRUCTIONS_BLOCK = `${CODEGRAPH_SECTION_START}
 
 ### 工具路由
 
-- **开局 / 宽范围发现** → 识别出关键符号或文件后，调用 \`explore(query="<符号/文件/关键词>", includeCode=false)\` 进入轻量定位模式（约 2–4KB：调用流、按相关性排序的文件及 \`symbol :start-end\` 范围、子类、调用方/测试文件）；若问题聚焦于单一区域，可省略 \`includeCode\` 直接获取源码。
+- **开局 / 宽范围发现** → 直接调用 \`explore(query="<符号/文件/中文业务词>", includeCode=false)\` 进入轻量定位模式（约 2–4KB：调用流、按相关性排序的文件及 \`symbol :start-end\` 范围、子类、调用方/测试文件）；中文需求未给出具体符号名时直接传空格分隔的中文业务名词与动作词（如 \`explore(query="连接池 超时 重试 熔断", includeCode=false)\`，勿自行脑补英文 \`snake_case\` 符号名，词典会自动展开）；若问题聚焦于单一区域，可省略 \`includeCode\` 直接获取源码。
 - **符号查找** → \`search\`。单次支持查询 1–8 个符号名（多个独立符号通过 \`queries\` 批量查询，严格区分大小写；\`"includeCode": "if_unique"\` 会返回实现源码和紧凑的声明位置指针——不要重复拉取同一实现体；超长源码会自动截断）。
 - **精确符号 / 过滤大纲** → 调用 \`node(symbol=..., file=..., line=..., includeCode=true)\`，或用单次 \`node(targets=[...])\` 批量读取 1–8 个目标（符号、容器 \`members\`、字面量 \`text\` 锚点，或 \`{ file, symbolsOnly: true, outlineQueries }\`；仅传 \`{ file }\` 时返回紧凑大纲）。调用关系追踪（\`includeRelations\`）默认关闭；拒绝裸文件/整文件读取和纯行号区间读取。
 - **谁调用了 X（优于 \`Grep\`/\`rg\`）** → \`callers\`。精确且区分大小写；通过 \`file\` + \`line\` 或 \`signature\` 消歧重载。不同逻辑重载彼此分开；C++ 虚函数派发族会自动包含基类声明处的调用点。

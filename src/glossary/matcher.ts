@@ -1530,6 +1530,80 @@ export function buildGlossaryHintLine(params: {
   return `> **Glossary Hint**: ${parts.join(' | ')}`;
 }
 
+function isFileLikeToken(tok: string): boolean {
+  if (tok.includes('/') || tok.includes('\\')) return true;
+  return /\.(c|cc|cpp|cxx|h|hh|hpp|hxx|ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|rb|cs|swift|php|yml|yaml|json|md|txt)$/i.test(tok);
+}
+
+/**
+ * Split a compound code-shaped identifier (`ue_cell_ctxt`, `getDlCqiOffset`, `rrc::foo_bar`)
+ * into lowercase atomic stems for hallucinated-identifier recovery.
+ */
+function splitCompoundIdentifier(tok: string): string[] {
+  const spaced = tok
+    .replace(/::|\.|->|-|_/g, ' ')
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+  return spaced
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(s => s.length >= 2);
+}
+
+/**
+ * Check how many code-shaped tokens in a pure-ASCII query actually exist in the
+ * indexed `nodes` table (sub-millisecond lookup via `idx_nodes_lower_name`).
+ * Used to distinguish real exact symbol bags (`ra_proc response_error ...` -> stay silent)
+ * from agent-hallucinated snake_case/CamelCase names (`ue_cell_ctxt olla_offsets ...` -> recover via glossary).
+ */
+function classifyCodeTokensInIndex(
+  db: SqliteDatabase,
+  rawTokens: string[],
+): { codeTokens: string[]; indexedCount: number; missingTokens: string[] } {
+  const codeTokens: string[] = [];
+  const missingTokens: string[] = [];
+  let indexedCount = 0;
+
+  let stmt: ReturnType<SqliteDatabase['prepare']> | null = null;
+  try {
+    stmt = db.prepare('SELECT 1 FROM nodes WHERE lower(name) = ? LIMIT 1');
+  } catch {
+    return { codeTokens, indexedCount: rawTokens.length, missingTokens };
+  }
+
+  for (const raw of rawTokens) {
+    const cleaned = raw.replace(/^[("'\[`]+|[)"'\]`,;:.]+$/g, '');
+    if (!cleaned || isFileLikeToken(cleaned) || !isCodeShapedIdentifier(cleaned)) continue;
+    codeTokens.push(cleaned);
+
+    const candidates = new Set<string>([cleaned.toLowerCase()]);
+    if (cleaned.includes('::')) {
+      const tail = cleaned.split('::').pop();
+      if (tail) candidates.add(tail.toLowerCase());
+    }
+    if (cleaned.includes('.')) {
+      const tail = cleaned.split('.').pop();
+      if (tail) candidates.add(tail.toLowerCase());
+    }
+
+    let found = false;
+    for (const c of candidates) {
+      try {
+        if (stmt.get(c)) {
+          found = true;
+          break;
+        }
+      } catch {
+        // Ignore transient SQL errors; treat as miss.
+      }
+    }
+    if (found) indexedCount++;
+    else missingTokens.push(cleaned);
+  }
+
+  return { codeTokens, indexedCount, missingTokens };
+}
+
 /**
  * Resolve expanded glossary stems + routed scopes to top concrete indexed symbols.
  */
@@ -1542,29 +1616,92 @@ export function expandQueryWithGlossary(
   const maxSeeds = options.maxSeeds ?? 10;
   const hasCjk = HAS_CJK_RE.test(query);
 
-  // Stay 100% silent on pure code-identifier bags (`ObTxDesc ObTxSavePoint rollback_to_explicit_savepoint`)
-  // with no CJK and no natural-language English words — Explore's native exact resolver handles them directly.
+  let effectiveQuery = query;
+  let hallucinatedRecovery = false;
+
+  // For pure-ASCII queries with code-shaped tokens (`ObTxDesc rollback_to_explicit_savepoint`,
+  // `ra_proc response_error`, or hallucinated `ue_cell_ctxt olla_offsets cqi_offsets`):
+  //   - If the tokens are REAL indexed symbols (majority exist in `nodes`), stay 100% silent so
+  //     Explore's native exact resolver handles them untouched.
+  //   - If majority/all code-shaped tokens do NOT exist in `nodes`, the agent likely guessed
+  //     unverified snake_case/CamelCase identifiers from a Chinese/domain requirement — split them
+  //     into atomic stems and recover real codebase symbols via the scoped glossary!
   if (options.onlyWhenCjkOrTranslated !== false && !hasCjk) {
     const rawTokens = query.trim().split(/\s+/).filter(Boolean);
-    if (rawTokens.length > 0 && rawTokens.every(t => isCodeShapedIdentifier(t.replace(/^[("'\[`]+|[)"'\]`,;:.]+$/g, '')))) {
-      return null;
+    const cleanedTokens = rawTokens
+      .map(t => t.replace(/^[("'\[`]+|[)"'\]`,;:.]+$/g, ''))
+      .filter(Boolean);
+    const allCodeOrFile =
+      cleanedTokens.length > 0 &&
+      cleanedTokens.every(t => isCodeShapedIdentifier(t) || isFileLikeToken(t));
+
+    const { codeTokens, indexedCount, missingTokens } = classifyCodeTokensInIndex(db, cleanedTokens);
+
+    if (allCodeOrFile) {
+      const majorityMissing =
+        missingTokens.length > 0 &&
+        (indexedCount === 0 || missingTokens.length > codeTokens.length / 2);
+      if (!majorityMissing) {
+        return null;
+      }
+      const splitParts: string[] = [];
+      const seenParts = new Set<string>();
+      for (const tok of cleanedTokens) {
+        if (isFileLikeToken(tok)) continue;
+        for (const part of splitCompoundIdentifier(tok)) {
+          if (!seenParts.has(part)) {
+            seenParts.add(part);
+            splitParts.push(part);
+          }
+        }
+      }
+      if (splitParts.length === 0) return null;
+      effectiveQuery = splitParts.join(' ');
+      hallucinatedRecovery = true;
+    } else if (codeTokens.length >= 2 && missingTokens.length > codeTokens.length / 2) {
+      // Mixed query like `ue_cell ul_olla dl_olla process_nack cqi report`:
+      // expand the missing compound tokens into atomic stems while keeping plain words intact.
+      const missingSet = new Set(missingTokens);
+      const rebuilt: string[] = [];
+      const seenParts = new Set<string>();
+      for (const tok of cleanedTokens) {
+        const parts = missingSet.has(tok) ? splitCompoundIdentifier(tok) : [tok.toLowerCase()];
+        for (const p of parts) {
+          if (p.length >= 2 && !seenParts.has(p)) {
+            seenParts.add(p);
+            rebuilt.push(p);
+          }
+        }
+      }
+      if (rebuilt.length > 0) {
+        effectiveQuery = rebuilt.join(' ');
+        hallucinatedRecovery = true;
+      }
     }
   }
 
-  const matched = matchQueryAgainstGlossary(glossary, query);
+  const matched = matchQueryAgainstGlossary(glossary, effectiveQuery);
 
   const hasTranslation = matched.matches.some(m => {
     const qNorm = normalizeQueryText(m.queryTerm);
     return HAS_CJK_RE.test(qNorm) || qNorm !== m.stem || m.matchSource !== 'exact_alias';
   });
 
-  // For pure English/identifier queries with no translation and no fuzzy hints, stay silent
+  // For pure English/identifier queries with no translation, no hallucinated-identifier recovery,
+  // and no fuzzy hints, stay silent.
   if (
     options.onlyWhenCjkOrTranslated !== false &&
     !hasCjk &&
     !hasTranslation &&
+    !hallucinatedRecovery &&
     matched.scopeHints.length === 0
   ) {
+    return null;
+  }
+
+  // On hallucinated-identifier recovery, require at least one real domain stem or routed scope
+  // so completely nonexistent gibberish (`foo_bar_baz`) stays silent instead of noisy hints.
+  if (hallucinatedRecovery && matched.domainStems.length === 0 && matched.routedScopes.length === 0) {
     return null;
   }
 

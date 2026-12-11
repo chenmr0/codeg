@@ -402,6 +402,29 @@ int smf_sm_release_session(smf_sm_ctx_t *ctx) {
     });
     expect(longMiss?.unmatchedTokens).toContain('nonexistent_xyz_handler_999');
 
+    // 4f. Verify Hallucinated-Identifier Recovery vs Real-Symbol Silence:
+    //   - Real indexed exact symbol bag stays 100% silent (zero interference)
+    const realSymBag = expandQueryWithGlossary(loaded, db, 'upf_pfcp_find_far');
+    expect(realSymBag).toBeNull();
+
+    //   - Completely nonexistent gibberish snake_case stays silent (no false seeding)
+    const gibberishBag = expandQueryWithGlossary(loaded, db, 'foobar_baz_qux nonexistent_fake_fn');
+    expect(gibberishBag).toBeNull();
+
+    //   - Hallucinated snake_case identifiers built from real domain stems (`upf_far_rule_lookup`)
+    //     are split and recovered via the scoped glossary, even in locate mode (`includeCode: false`)!
+    const hallucinatedExp = expandQueryWithGlossary(loaded, db, 'upf_far_rule_lookup pfcp_far_handler');
+    expect(hallucinatedExp).not.toBeNull();
+    expect(hallucinatedExp!.seedCandidates.some(s => s.name === 'upf_pfcp_find_far')).toBe(true);
+
+    const locateRecoveredRes = await new UpstreamExplore(createUpstreamExploreGraph(cg, { likePrefilter: false }), {
+      names: { explore: 'codegraph explore', node: 'codegraph node' },
+      served: new Set(['explore', 'node']),
+    }).execute('codegraph_explore', { query: 'upf_far_rule_lookup pfcp_far_handler', includeCode: false });
+    const locateRecoveredText = locateRecoveredRes.content.map(c => c.text).join('\n');
+    expect(locateRecoveredText).toContain('**Glossary**');
+    expect(locateRecoveredText).toContain('upf_pfcp_find_far');
+
     // 5. Verify `removeDirectory` (`codegraph uninit`) preserves `glossaries/`
     cg.close();
     await cg.whenIdle();
