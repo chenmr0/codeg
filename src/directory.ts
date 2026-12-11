@@ -238,16 +238,19 @@ export function removeDirectory(projectRoot: string, directoryName?: string): vo
     return;
   }
 
-  // Trial versions allowed a user-authored file here. Leave its contents alone
-  // when uninstalling an index created by one of those versions.
-  const legacyFilename = 'term-mappings.json';
+  // Leave user-authored or generated lexical assets (legacy term-mappings.json
+  // and scoped glossaries/) intact when cleaning index generations.
   const entries = fs.readdirSync(codegraphDir);
-  const retained = entries.includes(legacyFilename) ? legacyFilename :
-    fs.lstatSync(path.join(codegraphDir, legacyFilename), { throwIfNoEntry: false }) &&
-      entries.find(entry => entry.toLowerCase() === legacyFilename);
-  if (retained) {
+  const retainedNames = new Set<string>();
+  for (const entry of entries) {
+    const lower = entry.toLowerCase();
+    if (lower === 'term-mappings.json' || lower === 'glossaries') {
+      retainedNames.add(entry);
+    }
+  }
+  if (retainedNames.size > 0) {
     for (const entry of entries) {
-      if (entry !== retained) fs.rmSync(path.join(codegraphDir, entry), { recursive: true, force: true });
+      if (!retainedNames.has(entry)) fs.rmSync(path.join(codegraphDir, entry), { recursive: true, force: true });
     }
   } else {
     fs.rmSync(codegraphDir, { recursive: true, force: true });

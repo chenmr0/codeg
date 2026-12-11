@@ -1,0 +1,395 @@
+/**
+ * CLI handlers for `codegraph glossary` subcommands:
+ *   - `codegraph glossary generate [path]`
+ *   - `codegraph glossary check [path]`
+ *   - `codegraph glossary lookup <query...> [--path <path>]`
+ */
+
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import type { SqliteDatabase } from '../db/sqlite-adapter';
+import {
+  detectAvailableProviders,
+  expandQueryWithGlossary,
+  formatGlossaryBanner,
+  generateRepoGlossary,
+  GLOSSARIES_SUBDIR,
+  loadRepoGlossary,
+  verifyAbbreviationExpansion,
+  type GlossaryLLMProviderName,
+  type VerificationStatus,
+} from '../glossary';
+
+export interface GlossaryGenerateCliOptions {
+  provider?: string;
+  model?: string;
+  apiBase?: string;
+  apiKey?: string;
+  llmCmd?: string;
+  llmBin?: string;
+  effort?: string;
+  timeout?: string;
+  scopes?: string;
+  exclude?: string;
+  includeGenerated?: boolean;
+  scopeDepth?: string;
+  maxStemsPerScope?: string;
+  maxGlobalStems?: string;
+  minFreq?: string;
+  minFileFreq?: string;
+  samples?: string;
+  batchSize?: string;
+  concurrency?: string;
+  noRetry?: boolean;
+  emitInRepo?: boolean;
+  refresh?: boolean;
+  dryRun?: boolean;
+  exportPrompts?: string;
+  importResponses?: string;
+  json?: boolean;
+}
+
+const VALID_PROVIDERS = new Set<GlossaryLLMProviderName>([
+  'auto', 'agy', 'codeagent', 'claude', 'codex', 'openai', 'ollama', 'cmd', 'none',
+]);
+
+function parsePositiveInt(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) {
+    throw new Error(`--${name} must be a positive integer (got "${raw}")`);
+  }
+  return n;
+}
+
+export async function runGlossaryGenerate(
+  db: SqliteDatabase,
+  projectRoot: string,
+  dataDir: string,
+  opts: GlossaryGenerateCliOptions,
+): Promise<number> {
+  const providerRaw = (opts.provider || 'auto').toLowerCase() as GlossaryLLMProviderName;
+  if (!VALID_PROVIDERS.has(providerRaw)) {
+    throw new Error(`Invalid --provider "${opts.provider}". Valid values: ${[...VALID_PROVIDERS].join(', ')}`);
+  }
+
+  const effortRaw = (opts.effort || 'low').toLowerCase();
+  if (!['none', 'low', 'medium', 'high'].includes(effortRaw)) {
+    throw new Error(`Invalid --effort "${opts.effort}". Valid values: none, low, medium, high`);
+  }
+
+  const scopes = opts.scopes
+    ? opts.scopes.split(',').map(s => s.trim()).filter(Boolean)
+    : undefined;
+  const excludePatterns = opts.exclude
+    ? opts.exclude.split(',').map(s => s.trim()).filter(Boolean)
+    : undefined;
+
+  const log = opts.json ? undefined : (msg: string) => process.stderr.write(`[glossary] ${msg}\n`);
+
+  const result = await generateRepoGlossary(db, {
+    projectRoot,
+    dataDir,
+    providerConfig: {
+      provider: providerRaw,
+      model: opts.model,
+      apiBase: opts.apiBase,
+      apiKey: opts.apiKey,
+      llmCmd: opts.llmCmd,
+      llmBin: opts.llmBin,
+      effort: effortRaw as 'none' | 'low' | 'medium' | 'high',
+      timeoutMs: opts.timeout ? parsePositiveInt(opts.timeout, 120, 'timeout') * 1000 : 120_000,
+      cwd: projectRoot,
+    },
+    scopes,
+    excludePatterns,
+    includeGenerated: Boolean(opts.includeGenerated),
+    scopeDepth: opts.scopeDepth !== undefined ? parsePositiveInt(opts.scopeDepth, 2, 'scope-depth') : undefined,
+    maxStemsPerScope: parsePositiveInt(opts.maxStemsPerScope, 80, 'max-stems-per-scope'),
+    maxGlobalStems: parsePositiveInt(opts.maxGlobalStems, 120, 'max-global-stems'),
+    minFreq: parsePositiveInt(opts.minFreq, 3, 'min-freq'),
+    minFileFreq: parsePositiveInt(opts.minFileFreq, 1, 'min-file-freq'),
+    samplesPerStem: parsePositiveInt(opts.samples, 6, 'samples'),
+    batchSize: parsePositiveInt(opts.batchSize, 20, 'batch-size'),
+    concurrency: parsePositiveInt(opts.concurrency, 2, 'concurrency'),
+    retryFailedVerification: !opts.noRetry,
+    emitInRepo: Boolean(opts.emitInRepo),
+    refreshCache: Boolean(opts.refresh),
+    dryRun: Boolean(opts.dryRun),
+    exportPromptsPath: opts.exportPrompts,
+    importResponsesPath: opts.importResponses,
+    onProgress: log,
+  });
+
+  if (opts.json) {
+    console.log(JSON.stringify({
+      projectRoot,
+      glossaryDir: result.glossaryDir,
+      dryRun: Boolean(opts.dryRun),
+      availableProviders: detectAvailableProviders(),
+      snapshot: {
+        repoName: result.snapshot.repoName,
+        totalFiles: result.snapshot.totalFiles,
+        nonGeneratedFiles: result.snapshot.nonGeneratedFiles,
+        totalSymbols: result.snapshot.totalSymbols,
+        totalUniqueStems: result.snapshot.totalUniqueStems,
+        roninSplitCount: result.snapshot.roninSplitCount,
+        scopes: result.snapshot.scopes.map(s => ({
+          id: s.id,
+          fileCount: s.fileCount,
+          symbolCount: s.symbolCount,
+          candidateCount: s.candidates.length,
+          topStems: s.candidates.slice(0, 12).map(c => c.stem),
+        })),
+      },
+      manifest: result.manifest,
+      emittedRepoFiles: result.emittedRepoFiles,
+      stats: result.stats,
+    }, null, 2));
+    return 0;
+  }
+
+  console.log(`\nRepository Glossary (${result.snapshot.repoName})`);
+  console.log(`  Indexed files:      ${result.snapshot.totalFiles} (${result.snapshot.nonGeneratedFiles} active hand-written)`);
+  console.log(`  Active symbols:     ${result.snapshot.totalSymbols}`);
+  console.log(`  Unique stems:       ${result.snapshot.totalUniqueStems} (Ronin compound splits: ${result.snapshot.roninSplitCount})`);
+  console.log(`  Scopes extracted:   ${result.snapshot.scopes.length}`);
+  console.log(`  LLM batches:        ${result.stats.batchesCalled}/${result.stats.batchesPlanned} called (${result.stats.cacheHits} cached)`);
+
+  if (opts.dryRun) {
+    console.log('\nDry-run scope breakdown (top stems per scope):');
+    for (const s of result.snapshot.scopes) {
+      const top = s.candidates.slice(0, 10).map(c => `${c.stem}(${c.symbolFreq})`).join(', ');
+      console.log(`  - ${s.id.padEnd(20)} files=${String(s.fileCount).padStart(3)}  stems=${String(s.candidates.length).padStart(3)}  top: ${top}`);
+    }
+    return 0;
+  }
+
+  console.log(`  Total terms:        ${result.manifest.totalTerms}`);
+  console.log(`  Verified:           ${result.stats.verifiedCount} verified + ${result.stats.conventionalCount} conventional`);
+  console.log(`  Needs review:       ${result.stats.needsReviewCount}`);
+  if (result.stats.retriedItems > 0) {
+    console.log(`  Self-corrected:     ${result.stats.recoveredOnRetry}/${result.stats.retriedItems} recovered on supersequence retry`);
+  }
+  console.log(`  Duration:           ${(result.stats.durationMs / 1000).toFixed(1)}s`);
+  console.log(`  Output directory:   ${result.glossaryDir}`);
+  if (result.emittedRepoFiles.length > 0) {
+    console.log(`  In-repo Contextive: ${result.emittedRepoFiles.length} file(s) emitted`);
+  }
+  return 0;
+}
+
+export interface GlossaryCheckReport {
+  glossaryDir: string;
+  exists: boolean;
+  scopeCount: number;
+  totalTerms: number;
+  byStatus: Record<VerificationStatus, number>;
+  liveVerificationFailures: Array<{
+    scope: string;
+    stem: string;
+    english: string;
+    reason: string;
+  }>;
+  zeroHitStems: Array<{
+    scope: string;
+    stem: string;
+  }>;
+  scopes: Array<{
+    scope: string;
+    file: string;
+    termCount: number;
+    verified: number;
+    needsReview: number;
+  }>;
+}
+
+export function runGlossaryCheck(
+  db: SqliteDatabase,
+  projectRoot: string,
+  dataDir: string,
+  options: { json?: boolean } = {},
+): number {
+  const glossaryDir = path.join(dataDir, GLOSSARIES_SUBDIR);
+  const loaded = loadRepoGlossary(dataDir, projectRoot);
+
+  const byStatus: Record<VerificationStatus, number> = {
+    verified: 0,
+    conventional: 0,
+    needs_review: 0,
+    unverified: 0,
+  };
+
+  if (!loaded) {
+    const empty: GlossaryCheckReport = {
+      glossaryDir,
+      exists: fs.existsSync(glossaryDir),
+      scopeCount: 0,
+      totalTerms: 0,
+      byStatus,
+      liveVerificationFailures: [],
+      zeroHitStems: [],
+      scopes: [],
+    };
+    if (options.json) console.log(JSON.stringify(empty, null, 2));
+    else console.log(`No glossary files found under ${glossaryDir}. Run "codegraph glossary generate" first.`);
+    return 2;
+  }
+
+  let hasVocab = false;
+  try {
+    hasVocab = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='name_segment_vocab'").get())
+      && Boolean(db.prepare('SELECT 1 FROM name_segment_vocab LIMIT 1').get());
+  } catch {
+    hasVocab = false;
+  }
+
+  const vocabProbe = hasVocab
+    ? db.prepare('SELECT 1 FROM name_segment_vocab WHERE segment = ? LIMIT 1')
+    : null;
+  const likeProbe = db.prepare("SELECT 1 FROM nodes WHERE lower(name) LIKE ? AND kind NOT IN ('file','import') LIMIT 1");
+
+  const liveVerificationFailures: GlossaryCheckReport['liveVerificationFailures'] = [];
+  const zeroHitStems: GlossaryCheckReport['zeroHitStems'] = [];
+  const scopes: GlossaryCheckReport['scopes'] = [];
+
+  for (const doc of loaded.documents) {
+    let scVer = 0;
+    let scReview = 0;
+
+    for (const term of doc.terms) {
+      byStatus[term.verification]++;
+      if (term.verification === 'verified' || term.verification === 'conventional') scVer++;
+      else scReview++;
+
+      // Re-run deterministic supersequence verification to validate human edits too
+      const check = verifyAbbreviationExpansion(term.stem, term.english);
+      if (!check.passed) {
+        liveVerificationFailures.push({
+          scope: doc.scope,
+          stem: term.stem,
+          english: term.english,
+          reason: check.reason,
+        });
+      }
+
+      // Check stem presence in live CodeGraph index
+      const hitVocab = vocabProbe ? Boolean(vocabProbe.get(term.stem)) : false;
+      const hitLike = hitVocab ? true : Boolean(likeProbe.get(`%${term.stem}%`));
+      if (!hitLike) {
+        zeroHitStems.push({ scope: doc.scope, stem: term.stem });
+      }
+    }
+
+    scopes.push({
+      scope: doc.scope,
+      file: doc.filePath ?? '',
+      termCount: doc.terms.length,
+      verified: scVer,
+      needsReview: scReview,
+    });
+  }
+
+  const totalTerms = loaded.documents.reduce((acc, d) => acc + d.terms.length, 0);
+  const report: GlossaryCheckReport = {
+    glossaryDir,
+    exists: true,
+    scopeCount: loaded.documents.length,
+    totalTerms,
+    byStatus,
+    liveVerificationFailures,
+    zeroHitStems,
+    scopes,
+  };
+
+  if (options.json) {
+    console.log(JSON.stringify(report, null, 2));
+  } else {
+    console.log(`\nGlossary Check (${glossaryDir})`);
+    console.log(`  Scopes:             ${report.scopeCount}`);
+    console.log(`  Total terms:        ${report.totalTerms}`);
+    console.log(`  Verified:           ${byStatus.verified} verified, ${byStatus.conventional} conventional`);
+    console.log(`  Needs review:       ${byStatus.needs_review} needs_review, ${byStatus.unverified} unverified`);
+    console.log(`  Index zero-hits:    ${zeroHitStems.length}`);
+    console.log('\nPer-scope summary:');
+    for (const s of scopes) {
+      console.log(`  - ${s.scope.padEnd(20)} terms=${String(s.termCount).padStart(3)}  verified=${String(s.verified).padStart(3)}  review=${String(s.needsReview).padStart(3)}`);
+    }
+    if (liveVerificationFailures.length > 0) {
+      console.log('\nTerms needing review (supersequence check):');
+      for (const f of liveVerificationFailures.slice(0, 20)) {
+        console.log(`  [${f.scope}] ${f.stem} -> "${f.english}" (${f.reason})`);
+      }
+      if (liveVerificationFailures.length > 20) {
+        console.log(`  ... and ${liveVerificationFailures.length - 20} more`);
+      }
+    }
+  }
+
+  return liveVerificationFailures.length > 0 || zeroHitStems.length > 0 ? 1 : 0;
+}
+
+export function runGlossaryLookup(
+  db: SqliteDatabase,
+  projectRoot: string,
+  dataDir: string,
+  query: string,
+  options: { limit?: number; json?: boolean } = {},
+): number {
+  const loaded = loadRepoGlossary(dataDir, projectRoot);
+  if (!loaded) {
+    if (options.json) {
+      console.log(JSON.stringify({ query, error: 'No glossary loaded' }, null, 2));
+    } else {
+      console.log(`No glossary files found under ${path.join(dataDir, GLOSSARIES_SUBDIR)}. Run "codegraph glossary generate" first.`);
+    }
+    return 2;
+  }
+
+  const expansion = expandQueryWithGlossary(loaded, db, query, {
+    maxSeeds: options.limit ?? 12,
+    onlyWhenCjkOrTranslated: false,
+  });
+
+  if (options.json) {
+    console.log(JSON.stringify(expansion ?? { query, matches: [], seedCandidates: [] }, null, 2));
+    return 0;
+  }
+
+  if (!expansion) {
+    console.log(`No glossary matches for "${query}".`);
+    return 0;
+  }
+
+  const banner = formatGlossaryBanner(expansion);
+  if (banner) console.log(`\n${banner}`);
+  console.log(`  Routed scopes:   ${expansion.routedScopes.length > 0 ? expansion.routedScopes.join(', ') : '(all scopes)'}`);
+  console.log(`  Domain stems:    ${expansion.domainStems.join(', ') || '(none)'}`);
+  console.log(`  Expanded stems:  ${expansion.expandedStems.join(', ') || '(none)'}`);
+  if (expansion.unmatchedTokens.length > 0) {
+    console.log(`  Unmatched:       ${expansion.unmatchedTokens.join(', ')}`);
+  }
+
+  if (expansion.matches.length > 0) {
+    console.log('\nMatched Glossary Terms:');
+    for (const m of expansion.matches) {
+      const src = m.matchSource && m.matchSource !== 'exact_alias' ? `, ${m.matchSource}` : '';
+      console.log(`  - "${m.queryTerm}" -> ${m.stem} (${m.english}${m.zh ? ` / ${m.zh}` : ''}) [${m.scope}, ${m.verification}${src}]`);
+    }
+  }
+
+  if (expansion.seedCandidates.length > 0) {
+    console.log('\nTop Resolved Symbol Seeds:');
+    for (const s of expansion.seedCandidates) {
+      const roles = s.roleTags.length > 0 ? ` [${s.roleTags.join(',')}]` : '';
+      const scoped = s.inRoutedScope ? ' *scope*' : '';
+      console.log(
+        `  - ${s.kind.padEnd(10)} ${s.name} (${s.filePath}:${s.startLine})  score=${s.score.toFixed(1)}  stems=[${s.matchedStems.join(',')}]${scoped}${roles}`,
+      );
+    }
+  } else {
+    console.log('\nNo matching indexed symbols found.');
+  }
+
+  return 0;
+}

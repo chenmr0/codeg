@@ -6,6 +6,11 @@ import type { SqliteDatabase } from '../upstream-explore/db/sqlite-adapter';
 import { loadDeprioritizePatterns } from '../upstream-explore/project-config';
 import { detectGeneratedFile } from '../upstream-explore/extraction/generated-detection';
 import { ExploreSourceSnapshots } from './explore-source';
+import {
+  expandQueryWithGlossary,
+  formatGlossaryBanner,
+  loadRepoGlossary,
+} from '../glossary';
 import ignore from 'ignore';
 import * as path from 'path';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -243,8 +248,68 @@ export function createUpstreamExploreGraph(cg: CodeGraph, options: { likePrefilt
       return matcher.ignores(rel.split(path.sep).join('/'));
     } catch { return false; }
   });
+  const api = createExploreGraphApi(cg.getProjectRoot(), queries, () => ensureVocabulary(db, queries));
+  let lastGlossaryExpansion: {
+    banner: string;
+    hintLine: string;
+    expandedStems: string[];
+    routedScopes: string[];
+    seedNodeIds: string[];
+  } | null = null;
+
   return {
-    ...createExploreGraphApi(cg.getProjectRoot(), queries, () => ensureVocabulary(db, queries)),
+    ...api,
+    findRelevantContext: (query, findOptions) => {
+      lastGlossaryExpansion = null;
+      let glossarySeedNodes: Array<{ node: NonNullable<ReturnType<typeof queries.getNodeById>>; score: number }> = [];
+      let glossaryStems: string[] = [];
+
+      if (process.env.CODEGRAPH_DISABLE_GLOSSARY !== '1') {
+        try {
+          const glossary = loadRepoGlossary(cg.getDataDirectory(), cg.getProjectRoot());
+          if (glossary) {
+            ensureVocabulary(db, queries);
+            const expansion = expandQueryWithGlossary(glossary, db, query, {
+              maxSeeds: 10,
+              onlyWhenCjkOrTranslated: true,
+            });
+            if (
+              expansion &&
+              (expansion.seedCandidates.length > 0 || expansion.matches.length > 0 || expansion.hintLine.length > 0)
+            ) {
+              const seen = new Set<string>();
+              for (const cand of expansion.seedCandidates) {
+                if (seen.has(cand.nodeId)) continue;
+                const node = queries.getNodeById(cand.nodeId);
+                if (!node) continue;
+                seen.add(cand.nodeId);
+                glossarySeedNodes.push({ node, score: cand.score });
+              }
+              glossaryStems = expansion.expandedStems;
+              lastGlossaryExpansion = {
+                banner: formatGlossaryBanner(expansion),
+                hintLine: expansion.hintLine,
+                expandedStems: expansion.expandedStems,
+                routedScopes: expansion.routedScopes,
+                seedNodeIds: glossarySeedNodes.map(s => s.node.id),
+              };
+            }
+          }
+        } catch {
+          // Optional glossary assets must never prevent normal Explore retrieval.
+        }
+      }
+
+      if (glossarySeedNodes.length > 0 || glossaryStems.length > 0) {
+        return api.findRelevantContext(query, {
+          ...findOptions,
+          glossarySeedNodes,
+          glossaryStems,
+        });
+      }
+      return api.findRelevantContext(query, findOptions);
+    },
+    getLastGlossaryExpansion: () => lastGlossaryExpansion,
     getVerifiedSource: file => snapshots.get(file).content,
   };
 }

@@ -21,6 +21,14 @@ export interface ExploreGraph extends Pick<QueryBuilder,
  getFiles(): FileRecord[];
  /** Hash-verified bytes shared within this exploration only. */
  getVerifiedSource?(path: string): string | undefined;
+ /** Optional glossary expansion summary from the most recent findRelevantContext call. */
+ getLastGlossaryExpansion?(): {
+  banner: string;
+  hintLine: string;
+  expandedStems: string[];
+  routedScopes: string[];
+  seedNodeIds: string[];
+ } | null;
  generatedFilePredicate(paths: Iterable<string>): (path: string) => boolean;
  ambientDeclarationFilePredicate(paths: Iterable<string>): (path: string) => boolean;
 }

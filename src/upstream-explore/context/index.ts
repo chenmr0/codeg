@@ -218,6 +218,8 @@ const DEFAULT_FIND_OPTIONS: Required<Omit<FindRelevantContextOptions, 'queryInte
   edgeKinds: [],
   nodeKinds: HIGH_VALUE_NODE_KINDS, // Filter out imports/exports by default
   seedNames: [],         // Segment-vocab supplement — filled by the facade
+  glossarySeedNodes: [],
+  glossaryStems: [],
 };
 
 // Re-export the low-confidence sentinel (defined in a dependency-free leaf so
@@ -524,7 +526,8 @@ export class ContextBuilder {
 
     // Step 2: Look up exact matches for extracted symbols
     let exactMatches: SearchResult[] = [];
-    if (symbolsFromQuery.length > 0 || opts.seedNames.length > 0) {
+    const glossarySeedIds = new Set<string>();
+    if (symbolsFromQuery.length > 0 || opts.seedNames.length > 0 || opts.glossarySeedNodes.length > 0) {
       try {
         if (symbolsFromQuery.length > 0) {
           // Get more results so we can apply co-location boosting before trimming
@@ -554,6 +557,27 @@ export class ContextBuilder {
             exactMatches.push({ ...r, score: r.score * 0.6 });
           }
           logDebug('Segment seed matches', { seedNames: opts.seedNames, added: known.size });
+        }
+
+        // Step 2b (glossary): scoped repository glossary seeds deterministically
+        // expanded from Chinese/business terminology -> C/C++ stems. Normalized
+        // into the exact-match score range while preserving relative stem-hit
+        // and static-role ranking, never displacing explicitly named symbols.
+        if (opts.glossarySeedNodes.length > 0) {
+          const knownGlossary = new Set(exactMatches.map((r) => r.node.id));
+          const maxRawScore = Math.max(1, ...opts.glossarySeedNodes.map((g) => g.score));
+          for (const item of opts.glossarySeedNodes.slice(0, Math.ceil(opts.searchLimit * 3))) {
+            if (opts.nodeKinds && opts.nodeKinds.length > 0 && !opts.nodeKinds.includes(item.node.kind)) continue;
+            glossarySeedIds.add(item.node.id);
+            if (knownGlossary.has(item.node.id)) continue;
+            knownGlossary.add(item.node.id);
+            // Scale into 12..32 so top multi-stem scoped glossary hits compete
+            // cleanly against noisy single-token FTS hits on mixed queries (e.g.
+            // "UPF 转发动作规则") while staying below explicit named identifiers.
+            const normalizedScore = 12 + 20 * Math.min(1, item.score / maxRawScore);
+            exactMatches.push({ node: item.node, score: normalizedScore });
+          }
+          logDebug('Glossary seed matches', { added: glossarySeedIds.size });
         }
 
         // Co-location boost: when multiple extracted symbols appear in the same file,
@@ -806,7 +830,12 @@ export class ContextBuilder {
     // than nodes matching just one generic term. Without this, "ExecutionUtils"
     // (matches only "execution") fills budget slots meant for "ShardSearchRequest"
     // (matches "shard" + "search" + "request").
-    const queryTermsForBoost = extractSearchTerms(query).slice(0, MAX_QUERY_TERMS);
+    const queryTermsForBoost = [
+      ...new Set([
+        ...extractSearchTerms(query),
+        ...opts.glossaryStems.map(s => s.toLowerCase()),
+      ]),
+    ].slice(0, MAX_QUERY_TERMS);
     if (queryTermsForBoost.length >= 2) {
       // Group terms that are substrings of each other (stem variants of the same
       // root word). "indexed", "indexe", "index" should count as ONE concept match,
@@ -872,6 +901,9 @@ export class ContextBuilder {
         } else if (distinctiveExactMatchIds.has(result.node.id)) {
           // Exact match on a distinctive identifier the user explicitly named —
           // keep full score (e.g. "LiveEditMode DevServerPreview").
+        } else if (glossarySeedIds.has(result.node.id)) {
+          // Resolved from the scoped repository glossary bridging Chinese/business
+          // terminology to C/C++ stems — retain full glossary score.
         } else if (exactMatchIds.has(result.node.id)) {
           // Exact match on a COMMON word (e.g. "flat" → FLAT): high-scoring noise
           // inflated by the +exact-name bonus, corroborated by no other query

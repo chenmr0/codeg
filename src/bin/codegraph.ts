@@ -2307,6 +2307,132 @@ program
   });
 
 /**
+ * codegraph glossary <generate|check|lookup>
+ *
+ * Offline repository-specific scoped stem/abbreviation glossary generator,
+ * verifier, and online query expansion inspector.
+ */
+const glossaryCmd = program
+  .command('glossary')
+  .description('Generate, validate, and test scoped repository stem/abbreviation glossaries (*.glossary.yml)');
+
+glossaryCmd
+  .command('generate [path]')
+  .description('Extract subsystem-scoped stems from CodeGraph DB and expand abbreviations via local agent harness or LLM')
+  .option('--provider <name>', 'LLM provider: auto, agy, codeagent, claude, codex, openai, ollama, cmd, none', 'auto')
+  .option('--model <model>', 'Model override for the chosen provider')
+  .option('--api-base <url>', 'Base URL for OpenAI-compatible or Ollama API')
+  .option('--api-key <key>', 'API key for OpenAI-compatible API (or set OPENAI_API_KEY / CODEGRAPH_LLM_API_KEY)')
+  .option('--llm-cmd <command>', 'Custom shell command for --provider cmd (reads prompt from stdin, prints response to stdout)')
+  .option('--llm-bin <path>', 'Explicit path to harness CLI executable (e.g. codeagentcli.exe; or set CODEGRAPH_LLM_BIN)')
+  .option('--effort <level>', 'Reasoning effort for harness CLIs (none|low|medium|high)', 'low')
+  .option('--timeout <seconds>', 'Per-batch LLM timeout in seconds', '120')
+  .option('--scopes <list>', 'Comma-separated subset of scopes to generate (e.g. _global,src/amf,src/smf,src/upf)')
+  .option('--exclude <list>', 'Comma-separated directory prefixes to exclude')
+  .option('--include-generated', 'Include generated codegen files (excluded by default)')
+  .option('--scope-depth <number>', 'Override automatic subsystem directory depth')
+  .option('--max-stems-per-scope <number>', 'Maximum domain stems kept per subsystem scope', '80')
+  .option('--max-global-stems <number>', 'Maximum shared/engineering stems kept in _global', '120')
+  .option('--min-freq <number>', 'Minimum symbol frequency for a stem to qualify', '3')
+  .option('--min-file-freq <number>', 'Minimum distinct file frequency for a stem to qualify', '1')
+  .option('--samples <number>', 'Co-occurrence symbol samples per stem', '6')
+  .option('--batch-size <number>', 'Stems per LLM request batch', '20')
+  .option('--concurrency <number>', 'Concurrent LLM calls', '2')
+  .option('--no-retry', 'Disable 1-shot retry for stems failing supersequence verification')
+  .option('--emit-in-repo', 'Also write Contextive *.glossary.yml files into repository subsystem directories')
+  .option('--refresh', 'Ignore cached expansions and re-expand all stems')
+  .option('--dry-run', 'Run deterministic extraction, Ronin splitting, and scoping without calling an LLM')
+  .option('--export-prompts <file>', 'Export LLM prompt batches to a JSONL file for offline execution')
+  .option('--import-responses <file>', 'Import LLM batch responses from a JSONL file and run verification + YAML emission')
+  .option('-j, --json', 'Output JSON report')
+  .action(async (pathArg: string | undefined, options: Record<string, unknown>) => {
+    const projectPath = resolveProjectPath(pathArg);
+    try {
+      if (!isQueryProject(projectPath)) {
+        error(`CodeGraph not initialized in ${projectPath}. Run "codegraph init" first.`);
+        process.exit(1);
+      }
+      const { default: CodeGraph } = await loadCodeGraph();
+      const { runGlossaryGenerate } = await import('../cli/glossary');
+      const cg = await openQueryGraph(CodeGraph, projectPath);
+      try {
+        const db = cg.getExploreQueryConnection();
+        const exitCode = await runGlossaryGenerate(db, cg.getProjectRoot(), cg.getDataDirectory(), options as any);
+        process.exitCode = exitCode;
+      } finally {
+        cg.close();
+        await cg.whenIdle();
+      }
+    } catch (err) {
+      error(`Glossary generation failed: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  });
+
+glossaryCmd
+  .command('check [path]')
+  .description('Verify scoped *.glossary.yml files against supersequence rules and the live CodeGraph index')
+  .option('-j, --json', 'Output JSON report')
+  .action(async (pathArg: string | undefined, options: { json?: boolean }) => {
+    const projectPath = resolveProjectPath(pathArg);
+    try {
+      if (!isQueryProject(projectPath)) {
+        error(`CodeGraph not initialized in ${projectPath}. Run "codegraph init" first.`);
+        process.exit(1);
+      }
+      const { default: CodeGraph } = await loadCodeGraph();
+      const { runGlossaryCheck } = await import('../cli/glossary');
+      const cg = await openQueryGraph(CodeGraph, projectPath);
+      try {
+        const db = cg.getExploreQueryConnection();
+        const exitCode = runGlossaryCheck(db, cg.getProjectRoot(), cg.getDataDirectory(), options);
+        process.exitCode = exitCode;
+      } finally {
+        cg.close();
+        await cg.whenIdle();
+      }
+    } catch (err) {
+      error(`Glossary check failed: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  });
+
+glossaryCmd
+  .command('lookup <query...>')
+  .description('Inspect deterministic glossary scope routing, stem expansion, and top symbol seeds for a query')
+  .option('-p, --path <path>', 'Project path')
+  .option('-l, --limit <number>', 'Maximum symbol seeds to show', '12')
+  .option('-j, --json', 'Output JSON report')
+  .action(async (words: string[], options: { path?: string; limit?: string; json?: boolean }) => {
+    const projectPath = resolveProjectPath(options.path);
+    const query = words.join(' ');
+    try {
+      if (!isQueryProject(projectPath)) {
+        error(`CodeGraph not initialized in ${projectPath}. Run "codegraph init" first.`);
+        process.exit(1);
+      }
+      const { default: CodeGraph } = await loadCodeGraph();
+      const { runGlossaryLookup } = await import('../cli/glossary');
+      const cg = await openQueryGraph(CodeGraph, projectPath);
+      try {
+        const db = cg.getExploreQueryConnection();
+        const limit = parseInt(options.limit || '12', 10);
+        const exitCode = runGlossaryLookup(db, cg.getProjectRoot(), cg.getDataDirectory(), query, {
+          limit: Number.isFinite(limit) && limit > 0 ? limit : 12,
+          json: options.json,
+        });
+        process.exitCode = exitCode;
+      } finally {
+        cg.close();
+        await cg.whenIdle();
+      }
+    } catch (err) {
+      error(`Glossary lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  });
+
+/**
  * codegraph upgrade [version]
  *
  * Self-update, however CodeGraph was installed (bundle via install.sh/.ps1,

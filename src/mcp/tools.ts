@@ -897,7 +897,7 @@ export const tools: ToolDefinition[] = [
       properties: {
         query: {
           type: 'string',
-          description: 'Space-separated symbols, file names/paths, or short code terms.',
+          description: 'Space-separated symbols, file names/paths, or short code/business terms. Keep original Chinese/domain terms as space-separated core nouns and actions (strip conversational filler; do not translate domain terms into guessed English identifiers—the repo glossary expands them automatically).',
         },
         includeCode: {
           type: 'boolean',

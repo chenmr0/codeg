@@ -1,0 +1,411 @@
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, describe, it, expect } from 'vitest';
+import CodeGraph from '../src/index';
+import { removeDirectory } from '../src/directory';
+import {
+  clearGlossaryCache,
+  expandQueryWithGlossary,
+  extractGlossaryCandidates,
+  generateRepoGlossary,
+  loadRepoGlossary,
+} from '../src/glossary';
+import { createUpstreamExploreGraph } from '../src/mcp/upstream-explore-adapter';
+import { ToolHandler as UpstreamExplore } from '../src/upstream-explore/mcp/tools';
+
+const tempDirs: string[] = [];
+
+function makeTempRepo(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-glossary-test-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeFiles(root: string, files: Record<string, string>): void {
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(root, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, content, 'utf8');
+  }
+}
+
+afterEach(() => {
+  clearGlossaryCache();
+  delete process.env.CODEGRAPH_DISABLE_GLOSSARY;
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!;
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});
+
+describe('Scoped Repository Glossary End-to-End Integration', () => {
+  it('extracts scoped candidates, runs offline batch import + verification, isolates polysemy, and lifts Chinese explore retrieval', async () => {
+    const repoRoot = makeTempRepo();
+
+    writeFiles(repoRoot, {
+      'src/upf/context.h': `
+/* User Plane Function context */
+typedef struct upf_far_s {
+    unsigned int far_id; /* Forwarding Action Rule ID */
+    unsigned int apply_action;
+} upf_far_t;
+
+typedef struct upf_pdr_s {
+    unsigned int pdr_id; /* Packet Detection Rule ID */
+    upf_far_t *far;
+} upf_pdr_t;
+
+upf_far_t *upf_pfcp_find_far(unsigned int far_id);
+upf_pdr_t *upf_pfcp_find_pdr(unsigned int pdr_id);
+`,
+      'src/upf/pfcp-far.c': `
+#include "context.h"
+
+static upf_far_t g_far_tbl[16];
+static upf_pdr_t g_pdr_tbl[16];
+
+/* Look up Forwarding Action Rule (FAR) in UPF session */
+upf_far_t *upf_pfcp_find_far(unsigned int far_id) {
+    for (int i = 0; i < 16; i++) {
+        if (g_far_tbl[i].far_id == far_id) {
+            return &g_far_tbl[i];
+        }
+    }
+    return 0;
+}
+
+int upf_pfcp_apply_far_action(upf_far_t *far) {
+    if (!far) return -1;
+    return (int)far->apply_action;
+}
+
+upf_pdr_t *upf_pfcp_find_pdr(unsigned int pdr_id) {
+    for (int i = 0; i < 16; i++) {
+        if (g_pdr_tbl[i].pdr_id == pdr_id) {
+            return &g_pdr_tbl[i];
+        }
+    }
+    return 0;
+}
+`,
+      'src/amf/amf-sm.c': `
+/* AMF Finite State Machine handlers */
+int amf_sm_dispatch_event(int state, int event) {
+    return state + event;
+}
+
+int amf_sm_enter_state(int state) {
+    return amf_sm_dispatch_event(state, 1);
+}
+
+int amf_sm_exit_state(int state) {
+    return amf_sm_dispatch_event(state, 2);
+}
+
+int amf_gmm_handle_registration_request(int ue_id) {
+    return amf_sm_enter_state(ue_id);
+}
+`,
+      'src/smf/smf-sess.c': `
+/* SMF Session Management context */
+typedef struct smf_sm_ctx_s {
+    unsigned int pdu_sess_id;
+    unsigned int teid; /* Tunnel Endpoint Identifier */
+} smf_sm_ctx_t;
+
+smf_sm_ctx_t *smf_sm_alloc_context(unsigned int pdu_sess_id) {
+    static smf_sm_ctx_t ctx;
+    ctx.pdu_sess_id = pdu_sess_id;
+    return &ctx;
+}
+
+int smf_sm_modify_session(smf_sm_ctx_t *ctx, unsigned int teid) {
+    if (!ctx) return -1;
+    ctx->teid = teid;
+    return 0;
+}
+
+int smf_sm_release_session(smf_sm_ctx_t *ctx) {
+    if (!ctx) return -1;
+    ctx->pdu_sess_id = 0;
+    return 0;
+}
+`,
+    });
+
+    const cg = await CodeGraph.init(repoRoot);
+    await cg.indexAll();
+
+    const db = cg.getExploreQueryConnection();
+    const dataDir = cg.getDataDirectory();
+
+    // 1. Verify extraction detects subsystem scopes and captures inline comments + siblings
+    const snapshot = extractGlossaryCandidates(db, {
+      projectRoot: repoRoot,
+      minFreq: 2,
+      minFileFreq: 1,
+    });
+    const scopeIds = snapshot.scopes.map(s => s.id);
+    expect(scopeIds).toContain('src/upf');
+    expect(scopeIds).toContain('src/amf');
+    expect(scopeIds).toContain('src/smf');
+
+    const upfScope = snapshot.scopes.find(s => s.id === 'src/upf')!;
+    const farCand = upfScope.candidates.find(c => c.stem === 'far');
+    expect(farCand).toBeDefined();
+    expect(farCand!.samples.length).toBeGreaterThan(0);
+
+    // 2. Test offline export-prompts -> import-responses + supersequence verification + emit-in-repo
+    const promptsPath = path.join(repoRoot, 'prompts.jsonl');
+    const responsesPath = path.join(repoRoot, 'responses.jsonl');
+
+    const exportRes = await generateRepoGlossary(db, {
+      projectRoot: repoRoot,
+      dataDir,
+      providerConfig: { provider: 'none' },
+      minFreq: 2,
+      exportPromptsPath: promptsPath,
+    });
+    expect(fs.existsSync(promptsPath)).toBe(true);
+    expect(exportRes.stats.batchesPlanned).toBeGreaterThan(0);
+
+    // Build mock LLM responses matching exported batchIds (including polysemous `sm`!)
+    const exportedBatches = fs.readFileSync(promptsPath, 'utf8')
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map(line => JSON.parse(line) as { batchId: string; scope: string; stems: string[] });
+
+    const mockResponses = exportedBatches.map(b => {
+      if (b.scope === 'src/upf') {
+        return {
+          batchId: b.batchId,
+          response: JSON.stringify({
+            scopeSummary: 'UPF User Plane packet forwarding and PFCP rules.',
+            scopeAliases: ['upf', '用户面', '用户面功能'],
+            items: [
+              {
+                stem: 'far',
+                english: 'Forwarding Action Rule',
+                zh: '转发动作规则',
+                aliases: ['转发动作规则', '转发规则'],
+                definition: 'UPF转发动作规则 (Forwarding Action Rule)',
+              },
+              {
+                stem: 'pdr',
+                english: 'Packet Detection Rule',
+                zh: '数据包检测规则',
+                aliases: ['数据包检测规则', '包检测规则'],
+                definition: 'UPF数据包检测规则 (Packet Detection Rule)',
+              },
+              {
+                stem: 'pfcp',
+                english: 'Packet Forwarding Control Protocol',
+                zh: '数据包转发控制协议',
+                aliases: ['数据包转发控制协议', 'N4协议'],
+                definition: 'SMF与UPF间N4接口控制协议',
+              },
+              {
+                stem: 'upf',
+                english: 'User Plane Function',
+                zh: '用户面功能',
+                aliases: ['用户面功能', '用户面'],
+                definition: '5G核心网用户面网元',
+              },
+            ],
+          }),
+        };
+      }
+      if (b.scope === 'src/amf') {
+        return {
+          batchId: b.batchId,
+          response: JSON.stringify({
+            scopeSummary: 'AMF Access & Mobility Management and State Machine.',
+            scopeAliases: ['amf', '接入和移动性管理'],
+            items: [
+              {
+                stem: 'sm',
+                english: 'State Machine',
+                zh: '状态机',
+                aliases: ['状态机', '有限状态机'],
+                definition: 'AMF内部状态机调度',
+              },
+              {
+                stem: 'amf',
+                english: 'Access and Mobility Management Function',
+                zh: '接入和移动性管理功能',
+                aliases: ['接入和移动性管理'],
+                definition: '5G核心网接入和移动性管理网元',
+              },
+            ],
+          }),
+        };
+      }
+      if (b.scope === 'src/smf') {
+        return {
+          batchId: b.batchId,
+          response: JSON.stringify({
+            scopeSummary: 'SMF Session Management.',
+            scopeAliases: ['smf', '会话管理'],
+            items: [
+              {
+                stem: 'sm',
+                english: 'Session Management',
+                zh: '会话管理',
+                aliases: ['会话管理'],
+                definition: 'SMF中的PDU会话管理逻辑',
+              },
+              {
+                stem: 'teid',
+                english: 'Tunnel Endpoint Identifier',
+                zh: '隧道端点标识',
+                aliases: ['隧道端点标识', '隧道标识'],
+                definition: 'GTP隧道端点标识',
+              },
+              {
+                stem: 'pdu',
+                english: 'Protocol Data Unit',
+                zh: '协议数据单元',
+                aliases: ['PDU会话', '协议数据单元'],
+                definition: '5G PDU会话数据单元',
+              },
+            ],
+          }),
+        };
+      }
+      return {
+        batchId: b.batchId,
+        response: JSON.stringify({
+          items: [
+            {
+              stem: 'ctx',
+              english: 'Context',
+              zh: '上下文',
+              aliases: ['上下文'],
+              definition: '运行上下文结构',
+            },
+            {
+              stem: 'tbl',
+              english: 'Table',
+              zh: '表',
+              aliases: ['表', '路由表'],
+              definition: '查找表',
+            },
+          ],
+        }),
+      };
+    });
+
+    fs.writeFileSync(
+      responsesPath,
+      mockResponses.map(r => JSON.stringify(r)).join('\n') + '\n',
+      'utf8',
+    );
+
+    const genRes = await generateRepoGlossary(db, {
+      projectRoot: repoRoot,
+      dataDir,
+      providerConfig: { provider: 'none' },
+      minFreq: 2,
+      importResponsesPath: responsesPath,
+      emitInRepo: true,
+    });
+
+    expect(genRes.documents.length).toBeGreaterThanOrEqual(3);
+    expect(genRes.stats.verifiedCount + genRes.stats.conventionalCount).toBeGreaterThan(0);
+    expect(genRes.emittedRepoFiles.some(p => p.endsWith(path.join('src', 'upf', 'upf.glossary.yml')))).toBe(true);
+
+    // 3. Verify online polysemy routing: `AMF 状态机` -> src/amf vs `SMF 会话管理` -> src/smf
+    clearGlossaryCache();
+    const loaded = loadRepoGlossary(dataDir, repoRoot)!;
+    expect(loaded).not.toBeNull();
+
+    const amfExp = expandQueryWithGlossary(loaded, db, 'AMF 状态机 事件处理')!;
+    expect(amfExp.routedScopes).toContain('src/amf');
+    expect(amfExp.matches.find(m => m.stem === 'sm')?.english).toBe('State Machine');
+    expect(amfExp.seedCandidates[0]!.filePath).toContain('src/amf/');
+
+    const smfExp = expandQueryWithGlossary(loaded, db, 'SMF 会话管理 上下文分配')!;
+    expect(smfExp.routedScopes).toContain('src/smf');
+    expect(smfExp.matches.find(m => m.stem === 'sm')?.english).toBe('Session Management');
+    expect(smfExp.seedCandidates[0]!.filePath).toContain('src/smf/');
+
+    // 4. A/B test real `codegraph explore` on a pure Chinese query (no C identifier at all!)
+    process.env.CODEGRAPH_DISABLE_GLOSSARY = '1';
+    const beforeRes = await new UpstreamExplore(createUpstreamExploreGraph(cg, { likePrefilter: false }), {
+      names: { explore: 'codegraph explore', node: 'codegraph node' },
+      served: new Set(['explore', 'node']),
+    }).execute('codegraph_explore', { query: '用户面 转发动作规则 查找' });
+    const beforeText = beforeRes.content.map(c => c.text).join('\n');
+    expect(beforeText).not.toContain('upf_pfcp_find_far');
+
+    delete process.env.CODEGRAPH_DISABLE_GLOSSARY;
+    const afterRes = await new UpstreamExplore(createUpstreamExploreGraph(cg, { likePrefilter: false }), {
+      names: { explore: 'codegraph explore', node: 'codegraph node' },
+      served: new Set(['explore', 'node']),
+    }).execute('codegraph_explore', { query: '用户面 转发动作规则 查找' });
+    const afterText = afterRes.content.map(c => c.text).join('\n');
+    expect(afterText).toContain('**Glossary**');
+    expect(afterText).toContain('upf_pfcp_find_far');
+    expect(afterText).toContain('src/upf/pfcp-far.c');
+
+    // 4b. Verify v2 cross-scope exclusive-stem exemption (Scenario 3: wrong subsystem + right domain term!)
+    // Query asks for `AMF 转发动作规则` where `far` does NOT exist in `src/amf`, only in `src/upf`.
+    const wrongSubsysExp = expandQueryWithGlossary(loaded, db, 'AMF 转发动作规则')!;
+    expect(wrongSubsysExp.routedScopes).toContain('src/amf');
+    const farSeed = wrongSubsysExp.seedCandidates.find(s => s.name === 'upf_pfcp_find_far');
+    expect(farSeed).toBeDefined();
+    expect(farSeed!.exemptedCrossScope).toBe(true);
+
+    // 4c. Verify v2 Just-in-Time Glossary Hint on semi-hit query with unmatched token
+    const semiHitExp = expandQueryWithGlossary(loaded, db, 'UPF 证书签发')!;
+    expect(semiHitExp.routedScopes).toContain('src/upf');
+    expect(semiHitExp.unmatchedTokens).toContain('证书签发');
+    expect(semiHitExp.hintLine).toContain('Glossary Hint');
+    expect(semiHitExp.hintLine).toContain('证书签发');
+    expect(semiHitExp.hintLine).toContain('src/upf');
+
+    // 4d. Verify v2 boilerplate guard: generic prose like "控制面 消息处理 上下文管理"
+    // must NOT falsely trigger domain stems via definition fuzzy matching
+    const noisyProse = expandQueryWithGlossary(loaded, db, '控制面 消息处理 规则配置');
+    if (noisyProse) {
+      expect(noisyProse.matches.some(m => m.matchSource === 'fuzzy_definition')).toBe(false);
+    }
+
+    // 4e. Verify negative-rejection guardrails:
+    //   - Unmatched domain word + generic action word ("波束赋形 处理", "卫星链路 分配")
+    //     MUST NOT inject standalone action/engineering seeds; returns honest miss + Hint.
+    const negAction = expandQueryWithGlossary(loaded, db, '波束赋形 处理');
+    expect(negAction).not.toBeNull();
+    expect(negAction!.seedCandidates).toHaveLength(0);
+    expect(negAction!.unmatchedTokens).toContain('波束赋形');
+    expect(negAction!.hintLine).toContain('Glossary Hint');
+
+    const negExplore = await new UpstreamExplore(createUpstreamExploreGraph(cg, { likePrefilter: false }), {
+      names: { explore: 'codegraph explore', node: 'codegraph node' },
+      served: new Set(['explore', 'node']),
+    }).execute('codegraph_explore', { query: '波束赋形 处理' });
+    const negExploreText = negExplore.content.map(c => c.text).join('\n');
+    expect(negExploreText).toContain('No relevant code found');
+    expect(negExploreText).toContain('Glossary Hint');
+    expect(negExploreText).toContain('波束赋形');
+
+    //   - Pure generic action word ("处理") yields 0 seeds and suggests available scopes
+    const pureAction = expandQueryWithGlossary(loaded, db, '处理');
+    expect(pureAction).not.toBeNull();
+    expect(pureAction!.seedCandidates).toHaveLength(0);
+    expect(pureAction!.hintLine).toContain('src/upf');
+
+    //   - Long non-existent ASCII identifier is NOT truncated in unmatchedTokens
+    const longMiss = expandQueryWithGlossary(loaded, db, 'nonexistent_xyz_handler_999', {
+      onlyWhenCjkOrTranslated: false,
+    });
+    expect(longMiss?.unmatchedTokens).toContain('nonexistent_xyz_handler_999');
+
+    // 5. Verify `removeDirectory` (`codegraph uninit`) preserves `glossaries/`
+    cg.close();
+    await cg.whenIdle();
+    removeDirectory(repoRoot);
+    expect(fs.existsSync(path.join(dataDir, 'glossaries', 'src-upf.glossary.yml'))).toBe(true);
+  }, 60_000);
+});

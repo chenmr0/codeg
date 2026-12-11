@@ -703,4 +703,16 @@ export interface FindRelevantContextOptions {
    * SEGMENTS the query's words name are seeded here instead.
    */
   seedNames?: string[];
+
+  /**
+   * Scoped repository glossary symbol seeds resolved deterministically from
+   * natural-language / Chinese business terms -> C/C++ stems.
+   */
+  glossarySeedNodes?: Array<{ node: Node; score: number }>;
+
+  /**
+   * Expanded C/C++ stems from the repository glossary for multi-term
+   * corroboration alongside literal query terms.
+   */
+  glossaryStems?: string[];
 }

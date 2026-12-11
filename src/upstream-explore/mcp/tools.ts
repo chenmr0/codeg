@@ -1670,7 +1670,7 @@ export const tools: ToolDefinition[] = [
       properties: {
         query: {
           type: 'string',
-          description: 'One or more symbol names, source files, or short code terms separated by spaces. Use "ObSqlTransControl::end_trans ob_sql_trans_control.cpp" to combine a symbol and file, or "mutateElement renderScene" to explore a call flow.',
+          description: 'One or more symbol names, source files, or short code terms separated by spaces. Use "ObSqlTransControl::end_trans ob_sql_trans_control.cpp" to combine a symbol and file, or "mutateElement renderScene" to explore a call flow. Keep original Chinese/domain business terms as space-separated core nouns and actions (strip conversational filler; do not translate domain terms into guessed English identifiers—the repo glossary expands them automatically).',
         },
         maxFiles: {
           type: 'number',
@@ -2032,6 +2032,7 @@ export class ToolHandler {
       minScore: 0.2,
       queryIntent,
     });
+    const glossaryExpansion = cg.getLastGlossaryExpansion?.() ?? null;
     diag?.queryGather(subgraph.nodes.values());
     diag?.queryCheckpoint('context-gather');
 
@@ -2454,6 +2455,10 @@ export class ToolHandler {
         try { unseen = named.length > 0 ? cg.getUnseenNames(named) : []; } catch { /* never fail an explore call */ }
         if (unseen.length > 0) explanation += `\n\n${notInIndexNote(unseen, false)}`;
       }
+      const emptyGlossaryHint = glossaryExpansion?.hintLine || glossaryExpansion?.banner;
+      if (emptyGlossaryHint) {
+        explanation += `\n\n${emptyGlossaryHint}`;
+      }
       const empty = `No relevant code found for "${query}"${missNote}${explanation}`;
       diag?.finishEmpty('no relevant code found — empty subgraph');
       // Still an explore call, so it is still recorded: an empty answer spends a
@@ -2630,6 +2635,7 @@ export class ToolHandler {
       n.kind !== 'export' &&
       (n.kind !== 'import' || namedIncludeIds.has(n.id)) &&
       !(isCppForwardTypeDecl(n) && !pinnedSet.has(n.filePath) && concreteCppTypeNames.has(n.name));
+    const topGlossarySeedIds = new Set(glossaryExpansion?.seedNodeIds.slice(0, 4) ?? []);
     for (const node of subgraph.nodes.values()) {
       if (!isListedSymbol(node)) continue;
       // SECURITY (#383): never render the on-disk source of a config-leaf
@@ -2659,6 +2665,10 @@ export class ToolHandler {
         // when the value has no recovered use edges. Kind/isolation weighting
         // otherwise drops it at the score floor before named-first can help.
         group.score += namedDataAnchorIds.has(node.id) ? 50 : 50 * relevanceWeight(node, true);
+      } else if (topGlossarySeedIds.has(node.id)) {
+        // Top precision hits from scoped repository glossary expansion deserve
+        // protection against being drowned out by peripheral neighbors in huge files.
+        group.score += 32 * relevanceWeight(node, true);
       } else if (entryNodeIds.has(node.id)) {
         group.score += 10 * relevanceWeight(node, true);
       } else if (connectedToEntry.has(node.id)) {
@@ -2717,8 +2727,15 @@ export class ToolHandler {
       * (isLowValue(filePath) ? LOW_VALUE_RANK_PENALTY : 1);
 
     for (const [filePath, group] of fileGroups) {
+      let scopeBoost = 1;
+      if (glossaryExpansion && glossaryExpansion.routedScopes.length > 0) {
+        const normFp = filePath.replace(/\\/g, '/').toLowerCase();
+        const inScope = glossaryExpansion.routedScopes.some(s => normFp.startsWith(`${s.toLowerCase()}/`));
+        if (inScope) scopeBoost = 1.35;
+      }
       group.score = (group.score + Math.min(PERIPHERAL_SCORE_CAP, group.peripheral))
-        * rankPenalty(filePath);
+        * rankPenalty(filePath)
+        * scopeBoost;
     }
 
     // Hard-exclude test/spec files (ALL tiers — the per-tier `excludeLowValueFiles`
@@ -2785,7 +2802,12 @@ export class ToolHandler {
     // symbol names). Kept only as a tiebreak — the PRIMARY relevance is graph
     // connectivity below. (Term counting alone tied the real central file with
     // incidental same-word matches; it's a weak text signal, not the ranker.)
-    const uniqueQueryTerms = [...new Set(queryTerms)].filter(t => t.length >= 3);
+    const uniqueQueryTerms = [
+      ...new Set([
+        ...queryTerms.filter(t => t.length >= 3),
+        ...(glossaryExpansion?.expandedStems.map(s => s.toLowerCase()).filter(s => s.length >= 2) ?? []),
+      ]),
+    ];
     const fileTermHits = new Map<string, number>();
     for (const [fp, group] of relevantFiles) {
       const hay = fp.toLowerCase() + ' ' + group.nodes.map(n => n.name.toLowerCase()).join(' ');
@@ -2936,6 +2958,17 @@ export class ToolHandler {
     // buried-rescue pass) is the lexically-dissimilar answer; give it the named
     // tier so it isn't buried under files that merely share surface words (#1064).
     for (const fp of changeSurfaceFiles) namedSeedFiles.add(fp);
+    if (topGlossarySeedIds.size > 0) {
+      let addedGlossaryFiles = 0;
+      for (const id of topGlossarySeedIds) {
+        if (addedGlossaryFiles >= 3) break;
+        const n = subgraph.nodes.get(id);
+        if (n && !namedSeedFiles.has(n.filePath)) {
+          namedSeedFiles.add(n.filePath);
+          addedGlossaryFiles++;
+        }
+      }
+    }
 
     // Multi-term corroboration tier: a file that is BOTH (a) an entry/central file
     // (a search root, named seed, or graph-central hub — i.e. structurally part of
@@ -3039,6 +3072,7 @@ export class ToolHandler {
       } catch { /* the note must never fail an explore call */ }
     }
     if (unseenNames.length > 0) lines.push(notInIndexNote(unseenNames, true), '');
+    if (glossaryExpansion?.banner) lines.push(glossaryExpansion.banner, '');
 
     // A named COBOL copybook's include sites, ALL of them (#2342) — the source
     // below has room for a few include windows, and "what includes X" is the
@@ -3366,6 +3400,9 @@ export class ToolHandler {
       ];
       if (unseenNames.length > 0) {
         locateOut.push(`> Not in index: ${unseenNames.map((n) => `\`${n}\``).join(', ')}.`, '');
+      }
+      if (glossaryExpansion?.banner) {
+        locateOut.push(glossaryExpansion.banner, '');
       }
       if (copybookSection) locateOut.push(copybookSection);
       locateOut.push('**Located Files & Symbols (locate mode — source omitted)**', '', ...keptEntries.map((e) => e.line));
