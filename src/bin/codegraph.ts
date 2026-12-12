@@ -946,6 +946,19 @@ program
       const completeness = cg.getIndexCompleteness();
       const reindexRecommended = cg.isIndexStale();
 
+      // Lightweight read-only glossary status summary (zero LLM calls, <10ms)
+      let glossarySummary: import('../glossary').GlossaryStatusSummary | null = null;
+      try {
+        const { getGlossaryStatusSummary } = await import('../glossary');
+        glossarySummary = getGlossaryStatusSummary(
+          cg.getExploreQueryConnection(),
+          cg.getProjectRoot(),
+          cg.getDataDirectory(),
+        );
+      } catch {
+        glossarySummary = null;
+      }
+
       // JSON output mode
       if (options.json) {
         const lastIndexedMs = cg.getLastIndexedAt();
@@ -971,6 +984,7 @@ program
           worktreeMismatch: worktreeMismatch
             ? { worktreeRoot: worktreeMismatch.worktreeRoot, indexRoot: worktreeMismatch.indexRoot }
             : null,
+          glossary: glossarySummary,
           index: {
             builtWithVersion: buildInfo.version,
             builtWithExtractionVersion: buildInfo.extractionVersion,
@@ -1055,6 +1069,30 @@ program
         console.log(`  ${lang.padEnd(15)} ${formatNumber(count)}`);
       }
       console.log();
+
+      // Repository Glossary status
+      if (glossarySummary) {
+        console.log(chalk.bold('Repository Glossary:'));
+        if (glossarySummary.exists) {
+          const verifiedTotal = glossarySummary.verifiedTerms + glossarySummary.conventionalTerms;
+          const updatedStr = glossarySummary.generatedAt ? glossarySummary.generatedAt.slice(0, 10) : 'unknown';
+          console.log(
+            `  Status:    ${chalk.green(`${glossarySummary.scopeCount} scopes, ${formatNumber(glossarySummary.totalTerms)} terms`)} ` +
+            `(verified: ${verifiedTotal}, reviewed: ${glossarySummary.reviewedTerms}, updated: ${updatedStr})`,
+          );
+          if (glossarySummary.needsReviewTerms > 0) {
+            console.log(`  Review:    ${chalk.yellow(`${glossarySummary.needsReviewTerms} term(s) need review`)} (run "codegraph glossary export-review")`);
+          }
+          if (glossarySummary.uncoveredScopes.length > 0) {
+            const preview = glossarySummary.uncoveredScopes.slice(0, 6).join(', ');
+            const suffix = glossarySummary.uncoveredScopes.length > 6 ? `, +${glossarySummary.uncoveredScopes.length - 6} more` : '';
+            console.log(`  Uncovered: ${chalk.yellow(`${glossarySummary.uncoveredScopes.length} dir(s)`)} (${preview}${suffix}) — run "codegraph glossary generate --incremental"`);
+          }
+        } else {
+          console.log(`  Status:    ${chalk.dim('not generated')} (run "codegraph glossary generate" to enable Chinese/domain stem expansion)`);
+        }
+        console.log();
+      }
 
       // Pending changes
       const totalChanges = changes.added.length + changes.modified.length + changes.removed.length;
@@ -1437,11 +1475,15 @@ for (const action of ['start', 'status', 'stop'] as const) {
     }[action])
     .option('-p, --path <path>', 'Project path (defaults to current directory)')
     .option('--json', 'Print machine-readable status');
-  if (action === 'start') command.option('--no-watch', 'Disable the service file watcher');
-  command.action(async (options: { path?: string; json?: boolean; watch?: boolean }) => {
+  if (action === 'start') {
+    command.option('--no-watch', 'Disable the service file watcher');
+    command.option('--no-catchup', 'Disable automatic startup catch-up sync');
+  }
+  command.action(async (options: { path?: string; json?: boolean; watch?: boolean; catchup?: boolean }) => {
     try {
       const projectPath = path.resolve(options.path || process.cwd());
       if (action === 'start' && options.watch === false) process.env.CODEGRAPH_NO_WATCH = '1';
+      if (action === 'start' && options.catchup === false) process.env.CODEGRAPH_NO_CATCHUP = '1';
       const service = await import('../mcp/service');
       const status = await ({ start: service.startService, status: service.getServiceStatus, stop: service.stopService }[action])(projectPath);
       if (options.json) {
@@ -1472,7 +1514,8 @@ program
   .option('--mcp', 'Run as MCP server (stdio transport)')
   .option('--shared-required', 'Connect only to an existing persistent service; requires --mcp and --path')
   .option('--no-watch', 'Disable the file watcher (no auto-sync; useful on slow filesystems like WSL2 /mnt drives)')
-  .action(async (options: { path?: string; mcp?: boolean; watch?: boolean; sharedRequired?: boolean }) => {
+  .option('--no-catchup', 'Disable automatic startup catch-up sync (read-only startup for pre-indexed large repos)')
+  .action(async (options: { path?: string; mcp?: boolean; watch?: boolean; catchup?: boolean; sharedRequired?: boolean }) => {
     // Strict mode must retain the original request until bounded service discovery.
     const projectPath = options.path
       ? (options.sharedRequired ? path.resolve(options.path) : resolveProjectPath(options.path))
@@ -1482,6 +1525,9 @@ program
     // the same env-var chokepoint the watcher and MCP server already honor.
     if (options.watch === false) {
       process.env.CODEGRAPH_NO_WATCH = '1';
+    }
+    if (options.catchup === false) {
+      process.env.CODEGRAPH_NO_CATCHUP = '1';
     }
 
     try {
@@ -2340,7 +2386,9 @@ glossaryCmd
   .option('--concurrency <number>', 'Concurrent LLM calls', '2')
   .option('--no-retry', 'Disable 1-shot retry for stems failing supersequence verification')
   .option('--emit-in-repo', 'Also write Contextive *.glossary.yml files into repository subsystem directories')
-  .option('--refresh', 'Ignore cached expansions and re-expand all stems')
+  .option('--refresh', 'Ignore cached expansions and re-expand all stems (still preserves reviewed/locked terms unless --force-overwrite-reviewed)')
+  .option('--incremental', 'Keep existing verified/reviewed terms and untouched scopes; only expand newly discovered stems')
+  .option('--force-overwrite-reviewed', 'Allow overwriting terms marked reviewed: true or locked: true')
   .option('--dry-run', 'Run deterministic extraction, Ronin splitting, and scoping without calling an LLM')
   .option('--export-prompts <file>', 'Export LLM prompt batches to a JSONL file for offline execution')
   .option('--import-responses <file>', 'Import LLM batch responses from a JSONL file and run verification + YAML emission')
@@ -2393,6 +2441,36 @@ glossaryCmd
       }
     } catch (err) {
       error(`Glossary check failed: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  });
+
+glossaryCmd
+  .command('export-review [path]')
+  .description('Export a Markdown checklist of top high-frequency glossary terms per scope for human review')
+  .option('--top <number>', 'Maximum terms exported per scope', '30')
+  .option('--scopes <list>', 'Comma-separated subset of scopes to include')
+  .option('-o, --output <file>', 'Write Markdown checklist to a file instead of stdout')
+  .option('--only-unreviewed', 'Exclude terms already marked reviewed: true or locked: true')
+  .action(async (pathArg: string | undefined, options: { top?: string; scopes?: string; output?: string; onlyUnreviewed?: boolean }) => {
+    const projectPath = resolveProjectPath(pathArg);
+    try {
+      if (!isQueryProject(projectPath)) {
+        error(`CodeGraph not initialized in ${projectPath}. Run "codegraph init" first.`);
+        process.exit(1);
+      }
+      const { default: CodeGraph } = await loadCodeGraph();
+      const { runGlossaryExportReview } = await import('../cli/glossary');
+      const cg = await openQueryGraph(CodeGraph, projectPath);
+      try {
+        const exitCode = runGlossaryExportReview(cg.getProjectRoot(), cg.getDataDirectory(), options);
+        process.exitCode = exitCode;
+      } finally {
+        cg.close();
+        await cg.whenIdle();
+      }
+    } catch (err) {
+      error(`Glossary export-review failed: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
     }
   });

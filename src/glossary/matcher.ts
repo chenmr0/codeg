@@ -727,7 +727,13 @@ function extractUnmatchedTokens(
 
   for (const p of sortedConsumed) {
     if (HAS_CJK_RE.test(p)) {
-      residual = normalizeCjkCompact(residual).split(normalizeCjkCompact(p)).join(' ');
+      const compactP = normalizeCjkCompact(p);
+      if (compactP.length >= 2) {
+        // Match the consumed CJK phrase even across optional internal spaces
+        // (e.g. "N4 接口" / "5G 会话") WITHOUT collapsing spaces elsewhere in `residual`.
+        const chars = [...compactP].map(ch => ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+        residual = residual.replace(new RegExp(chars.join('\\s*'), 'gi'), ' ');
+      }
     } else {
       const esc = p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       residual = residual.replace(new RegExp(`(?<![a-z0-9_])${esc}(?![a-z0-9_])`, 'gi'), ' ');
@@ -785,6 +791,8 @@ function selectHintDomainTermsForScope(
     unmatchedTokens: string[];
     rawQuery: string;
     alreadyMatchedStems: ReadonlySet<string>;
+    /** Stem frequencies observed in matched seed files & 1-hop graph neighbors */
+    neighborhoodStemFreq?: ReadonlyMap<string, number>;
   },
 ): Array<{ stem: string; zh: string; english: string }> {
   const limit = options.limit ?? 5;
@@ -872,6 +880,15 @@ function selectHintDomainTermsForScope(
       for (const st of unmatchedEnStems) {
         if (rawEngStems.has(st)) relevance += 2.0;
       }
+    }
+
+    // Graph/file-neighborhood co-occurrence boost: when partial seeds already matched
+    // (e.g. `sched_harq.cc`, `sched_ue.cc`), prefer domain stems actually used inside
+    // those matched files and their 1-hop call/reference neighbors over unrelated top-level
+    // high-frequency boilerplate (`eci`, `phich`, `ucs2`).
+    const neighborCount = options.neighborhoodStemFreq?.get(term.stem) ?? 0;
+    if (neighborCount > 0) {
+      relevance += Math.min(5.5, Math.log2(neighborCount + 1) * 1.9);
     }
 
     const freq = term.frequency ?? 0;
@@ -1026,22 +1043,37 @@ export function matchQueryAgainstGlossary(
     h => h.term.category === 'domain' && (!h.isCjk || h.aliasCompact.length >= 3),
   );
   if (!hasExplicitScope && !hasStrongDomainAlias && rawHits.some(h => h.isCjk && h.term.category === 'domain')) {
-    const cjkChunks = queryCompact.match(/[\u3400-\u9fff\uf900-\ufaff]+/g) ?? [];
+    // IMPORTANT: Scan `queryNorm` (preserving user-provided spaces), NOT `queryCompact`,
+    // so space-separated standalone 2-char domain terms (e.g. `"重建"` in
+    // `"rlc_am 轮询重传 状态禁止 重建"`) are never glued to neighboring words and dropped!
+    const cjkChunks = queryNorm.match(/[\u3400-\u9fff\uf900-\ufaff]+/g) ?? [];
     const exactCjkAliases = rawHits.filter(h => h.isCjk).map(h => h.aliasCompact);
     const isCarvedFromUnmatchedCompound = (alias2: string): boolean => {
+      // If the 2-char alias appears anywhere as its own whitespace-delimited token, keep it!
+      if (cjkChunks.some(chunk => chunk === alias2)) return false;
+      let sawMatchingChunk = false;
+      let allBuriedInUnmatched = true;
       for (const chunk of cjkChunks) {
-        if (chunk.length < 4 || !chunk.includes(alias2)) continue;
+        if (!chunk.includes(alias2)) continue;
+        sawMatchingChunk = true;
+        if (chunk.length < 4) {
+          allBuriedInUnmatched = false;
+          break;
+        }
         // Strip ALL matched aliases + action bridge phrases from this chunk;
-        // if >= 2 CJK chars remain unmatched inside the same word, `alias2` was carved out!
+        // if >= 2 CJK chars remain unmatched inside the same word, `alias2` was carved out.
         let rem = chunk;
         for (const a of exactCjkAliases) rem = rem.split(a).join('');
         for (const [zhPhrase] of CJK_CORE_ACTION_BRIDGE) {
           const cp = normalizeCjkCompact(zhPhrase);
           if (rem.includes(cp)) rem = rem.split(cp).join('');
         }
-        if (rem.length >= 2) return true;
+        if (rem.length < 2) {
+          allBuriedInUnmatched = false;
+          break;
+        }
       }
-      return false;
+      return sawMatchingChunk && allBuriedInUnmatched;
     };
 
     const filteredHits = rawHits.filter(h => {
@@ -1233,18 +1265,47 @@ export function matchQueryAgainstGlossary(
     scopeScores.set(scopeId, existing + (existing > 0 ? vScore * 0.45 : vScore));
   }
 
+  const explicitTriggerScopes = new Set<string>(scopeScores.keys());
+  const exactDomainStemsByScope = new Map<string, Set<string>>();
+  for (const hit of rawHits) {
+    if (hit.doc.scope === GLOBAL_SCOPE_ID || hit.term.category !== 'domain') continue;
+    if (hit.source !== 'exact_alias') continue;
+    let st = exactDomainStemsByScope.get(hit.doc.scope);
+    if (!st) { st = new Set(); exactDomainStemsByScope.set(hit.doc.scope, st); }
+    st.add(hit.term.stem);
+  }
+
   // Pick Multi-Scope routedScopes:
   //   - Top scope (if score >= 1.5)
-  //   - Any sibling scope within 32% of topScore (score >= topScore * 0.68)
+  //   - Any sibling scope within 32% of topScore (score >= topScore * 0.68), UNLESS the top scope
+  //     has overwhelming exact-domain dominance (>= 3 distinct stems vs <= 1 stray stem) and the
+  //     sibling has neither an explicit scope trigger nor multi-scope phrase co-activation.
   //   - Any scope explicitly co-activated by a multi-scope domain phrase (up to 3 total)
   const sortedScopes = [...scopeScores.entries()].sort((a, b) => b[1] - a[1]);
+  const topScopeId = sortedScopes[0]?.[0] ?? '';
   const topScopeScore = sortedScopes[0]?.[1] ?? 0;
+  const topScopeExactCount = exactDomainStemsByScope.get(topScopeId)?.size ?? 0;
   const routedSet = new Set<string>();
   for (const [scopeId, sc] of sortedScopes) {
     if (routedSet.size >= 3) break;
-    if (sc >= Math.max(1.5, topScopeScore * 0.68)) {
+    const isTop = scopeId === topScopeId;
+    const isExplicit = explicitTriggerScopes.has(scopeId);
+    const isCoActivated = coActivatedByMultiScopeTerm.has(scopeId);
+    const siblingExactCount = exactDomainStemsByScope.get(scopeId)?.size ?? 0;
+
+    if (isTop) {
+      if (sc >= 1.5) routedSet.add(scopeId);
+      continue;
+    }
+
+    // Prevent a single stray shared stem (e.g. `sched [srsgnb]` when `srsenb` matched 4+ domain stems)
+    // from co-activating an unrelated sibling scope and stealing guaranteed seed slots.
+    const overwhelmedByTop = !isExplicit && !isCoActivated && topScopeExactCount >= 3 && siblingExactCount <= 1;
+    if (overwhelmedByTop) {
+      if (sc >= Math.max(1.5, topScopeScore * 0.88)) routedSet.add(scopeId);
+    } else if (sc >= Math.max(1.5, topScopeScore * 0.68)) {
       routedSet.add(scopeId);
-    } else if (coActivatedByMultiScopeTerm.has(scopeId) && sc >= Math.max(1.2, topScopeScore * 0.32)) {
+    } else if (isCoActivated && sc >= Math.max(1.2, topScopeScore * 0.32)) {
       routedSet.add(scopeId);
     }
   }
@@ -1677,6 +1738,28 @@ export function expandQueryWithGlossary(
         effectiveQuery = rebuilt.join(' ');
         hallucinatedRecovery = true;
       }
+    }
+  } else if (hasCjk) {
+    // Mixed CJK + compound ASCII query (e.g. `"rlc_am 轮询重传 状态禁止 重建"`, `"ObDtlDfc 阻塞"`):
+    // extract any atomic segments (`rlc`, `am`, `dtl`, `dfc`) from compound code identifiers
+    // that match known stems in the repo glossary so they act as scoped domain/routing anchors!
+    const rawTokens = query.trim().split(/\s+/).filter(Boolean);
+    const cleanedTokens = rawTokens
+      .map(t => t.replace(/^[("'\[`]+|[)"'\]`,;:.]+$/g, ''))
+      .filter(Boolean);
+    const extraParts: string[] = [];
+    const existingLower = new Set(cleanedTokens.map(t => t.toLowerCase()));
+    for (const tok of cleanedTokens) {
+      if (isFileLikeToken(tok) || !isCodeShapedIdentifier(tok)) continue;
+      for (const part of splitCompoundIdentifier(tok)) {
+        if (part.length >= 2 && !existingLower.has(part) && glossary.allStems.has(part)) {
+          existingLower.add(part);
+          extraParts.push(part);
+        }
+      }
+    }
+    if (extraParts.length > 0) {
+      effectiveQuery = `${query} ${extraParts.join(' ')}`;
     }
   }
 
@@ -2122,10 +2205,14 @@ export function expandQueryWithGlossary(
   const preScored: Array<{
     row: CandidateNodeRow;
     normPath: string;
+    classKey: string | null;
     matchedScopePrefix: string | null;
     matchedStems: string[];
+    matchedDomainStems: string[];
     inRoutedScope: boolean;
     exemptedCrossScope: boolean;
+    scopeMult: number;
+    cleanlinessMult: number;
     baseScore: number;
   }> = [];
 
@@ -2248,15 +2335,66 @@ export function expandQueryWithGlossary(
       defMult *
       actionKindMult;
 
+    const matchedDomainStems = hitStems.filter(st => (stemWeights.get(st) ?? 0) >= 3.0);
+    let classKey: string | null = null;
+    if (row.kind === 'class' || row.kind === 'struct') {
+      classKey = `${normPath}#${(row.qualified_name || row.name).toLowerCase()}`;
+    } else if (row.qualified_name && row.qualified_name.includes('::')) {
+      const owner = row.qualified_name.slice(0, row.qualified_name.lastIndexOf('::')).toLowerCase();
+      if (owner) classKey = `${normPath}#${owner}`;
+    }
+
     preScored.push({
       row,
       normPath,
+      classKey,
       matchedScopePrefix,
       matchedStems: hitStems,
+      matchedDomainStems,
       inRoutedScope,
       exemptedCrossScope,
+      scopeMult,
+      cleanlinessMult,
       baseScore,
     });
+  }
+
+  // Step C2: File & Class-Level Multi-Stem Co-occurrence Aggregation (pure in-memory, <1ms).
+  // In C/C++ modules (e.g. `sched_ue_cell.cc` / `sched_dl_cqi.h`), query domain stems like
+  // `cqi`, `snr`, `mcs`, `retx`, `harq` often appear across different methods/fields of the
+  // SAME class or file rather than all crammed into one function name. Aggregating distinct
+  // domain stems per file & enclosing class lifts true multi-stem hubs into the Top-4 seeds.
+  const fileDomainStems = new Map<string, Set<string>>();
+  const classDomainStems = new Map<string, Set<string>>();
+  for (const item of preScored) {
+    if (item.cleanlinessMult < 0.5 || item.matchedDomainStems.length === 0) continue;
+    let fsSet = fileDomainStems.get(item.normPath);
+    if (!fsSet) { fsSet = new Set(); fileDomainStems.set(item.normPath, fsSet); }
+    for (const ds of item.matchedDomainStems) fsSet.add(ds);
+
+    if (item.classKey) {
+      let csSet = classDomainStems.get(item.classKey);
+      if (!csSet) { csSet = new Set(); classDomainStems.set(item.classKey, csSet); }
+      for (const ds of item.matchedDomainStems) csSet.add(ds);
+    }
+  }
+
+  for (const item of preScored) {
+    if (item.cleanlinessMult < 0.5) continue;
+    const fileDistinct = fileDomainStems.get(item.normPath)?.size ?? 0;
+    const classDistinct = item.classKey ? (classDomainStems.get(item.classKey)?.size ?? 0) : 0;
+    if (fileDistinct < 2 && classDistinct < 2) continue;
+    const ownDistinct = item.matchedDomainStems.length;
+    if (fileDistinct <= ownDistinct && classDistinct <= ownDistinct) continue;
+
+    const fileBonus = fileDistinct >= 2 ? Math.min(9.0, (fileDistinct - 1) * 2.4) : 0;
+    const classBonus = classDistinct >= 2 ? Math.min(8.5, (classDistinct - 1) * 2.8) : 0;
+    const combined = Math.max(fileBonus, classBonus) + Math.min(fileBonus, classBonus) * 0.35;
+    const isStrongDef =
+      !item.row.is_declaration &&
+      (item.row.kind === 'function' || item.row.kind === 'method' || item.row.kind === 'class' || item.row.kind === 'struct');
+    const defFactor = isStrongDef ? 1.0 : 0.55;
+    item.baseScore += combined * defFactor * item.scopeMult * item.cleanlinessMult;
   }
 
   preScored.sort((a, b) => b.baseScore - a.baseScore || a.normPath.localeCompare(b.normPath));
@@ -2398,10 +2536,98 @@ export function expandQueryWithGlossary(
   // Final sort by score descending so Top-1..Top-4 seed order is preserved cleanly
   finalSeeds.sort((a, b) => b.score - a.score);
 
+  // Upgrade Just-in-Time `Glossary Hint` scope terms with Graph/File-Neighborhood Co-occurrence:
+  // when partial seeds matched (e.g. `sched_harq.cc`, `sched_ue.cc`), extract stems from symbols
+  // living in those matched files and their 1-hop `calls`/`references` neighbors so Hint suggests
+  // locally relevant domain stems instead of unrelated top-level high-frequency terms.
+  let effectiveScopeHints = matched.scopeHints;
+  const needsHint =
+    finalSeeds.length === 0 ||
+    topSeedScore < 18 ||
+    matched.unmatchedTokens.length > 0 ||
+    matched.usedFuzzyFallback;
+
+  if (needsHint && finalSeeds.length > 0 && matched.routedScopes.length > 0) {
+    const neighborhoodStemFreq = new Map<string, number>();
+    const bumpNeighborName = (symName: string, weight: number) => {
+      for (const seg of splitIdentifierSegments(symName)) {
+        if (seg.length < 2 || !glossary.allStems.has(seg)) continue;
+        neighborhoodStemFreq.set(seg, (neighborhoodStemFreq.get(seg) ?? 0) + weight);
+      }
+    };
+
+    try {
+      const topSeedSubset = finalSeeds.slice(0, 6);
+      const rawFilePaths = [
+        ...new Set(
+          topSeedSubset
+            .map(s => nodeRowsById.get(s.nodeId)?.file_path)
+            .filter((fp): fp is string => Boolean(fp)),
+        ),
+      ];
+      if (rawFilePaths.length > 0) {
+        const fPh = rawFilePaths.map(() => '?').join(',');
+        const localRows = db.prepare(
+          `SELECT name FROM nodes
+           WHERE file_path IN (${fPh})
+             AND kind IN ('function', 'method', 'struct', 'class', 'enum', 'field', 'type_alias', 'constant')
+           LIMIT 240`,
+        ).all(...rawFilePaths) as Array<{ name: string }>;
+        for (const r of localRows) bumpNeighborName(r.name, 1);
+      }
+
+      const seedIds = topSeedSubset.map(s => s.nodeId);
+      if (seedIds.length > 0) {
+        const sPh = seedIds.map(() => '?').join(',');
+        const outNeighbors = db.prepare(
+          `SELECT DISTINCT n.name
+           FROM edges e
+           JOIN nodes n ON n.id = e.target
+           WHERE e.source IN (${sPh})
+             AND e.kind IN ('calls', 'references')
+             AND n.kind != 'file'
+           LIMIT 100`,
+        ).all(...seedIds) as Array<{ name: string }>;
+        for (const r of outNeighbors) bumpNeighborName(r.name, 2);
+
+        const inNeighbors = db.prepare(
+          `SELECT DISTINCT n.name
+           FROM edges e
+           JOIN nodes n ON n.id = e.source
+           WHERE e.target IN (${sPh})
+             AND e.kind IN ('calls', 'references')
+             AND n.kind != 'file'
+           LIMIT 80`,
+        ).all(...seedIds) as Array<{ name: string }>;
+        for (const r of inNeighbors) bumpNeighborName(r.name, 2);
+      }
+    } catch {
+      // Non-fatal: fall back cleanly to pure lexical scope hints
+    }
+
+    if (neighborhoodStemFreq.size > 0) {
+      const alreadyMatchedStems = new Set<string>(matched.matches.map(m => m.stem));
+      const refinedHints: GlossaryScopeHint[] = [];
+      for (const sc of matched.routedScopes.slice(0, 2)) {
+        const doc = glossary.byScope.get(sc);
+        if (!doc) continue;
+        const topTerms = selectHintDomainTermsForScope(glossary, doc, {
+          limit: 5,
+          unmatchedTokens: matched.unmatchedTokens,
+          rawQuery: query,
+          alreadyMatchedStems,
+          neighborhoodStemFreq,
+        });
+        if (topTerms.length > 0) refinedHints.push({ scope: sc, terms: topTerms });
+      }
+      if (refinedHints.length > 0) effectiveScopeHints = refinedHints;
+    }
+  }
+
   const hintLine = buildGlossaryHintLine({
     unmatchedTokens: matched.unmatchedTokens,
     routedScopes: matched.routedScopes,
-    scopeHints: matched.scopeHints,
+    scopeHints: effectiveScopeHints,
     seedCount: finalSeeds.length,
     topSeedScore,
     usedFuzzyFallback: matched.usedFuzzyFallback,
@@ -2417,7 +2643,7 @@ export function expandQueryWithGlossary(
     engineeringStems: matched.engineeringStems,
     unmatchedTokens: matched.unmatchedTokens,
     hintLine,
-    scopeHints: matched.scopeHints,
+    scopeHints: effectiveScopeHints,
     seedCandidates: finalSeeds,
   };
 }

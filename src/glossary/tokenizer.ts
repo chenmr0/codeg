@@ -798,6 +798,65 @@ export function isLikelyEnglishTypo(lower: string, uppercaseRatio = 0): boolean 
   return false;
 }
 
+const STANDARD_INFLECTION_PREFIXES = ['un', 'de', 'dis', 'non'];
+
+/**
+ * Check whether `lower` is a pure English grammatical inflection (plural, past
+ * participle, `-ation`/`-ful`/`-ness`/`-ly` abstract form, or `un`/`de`/`dis`/`non`
+ * negation) of a word already in `STANDARD_ENGLISH_WORDS` (e.g. `alarms`,
+ * `collected`, `allocations`, `deregistered`, `transmitted`, `preparation`,
+ * `unsuccessful`).
+ *
+ * Strict guards protect domain acronyms, C/C++ abbreviations, and agent/component
+ * nouns (`freezer`, `flusher`, `fetcher`, `merger`, `sorter`, `committer`, `sharding`):
+ *   - Length >= 5 and pure [a-z] (short 2-4 char acronyms are never filtered here)
+ *   - Predominantly uppercase tokens (uppercaseRatio >= 0.4) are skipped
+ *   - Base word must be >= 4 chars and present in `STANDARD_ENGLISH_WORDS`
+ */
+export function isStandardEnglishInflection(lower: string, uppercaseRatio = 0): boolean {
+  if (lower.length < 5 || !/^[a-z]+$/.test(lower)) return false;
+  if (uppercaseRatio >= 0.4) return false;
+
+  const isKnownInflectedWord = (w: string): boolean => {
+    if (STANDARD_ENGLISH_WORDS.has(w)) return true;
+    // Pure grammatical inflections & abstract derivations (intentionally excludes
+    // agent/component `-er`/`-or`/`-ing` nouns like `freezer`, `committer`, `sharding`)
+    for (const suf of ['ations', 'itions', 'ation', 'ition', 'ments', 'ment', 'ness', 'ies', 'ied', 'ful', 'less', 'able', 'ible', 'es', 'ed', 'ly', 's', 'd']) {
+      if (!w.endsWith(suf)) continue;
+      const base = w.slice(0, -suf.length);
+      if (base.length < 4) continue;
+      if (STANDARD_ENGLISH_WORDS.has(base)) return true;
+      if (STANDARD_ENGLISH_WORDS.has(`${base}e`)) return true;
+      if ((suf === 'ies' || suf === 'ied') && STANDARD_ENGLISH_WORDS.has(`${base}y`)) {
+        return true;
+      }
+      // Doubled final consonant past participle (e.g. `transmitted` -> `transmit`, `stopped` -> `stop`)
+      if (
+        suf === 'ed' &&
+        base.length >= 5 &&
+        base[base.length - 1] === base[base.length - 2] &&
+        STANDARD_ENGLISH_WORDS.has(base.slice(0, -1))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (isKnownInflectedWord(lower)) return true;
+
+  // Transparent negative prefix + >= 6-char standard word/inflection
+  // (e.g. `unsuccessful`, `deregistered`, `uninitialized`)
+  for (const pre of STANDARD_INFLECTION_PREFIXES) {
+    if (lower.startsWith(pre) && lower.length - pre.length >= 6) {
+      const rest = lower.slice(pre.length);
+      if (isKnownInflectedWord(rest)) return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Classify a token as standard English, generic engineering boilerplate, or domain candidate.
  *
@@ -822,6 +881,9 @@ export function classifyStem(
     if (lower.length <= AMBIGUOUS_ENGLISH_ACRONYM_MAX_LEN && (upper >= 0.35 || spec >= 0.55 || (upper >= 0.2 && spec >= 0.35))) {
       return 'domain';
     }
+    return 'standard';
+  }
+  if (isStandardEnglishInflection(lower, options.uppercaseRatio ?? 0)) {
     return 'standard';
   }
   if (isLikelyEnglishTypo(lower, options.uppercaseRatio ?? 0)) {

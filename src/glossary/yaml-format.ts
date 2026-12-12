@@ -114,6 +114,12 @@ export function serializeGlossaryYaml(doc: ScopedGlossaryDocument): string {
     if (term.verificationReason && term.verification !== 'verified') {
       lines.push(`        verificationReason: ${quoteYamlString(term.verificationReason)}`);
     }
+    if (term.reviewed) {
+      lines.push('        reviewed: true');
+    }
+    if (term.locked) {
+      lines.push('        locked: true');
+    }
     if (term.frequency !== undefined) {
       lines.push(`        frequency: ${Math.max(0, Math.round(term.frequency))}`);
     }
@@ -153,6 +159,8 @@ export function parseGlossaryYaml(content: string, filePath?: string): ScopedGlo
     category?: 'domain' | 'engineering';
     verification?: VerificationStatus;
     verificationReason?: string;
+    reviewed?: boolean;
+    locked?: boolean;
     frequency?: number;
     definition: string;
     aliases: string[];
@@ -199,6 +207,8 @@ export function parseGlossaryYaml(content: string, filePath?: string): ScopedGlo
           category: t.category === 'engineering' ? 'engineering' : 'domain',
           verification: normalizeVerificationStatus(t.verification),
           verificationReason: t.verificationReason,
+          ...(t.reviewed ? { reviewed: true } : {}),
+          ...(t.locked ? { locked: true } : {}),
           frequency: t.frequency,
           sampleSymbols: t.sampleSymbols.length > 0 ? t.sampleSymbols : undefined,
         };
@@ -351,6 +361,8 @@ function applyTermField(
     category?: 'domain' | 'engineering';
     verification?: VerificationStatus;
     verificationReason?: string;
+    reviewed?: boolean;
+    locked?: boolean;
     frequency?: number;
     definition: string;
     aliases: string[];
@@ -381,6 +393,12 @@ function applyTermField(
     term.verification = normalizeVerificationStatus(unquoteYamlScalar(rawValue));
   } else if (key === 'verificationReason') {
     term.verificationReason = unquoteYamlScalar(rawValue);
+  } else if (key === 'reviewed') {
+    const v = unquoteYamlScalar(rawValue).toLowerCase();
+    term.reviewed = v === 'true' || v === 'yes' || v === '1';
+  } else if (key === 'locked') {
+    const v = unquoteYamlScalar(rawValue).toLowerCase();
+    term.locked = v === 'true' || v === 'yes' || v === '1';
   } else if (key === 'frequency') {
     const n = Number(unquoteYamlScalar(rawValue));
     if (Number.isFinite(n)) term.frequency = n;

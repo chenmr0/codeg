@@ -143,6 +143,10 @@ export interface GlossaryTermEntry {
   frequency?: number;
   /** Top representative symbols containing this stem */
   sampleSymbols?: string[];
+  /** Human-reviewed marker: preserved across `glossary generate` re-runs */
+  reviewed?: boolean;
+  /** Explicit lock marker: never overwritten by automated LLM generation */
+  locked?: boolean;
 }
 
 /** One Contextive-compatible scoped glossary document (*.glossary.yml) */
@@ -174,6 +178,7 @@ export interface GlossaryManifest {
   verifiedTerms: number;
   conventionalTerms: number;
   needsReviewTerms: number;
+  reviewedTerms?: number;
   files: Array<{
     scope: string;
     file: string;
@@ -181,6 +186,7 @@ export interface GlossaryManifest {
     termCount: number;
     verifiedCount: number;
     needsReviewCount: number;
+    reviewedCount?: number;
   }>;
 }
 
@@ -226,6 +232,10 @@ export interface GlossaryGenerationOptions {
   retryFailedVerification?: boolean;
   emitInRepo?: boolean;
   refreshCache?: boolean;
+  /** Keep existing verified/reviewed terms & untouched scopes; only expand newly discovered stems */
+  incremental?: boolean;
+  /** Allow overwriting terms marked `reviewed: true` or `locked: true` */
+  forceOverwriteReviewed?: boolean;
   dryRun?: boolean;
   exportPromptsPath?: string;
   importResponsesPath?: string;

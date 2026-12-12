@@ -15,7 +15,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import { extractGlossaryCandidates, GLOBAL_SCOPE_ID } from './extractor';
+import { detectScopeForPath, extractGlossaryCandidates, GLOBAL_SCOPE_ID } from './extractor';
 import {
   createGlossaryLLMProvider,
   extractJsonFromLLMText,
@@ -35,6 +35,7 @@ import type {
 import { verifyAbbreviationExpansion } from './verifier';
 import {
   dedupeAliases,
+  parseGlossaryYaml,
   scopeToGlossaryFilename,
   serializeGlossaryYaml,
 } from './yaml-format';
@@ -82,12 +83,182 @@ export interface GlossaryGenerationResult {
     batchesPlanned: number;
     batchesCalled: number;
     cacheHits: number;
+    preservedReviewedCount: number;
     retriedItems: number;
     recoveredOnRetry: number;
     verifiedCount: number;
     conventionalCount: number;
     needsReviewCount: number;
     durationMs: number;
+  };
+}
+
+export interface GlossaryStatusSummary {
+  exists: boolean;
+  glossaryDir: string;
+  scopeCount: number;
+  totalTerms: number;
+  verifiedTerms: number;
+  conventionalTerms: number;
+  needsReviewTerms: number;
+  reviewedTerms: number;
+  generatedAt: string | null;
+  provider: string | null;
+  model: string | null;
+  uncoveredScopes: string[];
+}
+
+function loadExistingGlossaryDocs(glossaryDir: string): Map<string, ScopedGlossaryDocument> {
+  const map = new Map<string, ScopedGlossaryDocument>();
+  if (!fs.existsSync(glossaryDir)) return map;
+  try {
+    const entries = fs.readdirSync(glossaryDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.isSymbolicLink()) continue;
+      if (!/\.glossary\.ya?ml$/i.test(entry.name)) continue;
+      const fullPath = path.join(glossaryDir, entry.name);
+      try {
+        const docs = parseGlossaryYaml(fs.readFileSync(fullPath, 'utf8'), fullPath);
+        for (const doc of docs) {
+          if (!map.has(doc.scope)) map.set(doc.scope, doc);
+        }
+      } catch {
+        // Ignore malformed YAML when scanning existing docs
+      }
+    }
+  } catch {
+    // Ignore unreadable glossary directory
+  }
+  return map;
+}
+
+const STATUS_EXCLUDED_SEGMENTS = new Set<string>([
+  'test', 'tests', '__tests__', 'testdata', 'fixtures', 'mocks', 'mock',
+  'unittest', 'unittests', 'mittest', 'mittests', 'gtest', 'gmock',
+  'third-party', 'third_party', 'thirdparty', 'vendor', 'vendors',
+  'subprojects', 'external', 'deps', 'node_modules', 'dist', 'build',
+  'target', 'out', 'docs', 'doc', 'examples', 'example', 'samples',
+  'bench', 'benchmarks', 'fuzz', 'script', 'scripts',
+]);
+
+/**
+ * Lightweight, read-only status summary of a project's scoped repository glossary
+ * (used by `codegraph status` and lifecycle checks). Zero LLM calls, <10ms.
+ */
+export function getGlossaryStatusSummary(
+  db: SqliteDatabase,
+  _projectRoot: string,
+  dataDir: string,
+): GlossaryStatusSummary {
+  const glossaryDir = path.join(dataDir, GLOSSARIES_SUBDIR);
+  const existingDocs = loadExistingGlossaryDocs(glossaryDir);
+
+  let manifest: Partial<GlossaryManifest> | null = null;
+  const manifestPath = path.join(glossaryDir, GLOSSARY_MANIFEST_FILE);
+  if (fs.existsSync(manifestPath)) {
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Partial<GlossaryManifest>;
+    } catch {
+      manifest = null;
+    }
+  }
+
+  if (existingDocs.size === 0) {
+    return {
+      exists: false,
+      glossaryDir,
+      scopeCount: 0,
+      totalTerms: 0,
+      verifiedTerms: 0,
+      conventionalTerms: 0,
+      needsReviewTerms: 0,
+      reviewedTerms: 0,
+      generatedAt: manifest?.generatedAt ?? null,
+      provider: manifest?.provider ?? null,
+      model: manifest?.model ?? null,
+      uncoveredScopes: [],
+    };
+  }
+
+  let totalTerms = 0;
+  let verifiedTerms = 0;
+  let conventionalTerms = 0;
+  let needsReviewTerms = 0;
+  let reviewedTerms = 0;
+  const coveredNonGlobalScopes: string[] = [];
+
+  for (const doc of existingDocs.values()) {
+    if (doc.scope !== GLOBAL_SCOPE_ID) {
+      coveredNonGlobalScopes.push(doc.scope.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').toLowerCase());
+    }
+    for (const term of doc.terms) {
+      totalTerms++;
+      if (term.verification === 'verified') verifiedTerms++;
+      else if (term.verification === 'conventional') conventionalTerms++;
+      else needsReviewTerms++;
+      if (term.reviewed || term.locked) reviewedTerms++;
+    }
+  }
+
+  // Detect substantial indexed directories (>= 5 active files) not covered by any non-global scope
+  const uncoveredScopes: string[] = [];
+  try {
+    const cols = db.prepare('PRAGMA table_info(files)').all() as Array<{ name: string }>;
+    const hasGen = cols.some(c => c.name === 'generated');
+    const rows = (hasGen
+      ? db.prepare('SELECT path FROM files WHERE COALESCE(generated, 0) = 0').all()
+      : db.prepare('SELECT path FROM files').all()) as Array<{ path: string }>;
+
+    const dirCounts = new Map<string, number>();
+    for (const r of rows) {
+      const norm = r.path.replace(/\\/g, '/').replace(/^\/+/, '');
+      const segs = norm.toLowerCase().split('/');
+      if (segs.length <= 1) continue;
+      if (segs.slice(0, -1).some(s => s.startsWith('.') || STATUS_EXCLUDED_SEGMENTS.has(s))) continue;
+      const scope = detectScopeForPath(norm);
+      if (scope === GLOBAL_SCOPE_ID) continue;
+      dirCounts.set(scope, (dirCounts.get(scope) ?? 0) + 1);
+    }
+
+    for (const [scope, count] of [...dirCounts.entries()].sort((a, b) => b[1] - a[1])) {
+      if (count < 5) continue;
+      const scLower = scope.toLowerCase();
+      const isCovered = coveredNonGlobalScopes.some(
+        c => c === scLower || scLower.startsWith(`${c}/`) || c.startsWith(`${scLower}/`),
+      );
+      if (!isCovered) uncoveredScopes.push(scope);
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  // Fall back to latest YAML mtime if manifest.json is missing
+  let generatedAt: string | null = manifest?.generatedAt ?? null;
+  if (!generatedAt) {
+    let newestMs = 0;
+    for (const doc of existingDocs.values()) {
+      if (!doc.filePath) continue;
+      try {
+        const m = fs.statSync(doc.filePath).mtimeMs;
+        if (m > newestMs) newestMs = m;
+      } catch { /* ignore */ }
+    }
+    if (newestMs > 0) generatedAt = new Date(newestMs).toISOString();
+  }
+
+  return {
+    exists: true,
+    glossaryDir,
+    scopeCount: existingDocs.size,
+    totalTerms,
+    verifiedTerms,
+    conventionalTerms,
+    needsReviewTerms,
+    reviewedTerms,
+    generatedAt,
+    provider: manifest?.provider ?? null,
+    model: manifest?.model ?? null,
+    uncoveredScopes,
   };
 }
 
@@ -436,6 +607,8 @@ export async function generateRepoGlossary(
     retryFailedVerification = true,
     emitInRepo = false,
     refreshCache = false,
+    incremental = false,
+    forceOverwriteReviewed = false,
     dryRun = false,
     exportPromptsPath,
     importResponsesPath,
@@ -444,6 +617,28 @@ export async function generateRepoGlossary(
 
   const glossaryDir = path.join(dataDir, GLOSSARIES_SUBDIR);
   const cachePath = path.join(glossaryDir, '.cache', CACHE_FILENAME);
+
+  // Load any existing `*.glossary.yml` documents so human-reviewed (`reviewed: true` /
+  // `locked: true`) entries and untouched scopes in `--incremental` / `--scopes` runs
+  // are preserved instead of overwritten.
+  const existingDocsByScope = loadExistingGlossaryDocs(glossaryDir);
+  const protectedTermsByScope = new Map<string, Map<string, GlossaryTermEntry>>();
+  const incrementalTermsByScope = new Map<string, Map<string, GlossaryTermEntry>>();
+
+  for (const [scopeId, doc] of existingDocsByScope) {
+    const protMap = new Map<string, GlossaryTermEntry>();
+    const incMap = new Map<string, GlossaryTermEntry>();
+    for (const term of doc.terms) {
+      if (!forceOverwriteReviewed && (term.reviewed || term.locked)) {
+        protMap.set(term.stem, term);
+      }
+      if (incremental && (term.verification === 'verified' || term.verification === 'conventional')) {
+        incMap.set(term.stem, term);
+      }
+    }
+    if (protMap.size > 0) protectedTermsByScope.set(scopeId, protMap);
+    if (incMap.size > 0) incrementalTermsByScope.set(scopeId, incMap);
+  }
 
   // Step 1: Extract candidates & CodeGraph co-occurrence context
   const snapshot = extractGlossaryCandidates(db, {
@@ -465,13 +660,25 @@ export async function generateRepoGlossary(
     ? { expansions: new Map<string, CachedExpansionRecord>(), scopeMeta: new Map<string, ScopeMetaCacheRecord>() }
     : loadExpansionCache(cachePath);
 
-  // Build batches for uncached candidates
+  // Build batches for uncached, non-protected candidates
   const batches: PromptBatch[] = [];
   let cacheHits = 0;
+  let preservedReviewedCount = 0;
 
   for (const scope of snapshot.scopes) {
+    const protMap = protectedTermsByScope.get(scope.id);
+    const incMap = incrementalTermsByScope.get(scope.id);
+    const existingDoc = existingDocsByScope.get(scope.id);
     const uncached: StemCandidate[] = [];
     for (const cand of scope.candidates) {
+      if (protMap?.has(cand.stem)) {
+        preservedReviewedCount++;
+        continue;
+      }
+      if (incremental && !refreshCache && incMap?.has(cand.stem)) {
+        cacheHits++;
+        continue;
+      }
       const key = cacheKey(scope.id, cand.stem, cand.contextHash);
       if (cache.expansions.has(key)) {
         cacheHits++;
@@ -479,7 +686,11 @@ export async function generateRepoGlossary(
         uncached.push(cand);
       }
     }
-    const needMeta = !cache.scopeMeta.has(scope.id) && scope.id !== GLOBAL_SCOPE_ID;
+    const hasExistingMeta = Boolean(existingDoc?.domainVisionStatement && existingDoc.scopeAliases.length > 0);
+    const needMeta =
+      !cache.scopeMeta.has(scope.id) &&
+      !(incremental && hasExistingMeta) &&
+      scope.id !== GLOBAL_SCOPE_ID;
     for (let i = 0; i < uncached.length; i += batchSize) {
       const slice = uncached.slice(i, i + batchSize);
       const batchIndex = Math.floor(i / batchSize) + 1;
@@ -496,7 +707,7 @@ export async function generateRepoGlossary(
   }
 
   onProgress?.(
-    `Planned ${batches.length} LLM batches across ${snapshot.scopes.length} scopes (${cacheHits} stems served from cache)`,
+    `Planned ${batches.length} LLM batches across ${snapshot.scopes.length} scopes (${cacheHits} cached, ${preservedReviewedCount} human-reviewed preserved)`,
   );
 
   // Export-only mode (for air-gapped offline batch processing)
@@ -537,6 +748,7 @@ export async function generateRepoGlossary(
         batchesPlanned: batches.length,
         batchesCalled: 0,
         cacheHits,
+        preservedReviewedCount,
         retriedItems: 0,
         recoveredOnRetry: 0,
         verifiedCount: 0,
@@ -691,18 +903,58 @@ export async function generateRepoGlossary(
   let verifiedCount = 0;
   let conventionalCount = 0;
   let needsReviewCount = 0;
+  let reviewedTotalCount = 0;
   const manifestFiles: GlossaryManifest['files'] = [];
+  const emittedScopeIds = new Set<string>();
 
   for (const scope of snapshot.scopes) {
+    emittedScopeIds.add(scope.id);
     const terms: GlossaryTermEntry[] = [];
+    const seenStems = new Set<string>();
+    const protMap = protectedTermsByScope.get(scope.id);
+    const incMap = incrementalTermsByScope.get(scope.id);
+    const existingDoc = existingDocsByScope.get(scope.id);
     let scopeVerified = 0;
     let scopeNeedsReview = 0;
+    let scopeReviewed = 0;
+
+    const tallyTerm = (entry: GlossaryTermEntry) => {
+      if (entry.verification === 'verified') { verifiedCount++; scopeVerified++; }
+      else if (entry.verification === 'conventional') { conventionalCount++; scopeVerified++; }
+      else { needsReviewCount++; scopeNeedsReview++; }
+      if (entry.reviewed || entry.locked) { reviewedTotalCount++; scopeReviewed++; }
+      terms.push(entry);
+      seenStems.add(entry.stem);
+    };
 
     for (const cand of scope.candidates) {
+      const protectedTerm = protMap?.get(cand.stem);
+      if (protectedTerm) {
+        tallyTerm({
+          ...protectedTerm,
+          frequency: cand.symbolFreq,
+          sampleSymbols:
+            protectedTerm.sampleSymbols && protectedTerm.sampleSymbols.length > 0
+              ? protectedTerm.sampleSymbols
+              : cand.samples.map(s => s.name).slice(0, 5),
+        });
+        continue;
+      }
+
       const key = cacheKey(scope.id, cand.stem, cand.contextHash);
       const cached = cache.expansions.get(key);
+      const incTerm = incremental && !refreshCache ? incMap?.get(cand.stem) : undefined;
       let entry: GlossaryTermEntry;
-      if (cached) {
+      if (incTerm && !cached) {
+        entry = {
+          ...incTerm,
+          frequency: cand.symbolFreq,
+          sampleSymbols:
+            incTerm.sampleSymbols && incTerm.sampleSymbols.length > 0
+              ? incTerm.sampleSymbols
+              : cand.samples.map(s => s.name).slice(0, 5),
+        };
+      } else if (cached) {
         entry = toGlossaryTermEntry(
           cand,
           {
@@ -715,24 +967,33 @@ export async function generateRepoGlossary(
           },
           cached.verification,
         );
+      } else if (incTerm) {
+        entry = { ...incTerm, frequency: cand.symbolFreq };
       } else {
         entry = buildFallbackTermEntry(cand);
       }
 
-      if (entry.verification === 'verified') { verifiedCount++; scopeVerified++; }
-      else if (entry.verification === 'conventional') { conventionalCount++; scopeVerified++; }
-      else { needsReviewCount++; scopeNeedsReview++; }
+      tallyTerm(entry);
+    }
 
-      terms.push(entry);
+    // Preserve any human-authored / manually-added reviewed or locked terms in this scope
+    // even if their stem fell outside the top-N extracted candidates!
+    if (protMap) {
+      for (const [stem, protTerm] of protMap) {
+        if (seenStems.has(stem)) continue;
+        tallyTerm(protTerm);
+      }
     }
 
     const meta = cache.scopeMeta.get(scope.id);
     const scopeAliases = dedupeAliases([
       ...inferDefaultScopeAliases(scope),
+      ...(existingDoc?.scopeAliases ?? []),
       ...(meta?.scopeAliases ?? []),
     ]);
 
     const domainVisionStatement = meta?.domainVisionStatement
+      || existingDoc?.domainVisionStatement
       || (scope.id === GLOBAL_SCOPE_ID
         ? `Repository-wide shared domain and engineering terminology for ${snapshot.repoName}.`
         : `Domain terminology scoped to ${scope.id} in ${snapshot.repoName}.`);
@@ -761,6 +1022,7 @@ export async function generateRepoGlossary(
       termCount: terms.length,
       verifiedCount: scopeVerified,
       needsReviewCount: scopeNeedsReview,
+      reviewedCount: scopeReviewed,
     });
 
     // Optional `--emit-in-repo`: write Contextive-discoverable *.glossary.yml into subsystem dirs
@@ -778,17 +1040,44 @@ export async function generateRepoGlossary(
     }
   }
 
+  // When running with `--incremental` or `--scopes`, keep untouched existing scope files
+  // accounted for in `manifest.json` so overall statistics stay consistent.
+  if (incremental || (options.scopes && options.scopes.length > 0)) {
+    for (const [scopeId, existingDoc] of existingDocsByScope) {
+      if (emittedScopeIds.has(scopeId)) continue;
+      let scVer = 0;
+      let scRev = 0;
+      let scNeeds = 0;
+      for (const term of existingDoc.terms) {
+        if (term.verification === 'verified') { verifiedCount++; scVer++; }
+        else if (term.verification === 'conventional') { conventionalCount++; scVer++; }
+        else { needsReviewCount++; scNeeds++; }
+        if (term.reviewed || term.locked) { reviewedTotalCount++; scRev++; }
+      }
+      manifestFiles.push({
+        scope: existingDoc.scope,
+        file: existingDoc.filePath ? path.basename(existingDoc.filePath) : scopeToGlossaryFilename(existingDoc.scope),
+        paths: existingDoc.paths,
+        termCount: existingDoc.terms.length,
+        verifiedCount: scVer,
+        needsReviewCount: scNeeds,
+        reviewedCount: scRev,
+      });
+    }
+  }
+
   const manifest: GlossaryManifest = {
     version: 1,
     generatedAt: new Date().toISOString(),
     repoName: snapshot.repoName,
     provider: provider?.name ?? providerConfig.provider,
     model: provider?.model ?? providerConfig.model,
-    totalScopes: documents.length,
-    totalTerms: documents.reduce((sum, d) => sum + d.terms.length, 0),
+    totalScopes: manifestFiles.length,
+    totalTerms: manifestFiles.reduce((sum, f) => sum + f.termCount, 0),
     verifiedTerms: verifiedCount,
     conventionalTerms: conventionalCount,
     needsReviewTerms: needsReviewCount,
+    reviewedTerms: reviewedTotalCount,
     files: manifestFiles,
   };
 
@@ -808,6 +1097,7 @@ export async function generateRepoGlossary(
       batchesPlanned: batches.length,
       batchesCalled,
       cacheHits,
+      preservedReviewedCount,
       retriedItems,
       recoveredOnRetry,
       verifiedCount,

@@ -59,7 +59,7 @@ const TEST_DIR_SEGMENT_RE = /(?:^|[-_])(?:unit|mit|int|func|perf|reg|smoke|e2e)t
 
 /** Extra codegen header markers common in C/C++ repos (ASN.1, OpenAPI, Flex/Bison, SWIG) */
 const EXTRA_GENERATED_HEADER_RE =
-  /generated\s+by\s+asn1c|openapi\s+generator|swagger\s+codegen|#ifndef\s+_OpenAPI_|typedef\s+struct\s+OpenAPI_|generated\s+by\s+(?:flex|bison|swig|yacc|protoc)|this\s+file\s+is\s+auto-?generated|do\s+not\s+(?:modify|edit)\s+this\s+file/i;
+  /generated\s+by\s+asn1c|3gpp\s+ts\s+asn1|asn\.?1\s+(?:compiler|generated|auto-?generated)|::=\s*(?:SEQUENCE|CHOICE|ENUMERATED|SET\s+OF|OCTET\s+STRING)|openapi\s+generator|swagger\s+codegen|#ifndef\s+_OpenAPI_|typedef\s+struct\s+OpenAPI_|generated\s+by\s+(?:flex|bison|swig|yacc|protoc)|automatic\s+file\s*-\s*do\s+not\s+edit|this\s+file\s+is\s+(?:auto-?|automatically\s+)generated|do\s+not\s+(?:modify|edit)\s+this\s+file/i;
 
 const HIGH_VALUE_KINDS = new Set<string>([
   'function', 'method', 'struct', 'class', 'union', 'enum', 'enum_member',
@@ -158,21 +158,27 @@ function isExcludedPath(relPath: string, extraExcludes: string[]): boolean {
   return false;
 }
 
-const ADAPTIVE_SPLIT_MIN_PARENT_FILES = 400;
-const ADAPTIVE_SPLIT_MIN_CHILD_FILES = 30;
+const ADAPTIVE_SPLIT_MIN_PARENT_FILES = 180;
+const ADAPTIVE_SPLIT_LARGE_PARENT_FILES = 1000;
 const ADAPTIVE_SPLIT_MIN_CHILDREN = 3;
 const ADAPTIVE_SPLIT_MAX_DEPTH = 4;
+const ADAPTIVE_SPLIT_MAX_CHILDREN_PER_CONTAINER = 14;
 
 /**
  * In large multi-million-line monorepos (e.g. OceanBase's `src/sql` with 3,500+
- * files or `src/storage` with 2,300+ files), a single depth-2 scope is too coarse:
- * dozens of distinct subsystems (`dtl`, `das`, `px`, `tx`, `compaction`, `palf`)
- * would fight for 80 stem slots and lose directory-level routing precision.
+ * files) or imbalanced C/C++ library containers (e.g. srsRAN's `lib/src` where
+ * 380 PHY files crowd out 11 RLC and 4 PDCP files, or `lib/include/srsran/...`
+ * behind a single pass-through wrapper directory), a single depth-2 scope is too
+ * coarse and lets one giant subtree starve smaller protocol subsystems.
  *
- * When `scopeDepth` is not explicitly pinned, recursively promotes immediate child
- * subdirectories (>= 30 files) of any mega-scope (>= 400 files, up to depth 4)
- * whenever >= 3 substantial children account for >= 50% of its files.
- * Smaller repos (e.g. Open5GS where max scope is ~60 files) are untouched.
+ * When `scopeDepth` is not explicitly pinned:
+ *   1. Transparently unwraps single pass-through wrapper directories holding >= 85%
+ *      of a container's files (e.g. `lib/include` -> `lib/include/srsran`).
+ *   2. Splits balanced mega-scopes (>= 250 files, >= 3 substantial children covering >= 50%)
+ *      and imbalanced medium containers (180..999 files where one dominant child holds
+ *      >= 45% alongside >= 3 sibling subdirs of >= 4 files covering >= 75%).
+ * Smaller focused scopes (e.g. Open5GS `src/amf`, `lib/nas` < 180 files) and pure
+ * 2-way `hdr`/`src` twins (e.g. `srsue`) are untouched.
  */
 function adaptivelySplitMegaScopes(
   activeFiles: Array<{ rawPath: string; normPath: string }>,
@@ -180,33 +186,89 @@ function adaptivelySplitMegaScopes(
   scopeFileLists: Map<string, string[]>,
 ): number {
   let splitCount = 0;
-  const promotedPrefixes = new Map<string, Set<string>>();
+  const promotedSplits = new Map<string, { effectivePrefix: string; children: Set<string> }>();
 
-  for (let pass = 0; pass < ADAPTIVE_SPLIT_MAX_DEPTH - 2; pass++) {
+  const countImmediateChildren = (prefixScope: string, files: string[]): Map<string, number> => {
+    const prefix = `${prefixScope}/`;
+    const childCounts = new Map<string, number>();
+    for (const norm of files) {
+      if (!norm.startsWith(prefix)) continue;
+      const rest = norm.slice(prefix.length);
+      const slashIdx = rest.indexOf('/');
+      if (slashIdx <= 0) continue;
+      const childScope = `${prefixScope}/${rest.slice(0, slashIdx)}`;
+      childCounts.set(childScope, (childCounts.get(childScope) ?? 0) + 1);
+    }
+    return childCounts;
+  };
+
+  for (let pass = 0; pass < ADAPTIVE_SPLIT_MAX_DEPTH - 1; pass++) {
     let splitThisPass = false;
 
     for (const [scopeId, files] of scopeFileLists) {
       if (scopeId === GLOBAL_SCOPE_ID) continue;
-      if (promotedPrefixes.has(scopeId)) continue;
-      const depth = scopeId.split('/').length;
-      if (depth >= ADAPTIVE_SPLIT_MAX_DEPTH) continue;
-      if (files.length < ADAPTIVE_SPLIT_MIN_PARENT_FILES) continue;
+      if (promotedSplits.has(scopeId)) continue;
+      const baseDepth = scopeId.split('/').length;
+      // Depth-2 containers split at >= 180 files so imbalanced containers (`lib/src`, `lib/include`)
+      // don't starve smaller protocol modules (`rlc`, `pdcp`, `mac`). Already-split depth >= 3
+      // scopes (e.g. `lib/src/phy` at 380 files) only split again on true mega-subtrees (>= 800 files)
+      // like OceanBase's `src/sql/engine`, avoiding over-fragmentation into tiny 4-file leaf dirs.
+      const minParentFiles = baseDepth >= 3 ? 800 : ADAPTIVE_SPLIT_MIN_PARENT_FILES;
+      if (files.length < minParentFiles) continue;
 
-      const prefix = `${scopeId}/`;
-      const childCounts = new Map<string, number>();
-      for (const norm of files) {
-        if (!norm.startsWith(prefix)) continue;
-        const rest = norm.slice(prefix.length);
-        const slashIdx = rest.indexOf('/');
-        if (slashIdx <= 0) continue;
-        const childScope = `${scopeId}/${rest.slice(0, slashIdx)}`;
-        childCounts.set(childScope, (childCounts.get(childScope) ?? 0) + 1);
+      let effectivePrefix = scopeId;
+      let childCounts = countImmediateChildren(effectivePrefix, files);
+
+      // Transparently unwrap single pass-through directory wrappers (e.g. `lib/include/srsran/...`)
+      for (let hop = 0; hop < 2; hop++) {
+        const entries = [...childCounts.entries()].sort((a, b) => b[1] - a[1]);
+        if (entries.length === 1 && entries[0]![1] >= files.length * 0.85) {
+          effectivePrefix = entries[0]![0];
+          childCounts = countImmediateChildren(effectivePrefix, files);
+        } else {
+          break;
+        }
       }
 
-      const substantial = [...childCounts.entries()].filter(([, cnt]) => cnt >= ADAPTIVE_SPLIT_MIN_CHILD_FILES);
-      const coveredFiles = substantial.reduce((acc, [, cnt]) => acc + cnt, 0);
-      if (substantial.length >= ADAPTIVE_SPLIT_MIN_CHILDREN && coveredFiles >= files.length * 0.5) {
-        promotedPrefixes.set(scopeId, new Set(substantial.map(([c]) => c)));
+      const effectiveDepth = effectivePrefix.split('/').length;
+      if (effectiveDepth >= ADAPTIVE_SPLIT_MAX_DEPTH) continue;
+
+      const sortedChildren = [...childCounts.entries()].sort((a, b) => b[1] - a[1]);
+      if (sortedChildren.length < ADAPTIVE_SPLIT_MIN_CHILDREN) continue;
+
+      const isLargeMega = files.length >= ADAPTIVE_SPLIT_LARGE_PARENT_FILES;
+      const balancedMinChild = isLargeMega ? 25 : 15;
+      const balancedChildren = sortedChildren.filter(([, cnt]) => cnt >= balancedMinChild);
+      const balancedCovered = balancedChildren.reduce((acc, [, cnt]) => acc + cnt, 0);
+
+      let chosenChildren: Array<[string, number]> = [];
+      if (
+        files.length >= 250 &&
+        balancedChildren.length >= ADAPTIVE_SPLIT_MIN_CHILDREN &&
+        balancedCovered >= files.length * 0.5
+      ) {
+        chosenChildren = isLargeMega
+          ? balancedChildren
+          : sortedChildren.filter(([, cnt]) => cnt >= 4).slice(0, ADAPTIVE_SPLIT_MAX_CHILDREN_PER_CONTAINER);
+      } else if (!isLargeMega) {
+        // Imbalanced container check (e.g. `lib/src`: 380 PHY + 11 RLC + 7 MAC + 4 PDCP)
+        const topChildShare = sortedChildren[0]![1] / files.length;
+        const smallSiblings = sortedChildren.filter(([, cnt]) => cnt >= 4);
+        const smallCovered = smallSiblings.reduce((acc, [, cnt]) => acc + cnt, 0);
+        if (
+          topChildShare >= 0.45 &&
+          smallSiblings.length >= ADAPTIVE_SPLIT_MIN_CHILDREN &&
+          smallCovered >= files.length * 0.75
+        ) {
+          chosenChildren = smallSiblings.slice(0, ADAPTIVE_SPLIT_MAX_CHILDREN_PER_CONTAINER);
+        }
+      }
+
+      if (chosenChildren.length >= ADAPTIVE_SPLIT_MIN_CHILDREN) {
+        promotedSplits.set(scopeId, {
+          effectivePrefix,
+          children: new Set(chosenChildren.map(([c]) => c)),
+        });
         splitCount++;
         splitThisPass = true;
       }
@@ -218,16 +280,16 @@ function adaptivelySplitMegaScopes(
     fileScopeMap.clear();
     for (const { rawPath, normPath } of activeFiles) {
       let scope = detectScopeForPath(normPath);
-      for (let d = 2; d < ADAPTIVE_SPLIT_MAX_DEPTH; d++) {
-        const children = promotedPrefixes.get(scope);
-        if (!children) break;
-        const prefix = `${scope}/`;
+      for (let hop = 0; hop < ADAPTIVE_SPLIT_MAX_DEPTH; hop++) {
+        const rule = promotedSplits.get(scope);
+        if (!rule) break;
+        const prefix = `${rule.effectivePrefix}/`;
         if (!normPath.startsWith(prefix)) break;
         const rest = normPath.slice(prefix.length);
         const slashIdx = rest.indexOf('/');
         if (slashIdx <= 0) break;
-        const candidate = `${scope}/${rest.slice(0, slashIdx)}`;
-        if (children.has(candidate)) {
+        const candidate = `${rule.effectivePrefix}/${rest.slice(0, slashIdx)}`;
+        if (rule.children.has(candidate)) {
           scope = candidate;
         } else {
           break;
@@ -267,14 +329,14 @@ export function detectScopeForPath(relPath: string, scopeDepth?: number): string
 }
 
 /**
- * Quickly read the first ~1024 bytes of a file to check for codegen banners
- * (used only when sampling large subtrees whose DB `generated` column is NULL/0).
+ * Quickly read the first ~2560 bytes of a file to check for codegen banners
+ * (reads past standard 20-line AGPL/Apache license headers).
  */
 function hasCodegenHead(absPath: string, relPath: string): boolean {
   try {
     const fd = fs.openSync(absPath, 'r');
     try {
-      const buf = Buffer.alloc(1536);
+      const buf = Buffer.alloc(3584);
       const n = fs.readSync(fd, buf, 0, buf.length, 0);
       const head = buf.subarray(0, n).toString('utf8');
       return detectGeneratedFile(relPath, head) || hasGeneratedHeader(head) || EXTRA_GENERATED_HEADER_RE.test(head);
@@ -290,8 +352,10 @@ function hasCodegenHead(absPath: string, relPath: string): boolean {
  * Detect bulk codegen subdirectories (e.g., ASN.1 compiler output, OpenAPI
  * model generators, protobuf stubs) without hardcoding repo-specific names.
  *
- * For any 2-or-3-level subdirectory with >= 80 files, samples 4 files on disk;
- * if >= 3 of 4 carry codegen banners, excludes that generated subdirectory.
+ * Scans depth 2, 3, and 4 subdirectories (deepest first so e.g. `lib/sbi/openapi`
+ * or `lib/include/srsran/asn1` is excluded without touching hand-written siblings).
+ * Samples up to 5 evenly spaced files on disk; if >= 60% carry codegen banners,
+ * excludes that generated subdirectory.
  */
 function detectGeneratedSubtrees(
   projectRoot: string,
@@ -300,25 +364,27 @@ function detectGeneratedSubtrees(
   const generatedDirs = new Set<string>();
   const dirBuckets = new Map<string, string[]>();
 
+  const pushBucket = (key: string, norm: string) => {
+    const b = dirBuckets.get(key);
+    if (b) b.push(norm);
+    else dirBuckets.set(key, [norm]);
+  };
+
   for (const f of files) {
     const norm = normalizeRelPath(f.path);
     const parts = norm.split('/');
     if (parts.length < 3) continue;
-    // Check depth-2 and depth-3 directory prefixes
-    const d2 = `${parts[0]}/${parts[1]}`;
-    const b2 = dirBuckets.get(d2);
-    if (b2) b2.push(norm);
-    else dirBuckets.set(d2, [norm]);
-
+    pushBucket(`${parts[0]}/${parts[1]}`, norm);
     if (parts.length >= 4) {
-      const d3 = `${parts[0]}/${parts[1]}/${parts[2]}`;
-      const b3 = dirBuckets.get(d3);
-      if (b3) b3.push(norm);
-      else dirBuckets.set(d3, [norm]);
+      pushBucket(`${parts[0]}/${parts[1]}/${parts[2]}`, norm);
+    }
+    if (parts.length >= 5) {
+      pushBucket(`${parts[0]}/${parts[1]}/${parts[2]}/${parts[3]}`, norm);
     }
   }
 
-  // Check deeper prefixes first so e.g. `lib/sbi/openapi` is filtered without dropping hand-written `lib/sbi/*.c`!
+  // Check deeper prefixes first so e.g. `lib/sbi/openapi` or `lib/include/srsran/asn1`
+  // is filtered without dropping hand-written siblings!
   const sortedDirs = [...dirBuckets.entries()].sort((a, b) => {
     const depthDiff = b[0].split('/').length - a[0].split('/').length;
     if (depthDiff !== 0) return depthDiff;
@@ -326,7 +392,9 @@ function detectGeneratedSubtrees(
   });
 
   for (const [dir, list] of sortedDirs) {
-    if (list.length < 60) continue;
+    const depth = dir.split('/').length;
+    const minFiles = depth >= 4 ? 12 : depth === 3 ? 20 : 50;
+    if (list.length < minFiles) continue;
     // Exclude files already covered by a deeper generated dir before judging parent
     const remaining = list.filter(p => {
       for (const gd of generatedDirs) {
@@ -334,7 +402,7 @@ function detectGeneratedSubtrees(
       }
       return true;
     });
-    if (remaining.length < 60) continue;
+    if (remaining.length < minFiles) continue;
 
     // Pick 5 evenly spaced files in this directory
     const sampleCount = Math.min(5, remaining.length);
@@ -833,16 +901,85 @@ export function extractGlossaryCandidates(
     }
   }
 
-  onProgress?.(`Two-stage tokenization found ${globalBuckets.size} unique stems (${roninSplitCount} Ronin compound splits)`);
+  // Merge regular plural abbreviation buckets into their singular roots (e.g. `harqs` -> `harq`,
+  // `erabs` -> `erab`, `cces` -> `cce`, `sdus` -> `sdu`, `pdus` -> `pdu`) so plural forms never
+  // burn a second slot (even when a small scope only saw the plural form while `_global` has singular).
+  const mergePluralStemBuckets = (
+    buckets: Map<string, StemBucket>,
+    knownSingulars?: ReadonlyMap<string, StemBucket>,
+  ): number => {
+    let merged = 0;
+    const keys = [...buckets.keys()];
+    for (const stem of keys) {
+      if (stem.length < 4 || !stem.endsWith('s')) continue;
+      if (/(?:ss|us|is|os)$/.test(stem)) continue;
+      const singular = stem.slice(0, -1);
+      if (singular.length < 3) continue;
+      const pb = buckets.get(stem);
+      if (!pb) continue;
+      let sb = buckets.get(singular);
+      const globalSingular = knownSingulars?.get(singular);
+      const singularSupport = Math.max(sb?.symbolCount ?? 0, globalSingular?.symbolCount ?? 0);
+      if (singularSupport < 2) continue;
+
+      const hasLowerOrMixedPlural = [...pb.formCounts.keys()].some(
+        f => f.endsWith('s') && f !== f.toUpperCase(),
+      );
+      // Guard against merging distinct ALL-CAPS acronyms (e.g. `DTLS` vs `DTL`) unless singular is well-established
+      if (!hasLowerOrMixedPlural && singularSupport < pb.symbolCount * 0.4) continue;
+
+      if (!sb) {
+        sb = {
+          stem: singular,
+          symbolCount: 0,
+          files: new Set<string>(),
+          uppercaseCount: 0,
+          totalOccurrences: 0,
+          compoundSplitCount: 0,
+          formCounts: new Map<string, number>(),
+          reservoir: [],
+        };
+        buckets.set(singular, sb);
+      }
+
+      sb.symbolCount += pb.symbolCount;
+      for (const f of pb.files) sb.files.add(f);
+      sb.totalOccurrences += pb.totalOccurrences;
+      sb.uppercaseCount += pb.uppercaseCount;
+      sb.compoundSplitCount += pb.compoundSplitCount;
+      for (const [form, cnt] of pb.formCounts) {
+        sb.formCounts.set(form, (sb.formCounts.get(form) ?? 0) + cnt);
+      }
+      for (const item of pb.reservoir) {
+        insertIntoReservoir(sb.reservoir, item.row, item.score);
+      }
+      buckets.delete(stem);
+      merged++;
+    }
+    return merged;
+  };
+
+  const globalPluralsMerged = mergePluralStemBuckets(globalBuckets);
+  for (const sMap of perScopeBuckets.values()) {
+    mergePluralStemBuckets(sMap, globalBuckets);
+  }
+
+  onProgress?.(
+    `Two-stage tokenization found ${globalBuckets.size} unique stems (${roninSplitCount} Ronin splits, ${globalPluralsMerged} plural roots merged)`,
+  );
 
   // Compute cross-scope distribution for each stem
   const stemScopeCount = new Map<string, number>();
+  const stemStrongScopeCount = new Map<string, number>();
   const activeScopeIds = [...perScopeBuckets.keys()].filter(s => s !== GLOBAL_SCOPE_ID);
   for (const scopeId of activeScopeIds) {
     const sMap = perScopeBuckets.get(scopeId)!;
     for (const [stem, bucket] of sMap) {
       if (bucket.symbolCount >= minFreq) {
         stemScopeCount.set(stem, (stemScopeCount.get(stem) ?? 0) + 1);
+      }
+      if (bucket.symbolCount >= 8 && bucket.files.size >= 2) {
+        stemStrongScopeCount.set(stem, (stemStrongScopeCount.get(stem) ?? 0) + 1);
       }
     }
   }
@@ -890,9 +1027,15 @@ export function extractGlossaryCandidates(
       if (isGlobalScope) {
         // Global glossary collects:
         //   (a) generic engineering stems used across the repo
-        //   (b) ubiquitous domain stems appearing in >= 4 scopes (or >= 25% of scopes)
+        //   (b) ubiquitous domain stems appearing in >= 25% of scopes, OR core sibling-shared
+        //       domain stems strongly used (>= 8 symbols in >= 2 files) in >= 2 scopes so one
+        //       smaller sibling (e.g. `srsgnb`) never monopolizes shared terms (`sched`, `harq`).
         const ubiquitousThreshold = totalNonGlobalScopes <= 3 ? 2 : Math.max(3, Math.ceil(totalNonGlobalScopes * 0.25));
-        const isUbiquitousDomain = cat === 'domain' && (scopeCount >= ubiquitousThreshold || totalNonGlobalScopes === 1);
+        const strongScopes = stemStrongScopeCount.get(stem) ?? 0;
+        const isSiblingSharedCore = strongScopes >= 2 && totalNonGlobalScopes <= 20;
+        const isUbiquitousDomain =
+          cat === 'domain' &&
+          (scopeCount >= ubiquitousThreshold || isSiblingSharedCore || totalNonGlobalScopes === 1);
         if (cat !== 'engineering' && !isUbiquitousDomain) continue;
 
         // Prioritize ubiquitous domain stems over pure engineering boilerplate
@@ -917,10 +1060,10 @@ export function extractGlossaryCandidates(
         if (cat !== 'domain') continue;
 
         // IDF-like specificity boost so subsystem-unique terms (FAR/PDR/SEID in UPF,
-        // GUAMI/GMM/NGAP in AMF, KAUSF/KSEAF in AUSF) rise to the top while still
-        // allowing heavily-used polysemous stems (e.g. `sm`, `up`, `mac`) in this scope.
+        // GUAMI/GMM/NGAP in AMF, KAUSF/KSEAF in AUSF) rise to the top while softening the
+        // specificity cliff for core stems shared across 2-3 sibling modules (`sched`, `harq`).
         const idf = Math.log2((totalNonGlobalScopes + 1) / (scopeCount + 0.5)) + 0.5;
-        const scopeDominance = 0.5 + specificity * 1.5;
+        const scopeDominance = 0.65 + specificity * 1.15;
         const acronymBonus = uppercaseRatio >= 0.4 ? 1.25 : 1.0;
 
         // Skip stems that are purely ubiquitous repo-wide prefixes (like `ogs`) unless

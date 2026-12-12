@@ -43,6 +43,8 @@ export interface GlossaryGenerateCliOptions {
   noRetry?: boolean;
   emitInRepo?: boolean;
   refresh?: boolean;
+  incremental?: boolean;
+  forceOverwriteReviewed?: boolean;
   dryRun?: boolean;
   exportPrompts?: string;
   importResponses?: string;
@@ -115,6 +117,8 @@ export async function runGlossaryGenerate(
     retryFailedVerification: !opts.noRetry,
     emitInRepo: Boolean(opts.emitInRepo),
     refreshCache: Boolean(opts.refresh),
+    incremental: Boolean(opts.incremental),
+    forceOverwriteReviewed: Boolean(opts.forceOverwriteReviewed),
     dryRun: Boolean(opts.dryRun),
     exportPromptsPath: opts.exportPrompts,
     importResponsesPath: opts.importResponses,
@@ -167,6 +171,9 @@ export async function runGlossaryGenerate(
 
   console.log(`  Total terms:        ${result.manifest.totalTerms}`);
   console.log(`  Verified:           ${result.stats.verifiedCount} verified + ${result.stats.conventionalCount} conventional`);
+  if (result.stats.preservedReviewedCount > 0) {
+    console.log(`  Reviewed locked:    ${result.stats.preservedReviewedCount} human-reviewed term(s) preserved`);
+  }
   console.log(`  Needs review:       ${result.stats.needsReviewCount}`);
   if (result.stats.retriedItems > 0) {
     console.log(`  Self-corrected:     ${result.stats.recoveredOnRetry}/${result.stats.retriedItems} recovered on supersequence retry`);
@@ -391,5 +398,103 @@ export function runGlossaryLookup(
     console.log('\nNo matching indexed symbols found.');
   }
 
+  return 0;
+}
+
+export interface GlossaryExportReviewOptions {
+  top?: string;
+  scopes?: string;
+  output?: string;
+  onlyUnreviewed?: boolean;
+}
+
+function escapeMdCell(text: string): string {
+  return text.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
+}
+
+/**
+ * Export a compact Markdown review checklist of the highest-frequency terms per
+ * scope so domain veterans can audit core repository terminology in ~1 hour.
+ * Terms edited in YAML and tagged `reviewed: true` (or `locked: true`) are
+ * preserved automatically across future `codegraph glossary generate` runs.
+ */
+export function runGlossaryExportReview(
+  projectRoot: string,
+  dataDir: string,
+  options: GlossaryExportReviewOptions = {},
+): number {
+  const glossaryDir = path.join(dataDir, GLOSSARIES_SUBDIR);
+  const loaded = loadRepoGlossary(dataDir, projectRoot);
+  if (!loaded) {
+    console.log(`No glossary files found under ${glossaryDir}. Run "codegraph glossary generate" first.`);
+    return 2;
+  }
+
+  const topN = parsePositiveInt(options.top, 30, 'top');
+  const scopeFilter = options.scopes
+    ? new Set(options.scopes.split(',').map(s => s.trim().toLowerCase()).filter(Boolean))
+    : null;
+
+  const docs = loaded.documents
+    .filter(d => !scopeFilter || scopeFilter.has(d.scope.toLowerCase()))
+    .sort((a, b) => {
+      if (a.scope === '_global') return -1;
+      if (b.scope === '_global') return 1;
+      return a.scope.localeCompare(b.scope);
+    });
+
+  const repoName = path.basename(path.resolve(projectRoot));
+  const lines: string[] = [
+    `# Repository Glossary Review Checklist — ${repoName}`,
+    '',
+    `> Source directory: \`${glossaryDir}\``,
+    `> Tip: After correcting any term in its \`*.glossary.yml\` file, add \`reviewed: true\` (or \`locked: true\`) under that term so future \`codegraph glossary generate\` runs preserve your edits automatically.`,
+    '',
+  ];
+
+  let exportedTerms = 0;
+  for (const doc of docs) {
+    const candidates = doc.terms
+      .filter(t => !options.onlyUnreviewed || (!t.reviewed && !t.locked))
+      .sort((a, b) => (b.frequency ?? 0) - (a.frequency ?? 0) || a.stem.localeCompare(b.stem))
+      .slice(0, topN);
+
+    if (candidates.length === 0) continue;
+
+    lines.push(`## Scope: \`${doc.scope}\` (${candidates.length}/${doc.terms.length} terms)`);
+    if (doc.filePath) lines.push(`File: \`${doc.filePath}\``);
+    if (doc.domainVisionStatement) lines.push(`> ${doc.domainVisionStatement}`);
+    lines.push('');
+    lines.push('| Reviewed | Stem | English | 中文 | Aliases | Freq | Status |');
+    lines.push('| :---: | :--- | :--- | :--- | :--- | ---: | :--- |');
+
+    for (const term of candidates) {
+      exportedTerms++;
+      const mark = term.reviewed || term.locked ? '[x]' : '[ ]';
+      const displayAliases = term.aliases
+        .filter(a => a.toLowerCase() !== term.stem && a !== term.english && a !== term.zh)
+        .slice(0, 5)
+        .join(', ');
+      const status = term.locked
+        ? `${term.verification} (locked)`
+        : term.reviewed
+          ? `${term.verification} (reviewed)`
+          : term.verification;
+      lines.push(
+        `| ${mark} | \`${escapeMdCell(term.stem)}\` | ${escapeMdCell(term.english)} | ${escapeMdCell(term.zh)} | ${escapeMdCell(displayAliases)} | ${term.frequency ?? 0} | ${escapeMdCell(status)} |`,
+      );
+    }
+    lines.push('');
+  }
+
+  const markdown = lines.join('\n');
+  if (options.output) {
+    const outPath = path.resolve(options.output);
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, markdown, 'utf8');
+    console.log(`Exported ${exportedTerms} terms across ${docs.length} scope(s) to ${outPath}`);
+  } else {
+    process.stdout.write(markdown);
+  }
   return 0;
 }

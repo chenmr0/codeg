@@ -372,4 +372,101 @@ describe('Glossary Hint Scope-Term Relevance & English Synonym Matching', () => 
     expect(isLikelyEnglishTypo('tenand', 0.8)).toBe(true);
     expect(isLikelyEnglishTypo('inverval', 0.8)).toBe(true);
   });
+
+  it('filters standard English grammatical inflections while keeping domain abbreviations and component nouns', () => {
+    for (const inflected of ['alarms', 'collected', 'allocations', 'deregistered', 'transmitted', 'preparation', 'unsuccessful']) {
+      expect(classifyStem(inflected, { uppercaseRatio: 0 }), `expected standard inflection: ${inflected}`).toBe('standard');
+    }
+    for (const domainStem of ['harq', 'reest', 'retx', 'newtx', 'aggr', 'sched', 'rbgmask', 'cqi', 'mcs', 'freezer', 'committer', 'sharding']) {
+      expect(classifyStem(domainStem, { uppercaseRatio: 0 }), `must keep domain stem: ${domainStem}`).toBe('domain');
+    }
+  });
+
+  it('preserves whitespace boundaries in unmatchedTokens and 2-char CJK carve-out guard, and prevents stray sibling scope co-activation', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-glossary-v3-p0-'));
+    try {
+      const glossDir = path.join(tmpDir, 'glossaries');
+      fs.mkdirSync(glossDir, { recursive: true });
+      const enbDoc: ScopedGlossaryDocument = {
+        scope: 'srsenb',
+        name: 'srsenb',
+        domainVisionStatement: 'LTE eNodeB MAC scheduler and RRC stack.',
+        paths: ['srsenb/**'],
+        scopeAliases: ['srsenb', 'enb', '基站'],
+        terms: [
+          {
+            stem: 'mcs', name: 'MCS', english: 'Modulation and Coding Scheme', zh: '链路自适应',
+            definition: '下行链路自适应调制编码方案。', aliases: ['mcs', '链路自适应', '调制编码'],
+            category: 'domain', verification: 'verified', frequency: 80, sampleSymbols: [],
+          },
+          {
+            stem: 'cqi', name: 'CQI', english: 'Channel Quality Indicator', zh: '信道质量',
+            definition: '信道质量指示上报。', aliases: ['cqi', '信道质量'],
+            category: 'domain', verification: 'verified', frequency: 90, sampleSymbols: [],
+          },
+          {
+            stem: 'snr', name: 'SNR', english: 'Signal-to-Noise Ratio', zh: '信噪比',
+            definition: '上行信噪比估计。', aliases: ['snr', '信噪比', '信道质量'],
+            category: 'domain', verification: 'verified', frequency: 70, sampleSymbols: [],
+          },
+          {
+            stem: 'retx', name: 'RETX', english: 'Retransmission TX', zh: '重传',
+            definition: '链路重传控制。', aliases: ['retx', '重传'],
+            category: 'domain', verification: 'verified', frequency: 50, sampleSymbols: [],
+          },
+          {
+            stem: 'reest', name: 'REEST', english: 'Reestablishment', zh: '重建',
+            definition: '无线连接重建流程。', aliases: ['reest', '重建'],
+            category: 'domain', verification: 'verified', frequency: 40, sampleSymbols: [],
+          },
+        ],
+      };
+      const gnbDoc: ScopedGlossaryDocument = {
+        scope: 'srsgnb',
+        name: 'srsgnb',
+        domainVisionStatement: '5G NR gNodeB scheduler.',
+        paths: ['srsgnb/**'],
+        scopeAliases: ['srsgnb', 'gnb'],
+        terms: [
+          {
+            stem: 'sched', name: 'SCHED', english: 'Scheduler', zh: '调度',
+            definition: '调度器模块。', aliases: ['sched', '调度'],
+            category: 'domain', verification: 'verified', frequency: 60, sampleSymbols: [],
+          },
+        ],
+      };
+      fs.writeFileSync(path.join(glossDir, 'srsenb.glossary.yml'), serializeGlossaryYaml(enbDoc), 'utf8');
+      fs.writeFileSync(path.join(glossDir, 'srsgnb.glossary.yml'), serializeGlossaryYaml(gnbDoc), 'utf8');
+      clearGlossaryCache();
+      const loaded = loadRepoGlossary(tmpDir)!;
+
+      // 1) Whitespace must NOT be erased across unmatched CJK tokens!
+      const m1 = matchQueryAgainstGlossary(loaded, '外环链路自适应 偏移 目标误块率 确认反馈 信道质量 重传 调度');
+      expect(m1.unmatchedTokens).not.toContain('外环偏移目标误块率');
+      expect(m1.unmatchedTokens).toContain('外环');
+      expect(m1.unmatchedTokens).toContain('偏移');
+      expect(m1.unmatchedTokens).toContain('目标误块率');
+
+      // 2) Dominant scope (`srsenb` with 4 exact domain stems) must NOT be diluted by single stray sibling `sched [srsgnb]`
+      expect(m1.routedScopes).toEqual(['srsenb']);
+
+      // 3) Standalone space-separated 2-char domain term ("重建") must NOT be dropped by 2b carve-out guard!
+      const m2 = matchQueryAgainstGlossary(loaded, '轮询重传 状态禁止 重建');
+      expect(m2.domainStems).toContain('reest');
+      expect(m2.unmatchedTokens).not.toContain('状态禁止重建');
+      expect(m2.unmatchedTokens).toContain('状态禁止');
+
+      // 4) YAML round-trip preserves `reviewed: true` and `locked: true`
+      const reviewDoc: ScopedGlossaryDocument = {
+        ...gnbDoc,
+        terms: [{ ...gnbDoc.terms[0]!, reviewed: true, locked: true }],
+      };
+      const reparsed = parseGlossaryYaml(serializeGlossaryYaml(reviewDoc));
+      expect(reparsed[0]!.terms[0]!.reviewed).toBe(true);
+      expect(reparsed[0]!.terms[0]!.locked).toBe(true);
+    } finally {
+      clearGlossaryCache();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

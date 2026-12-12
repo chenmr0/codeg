@@ -32,6 +32,11 @@ export interface MCPEngineOptions {
    * cheap. Honors {@link watchDisabledReason} regardless.
    */
   watch?: boolean;
+  /**
+   * Whether to run the post-open background catch-up sync. Defaults to true
+   * unless `CODEGRAPH_NO_CATCHUP=1` is set.
+   */
+  catchUp?: boolean;
 }
 
 /**
@@ -56,7 +61,10 @@ export class MCPEngine {
   private drainPromise: Promise<void> | null = null;
 
   constructor(opts: MCPEngineOptions = {}) {
-    this.opts = { watch: opts.watch ?? true };
+    this.opts = {
+      watch: opts.watch ?? true,
+      catchUp: opts.catchUp ?? true,
+    };
     this.toolHandler = new ToolHandler(null);
   }
 
@@ -287,6 +295,26 @@ export class MCPEngine {
   private catchUpSync(): void {
     const cg = this.cg;
     if (!cg) return;
+    if (!this.opts.catchUp || process.env.CODEGRAPH_NO_CATCHUP === '1') {
+      process.stderr.write('[CodeGraph MCP] Startup catch-up sync disabled (CODEGRAPH_NO_CATCHUP=1)\n');
+      return;
+    }
+    // When file watching is explicitly disabled (e.g. `--no-watch` / `CODEGRAPH_NO_WATCH=1` on a
+    // pre-indexed large repo) AND the DB was built with an older extraction version (`isIndexStale`),
+    // calling `cg.sync()` would silently trigger a multi-minute full-repo re-extraction on every
+    // MCP launch and spam `⚠️ Index refresh is still running` on every tool call. Skip automatic
+    // full rebuild unless explicitly opted in; the user can upgrade explicitly via `codegraph index`.
+    if (
+      process.env.CODEGRAPH_ALLOW_STALE_CATCHUP_REBUILD !== '1' &&
+      watchDisabledReason(this.projectPath ?? process.cwd()) !== null &&
+      typeof cg.isIndexStale === 'function' &&
+      cg.isIndexStale()
+    ) {
+      process.stderr.write(
+        '[CodeGraph MCP] Skipping automatic catch-up rebuild on older extraction version (--no-watch active); run `codegraph index` to upgrade.\n',
+      );
+      return;
+    }
     const p = cg
       .sync()
       .then((result) => {

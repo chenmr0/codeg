@@ -9,8 +9,12 @@ import {
   expandQueryWithGlossary,
   extractGlossaryCandidates,
   generateRepoGlossary,
+  getGlossaryStatusSummary,
   loadRepoGlossary,
+  parseGlossaryYaml,
+  serializeGlossaryYaml,
 } from '../src/glossary';
+import { runGlossaryExportReview } from '../src/cli/glossary';
 import { createUpstreamExploreGraph } from '../src/mcp/upstream-explore-adapter';
 import { ToolHandler as UpstreamExplore } from '../src/upstream-explore/mcp/tools';
 
@@ -424,6 +428,56 @@ int smf_sm_release_session(smf_sm_ctx_t *ctx) {
     const locateRecoveredText = locateRecoveredRes.content.map(c => c.text).join('\n');
     expect(locateRecoveredText).toContain('**Glossary**');
     expect(locateRecoveredText).toContain('upf_pfcp_find_far');
+
+    // 4g. Verify P1 lifecycle: review-lock preservation, export-review, status summary, and CODEGRAPH_NO_CATCHUP
+    const upfYamlPath = path.join(dataDir, 'glossaries', 'src-upf.glossary.yml');
+    const upfDocs = parseGlossaryYaml(fs.readFileSync(upfYamlPath, 'utf8'), upfYamlPath);
+    const farEntry = upfDocs[0]!.terms.find(t => t.stem === 'far');
+    expect(farEntry).toBeDefined();
+    farEntry!.zh = '人工锁定转发动作规则';
+    farEntry!.aliases.push('人工锁定转发规则');
+    farEntry!.reviewed = true;
+    farEntry!.locked = true;
+    fs.writeFileSync(upfYamlPath, serializeGlossaryYaml(upfDocs[0]!), 'utf8');
+
+    // Re-running generate with --refresh must preserve reviewed/locked human edits!
+    const regen = await generateRepoGlossary(db, {
+      projectRoot: repoRoot,
+      dataDir,
+      providerConfig: { provider: 'none' },
+      minFreq: 2,
+      refreshCache: true,
+      scopes: ['src/upf'],
+    });
+    expect(regen.stats.preservedReviewedCount).toBeGreaterThanOrEqual(1);
+    const upfAfter = parseGlossaryYaml(fs.readFileSync(upfYamlPath, 'utf8'), upfYamlPath)[0]!;
+    const farAfter = upfAfter.terms.find(t => t.stem === 'far');
+    expect(farAfter?.zh).toBe('人工锁定转发动作规则');
+    expect(farAfter?.reviewed).toBe(true);
+    expect(farAfter?.locked).toBe(true);
+
+    // Export Markdown review checklist
+    const reviewMdPath = path.join(dataDir, 'glossaries', 'review.md');
+    expect(runGlossaryExportReview(repoRoot, dataDir, { top: '10', output: reviewMdPath })).toBe(0);
+    const reviewMd = fs.readFileSync(reviewMdPath, 'utf8');
+    expect(reviewMd).toContain('# Repository Glossary Review Checklist');
+    expect(reviewMd).toContain('人工锁定转发动作规则');
+    expect(reviewMd).toContain('[x]');
+
+    // Status summary reports scopes, reviewed count, and zero uncovered dirs
+    const statusSum = getGlossaryStatusSummary(db, repoRoot, dataDir);
+    expect(statusSum.exists).toBe(true);
+    expect(statusSum.scopeCount).toBeGreaterThanOrEqual(2);
+    expect(statusSum.reviewedTerms).toBeGreaterThanOrEqual(1);
+
+    // MCPEngine with catchUp: false opens the project cleanly and does NOT arm a pending catch-up gate
+    const { MCPEngine: DistMCPEngine } = require('../dist/mcp/engine') as typeof import('../src/mcp/engine');
+    const mcpEngine = new DistMCPEngine({ watch: false, catchUp: false });
+    await mcpEngine.ensureInitialized(repoRoot, true);
+    expect(mcpEngine.hasDefaultCodeGraph()).toBe(true);
+    const mcpStatusRes = await mcpEngine.getToolHandler().execute('status', {});
+    expect(mcpStatusRes.content.map(c => c.text).join('\n')).not.toContain('Index refresh is still running');
+    await mcpEngine.stopAndDrain();
 
     // 5. Verify `removeDirectory` (`codegraph uninit`) preserves `glossaries/`
     cg.close();
