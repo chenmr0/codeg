@@ -74,7 +74,8 @@
     "sisteransi": "^1.0.5",
     "sql.js-fts5": "^1.4.0",
     "tree-sitter-wasms": "^0.1.11",
-    "web-tree-sitter": "^0.25.3"
+    "web-tree-sitter": "^0.25.3",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.0",

@@ -469,10 +469,16 @@ function isCohesiveProtocolAlnum(token: string): boolean {
   if (/^[2-6]g[a-z]{0,4}$/.test(lower)) return true;
   // Interface / protocol IDs: n1, n2, n4, n11, s1, s1ap, s11, s6a, s5c, x2, x2ap, f1, f1ap, e2, l2, l3, r15
   if (/^[a-z]{1,3}\d{1,2}[a-z]{0,3}$/.test(lower)) return true;
-  // Versioned protocol names: ipv4, ipv6, http2, sha256, asn1, snow3g, aes128
-  if (/^(?:ipv[46]|http2|asn1|sha\d+|md5|crc\d+|aes\d*|snow3g|eutra\d*)$/.test(lower)) return true;
+  // Versioned protocol names: ipv4, ipv6, http2, gtpv1, gtpv2, tlsv1, sha256, asn1, snow3g, aes128
+  if (/^(?:ipv[46]|gtpv[12]|tlsv\d+|http[123]?|asn1|sha\d+|md5|crc\d+|aes\d*|snow3g|eutra\d*)$/.test(lower)) return true;
   return false;
 }
+
+/**
+ * Cohesive mixed-case domain compounds whose single-letter prefix/suffix
+ * must stay attached during Stage-1 CamelCase splitting (e.g. `eNodeB`, `gNodeB`).
+ */
+const COHESIVE_MIXED_CASE_RE = /([eg]NodeB|ENodeB|GNodeB)/g;
 
 /**
  * Stage-1 identifier splitter (crate-ci/typos inspired state machine).
@@ -506,9 +512,15 @@ export function splitIdentifierStage1(identifier: string): RawTokenOccurrence[] 
     // Skip pure numbers and hex literals (e.g. `0xDEADBEEF`)
     if (/^\d+$/.test(part)) continue;
     if (/^0[xX][0-9a-fA-F]+$/.test(part)) continue;
-    // Reject whole coarse noise/keyword/hex-hash parts BEFORE sub-splitting (catches `a1b2c3d4`, `uint32`)
+    // Reject whole coarse noise/keyword/hex-hash parts BEFORE sub-splitting (catches `a1b2c3d4`, `uint32`),
+    // EXCEPT mixed-case compounds (e.g. `GTPv2Msg`, `RRCConnReq`) which must be split first before
+    // consonant-only gibberish checks run on individual subtokens!
     const partLower = part.toLowerCase();
-    if (isNoiseToken(partLower, part)) continue;
+    const hasMixedCaseBoundary = /[a-z][A-Z]/.test(part) || /[A-Z]{2,}[a-z]/.test(part);
+    if (!hasMixedCaseBoundary && isNoiseToken(partLower, part)) continue;
+    if (hasMixedCaseBoundary && (CODE_KEYWORDS.has(partLower) || (partLower.length >= 6 && /^[0-9a-f]+$/.test(partLower) && /\d/.test(partLower) && /[a-f]/.test(partLower)))) {
+      continue;
+    }
     // Preserve cohesive protocol alphanumeric tokens intact when they don't contain camelCase boundaries
     if (isCohesiveProtocolAlnum(part) && !/[a-z][A-Z]/.test(part)) {
       out.push({
@@ -528,7 +540,10 @@ export function splitIdentifierStage1(identifier: string): RawTokenOccurrence[] 
       out.push({
         stem: lower,
         raw,
-        wasUppercase: raw.length >= 2 && raw === raw.toUpperCase() && /[A-Z]/.test(raw),
+        wasUppercase:
+          (raw.length >= 2 && raw === raw.toUpperCase() && /[A-Z]/.test(raw)) ||
+          /^[A-Z]{2,}s$/.test(raw) ||
+          /^[A-Z]{2,}v\d+$/.test(raw),
         fromCompoundSplit: false,
       });
     }
@@ -538,9 +553,34 @@ export function splitIdentifierStage1(identifier: string): RawTokenOccurrence[] 
 }
 
 /**
- * Character-level state machine for CamelCase, ACRONYMWord, and digit boundaries.
+ * Character-level state machine for CamelCase, ACRONYMWord, pluralized acronyms
+ * (`pdcpPDUs` -> `pdcp`, `PDUs`), versioned acronyms (`GTPv2Msg` -> `GTPv2`, `Msg`),
+ * cohesive telecom mixed-case terms (`eNodeB`, `gNodeB`, `eNB`, `gNB`), and digit boundaries.
  */
 function splitCaseAndDigitBoundaries(part: string): string[] {
+  // First isolate cohesive mixed-case compounds (`eNodeB`, `gNodeB`) while splitting any prefix/suffix around them
+  COHESIVE_MIXED_CASE_RE.lastIndex = 0;
+  if (COHESIVE_MIXED_CASE_RE.test(part)) {
+    COHESIVE_MIXED_CASE_RE.lastIndex = 0;
+    const chunks: string[] = [];
+    let cursor = 0;
+    let m: RegExpExecArray | null;
+    while ((m = COHESIVE_MIXED_CASE_RE.exec(part)) !== null) {
+      if (m.index > cursor) {
+        chunks.push(...splitCaseAndDigitBoundariesCore(part.slice(cursor, m.index)));
+      }
+      chunks.push(m[1]!);
+      cursor = m.index + m[0].length;
+    }
+    if (cursor < part.length) {
+      chunks.push(...splitCaseAndDigitBoundariesCore(part.slice(cursor)));
+    }
+    return chunks;
+  }
+  return splitCaseAndDigitBoundariesCore(part);
+}
+
+function splitCaseAndDigitBoundariesCore(part: string): string[] {
   const result: string[] = [];
   let start = 0;
   const n = part.length;
@@ -553,25 +593,37 @@ function splitCaseAndDigitBoundaries(part: string): string[] {
     const prev = part[i - 1]!;
     const curr = part[i]!;
     const next = i + 1 < n ? part[i + 1]! : '';
+    const next2 = i + 2 < n ? part[i + 2]! : '';
 
     let splitHere = false;
-    // lower -> Upper: `fooBar` -> `foo` | `Bar`
+    // lower -> Upper: `fooBar` -> `foo` | `Bar`,
+    // EXCEPT single lowercase prefix attached to an ALL-CAPS acronym (`eNB`, `gNB`, `vCPU`, `uMAC`)
     if (isLower(prev) && isUpper(curr)) {
-      splitHere = true;
+      const isSinglePrefixAcronym = i === start + 1 && next !== '' && isUpper(next);
+      if (!isSinglePrefixAcronym) {
+        splitHere = true;
+      }
     }
-    // UPPER -> Upper+lower: `HTMLParser` -> `HTML` | `Parser`
+    // UPPER -> Upper+lower: `HTMLParser` -> `HTML` | `Parser`,
+    // EXCEPT pluralized ALL-CAPS acronyms (`PDUs`, `SDUs`, `UEs`, `PDUsCount`) and
+    // versioned ALL-CAPS acronyms (`GTPv2`, `IPv4`, `TLSv1`).
     else if (isUpper(prev) && isUpper(curr) && next && isLower(next)) {
-      splitHere = true;
+      const isPluralAcronym = next === 's' && (next2 === '' || isUpper(next2) || isDigit(next2));
+      const isVersionedAcronym = next === 'v' && next2 !== '' && isDigit(next2);
+      if (!isPluralAcronym && !isVersionedAcronym) {
+        splitHere = true;
+      }
     }
-    // digit -> Upper+lower (e.g. `First10HTMLTokens` -> `First`, `10`, `HTML`, `Tokens`)
+    // digit -> Upper+lower (e.g. `First10HTMLTokens` -> `First`, `10`, `HTML`, `Tokens`; `GTPv2Msg` -> `GTPv2`, `Msg`)
     else if (isDigit(prev) && isUpper(curr) && next && isLower(next)) {
       splitHere = true;
     }
-    // letter -> digit when preceding chunk is a full word (len >= 4) and not ipv4/http2/sha256
+    // letter -> digit when preceding chunk is a full word (len >= 4) and not ipv4/http2/gtpv2/sha256
     else if (!isDigit(prev) && isDigit(curr)) {
       const prefix = part.slice(start, i);
       const rest = part.slice(start);
-      if (!isCohesiveProtocolAlnum(rest) && prefix.length >= 4) {
+      const isVersionMarker = (prev === 'v' || prev === 'V') && prefix.length >= 3;
+      if (!isVersionMarker && !isCohesiveProtocolAlnum(rest) && prefix.length >= 4) {
         splitHere = true;
       }
     }
@@ -908,7 +960,7 @@ export function classifyStem(
  */
 export class RoninSplitter {
   private readonly freqMap: Map<string, number>;
-  private readonly totalCount: number;
+  private readonly meanStemFreq: number;
   private readonly minPartLen: number;
   private readonly minCompoundLen: number;
   private readonly minPartRepoFreq: number;
@@ -924,7 +976,10 @@ export class RoninSplitter {
     this.freqMap = corpusFreq;
     let total = 0;
     for (const v of corpusFreq.values()) total += v;
-    this.totalCount = Math.max(1, total);
+    const uniqueStems = Math.max(1, corpusFreq.size);
+    // Scale-invariant reference frequency (average occurrences per unique stem,
+    // not raw total token count N which drifts by -log(N) on million-node repos).
+    this.meanStemFreq = Math.max(10, total / uniqueStems);
     this.minPartLen = options.minPartLen ?? 2;
     this.minCompoundLen = options.minCompoundLen ?? 6;
     this.minPartRepoFreq = options.minPartRepoFreq ?? 3;
@@ -964,8 +1019,8 @@ export class RoninSplitter {
         if (segCount[j]! >= 4) continue;
 
         // Penalty per split boundary + tiny extra penalty for 2-char pieces unless high-freq
-        const boundaryPenalty = j === 0 ? 0 : 2.2;
-        const shortPenalty = piece.length === 2 && !this.isStrongShortPiece(piece) ? 2.5 : 0;
+        const boundaryPenalty = j === 0 ? 0 : 1.6;
+        const shortPenalty = piece.length === 2 && !this.isStrongShortPiece(piece) ? 1.8 : 0;
         const candidate = dp[j]! + pieceScore - boundaryPenalty - shortPenalty;
         if (candidate > dp[i]!) {
           dp[i] = candidate;
@@ -990,22 +1045,27 @@ export class RoninSplitter {
     if (parts.length < 2) return [lower];
 
     // Guard against over-splitting an established standalone repo word:
-    // Compute the unsplit score; require multi-part segmentation to have strong
-    // independent support for every piece and clearly beat a bare rare unsplit word.
+    // Every piece must have independent corpus/vocabulary support.
     const ownFreq = this.freqMap.get(lower) ?? 0;
     const allPiecesStrong = parts.every(p => this.isValidPiece(p));
     if (!allPiecesStrong) return [lower];
 
-    // If the compound itself is very common (>= 20x) AND doesn't end with an obvious
-    // engineering suffix or known split, require very high frequency in ALL subparts.
+    // Scale-invariant geometric-mean support ratio:
+    // Compare the geometric mean frequency of the candidate pieces against `ownFreq`.
+    // Unlike summing raw `log(f / N)`, `mean(log(f_i)) - log(ownFreq)` does NOT drift
+    // with total corpus size N, working identically from N=600 up to N=10,000,000!
     const minSubFreq = Math.min(...parts.map(p => this.effectiveFreq(p)));
     if (ownFreq >= 25 && minSubFreq < ownFreq * 0.5) {
       return [lower];
     }
 
-    // Score comparison vs unsplit token
-    const unsplitScore = Math.log((ownFreq + 0.5) / (this.totalCount + 100));
-    if (dp[n]! > unsplitScore - 1.5) {
+    const partLogMean =
+      parts.reduce((acc, p) => acc + Math.log(this.effectiveFreq(p) + 1), 0) / parts.length;
+    const unsplitLog = Math.log(ownFreq + 1);
+    // Require parts' geometric-mean frequency to clearly exceed the glued token's standalone count
+    // (`exp(0.35) ≈ 1.42x` for rare compounds; `exp(0.75) ≈ 2.12x` for recurring words).
+    const splitMargin = ownFreq <= 10 ? 0.35 : 0.75;
+    if (partLogMean >= unsplitLog + splitMargin && minSubFreq >= Math.max(this.minPartRepoFreq, ownFreq * 0.35)) {
       return parts;
     }
 
@@ -1014,8 +1074,9 @@ export class RoninSplitter {
 
   private effectiveFreq(piece: string): number {
     const repoFreq = this.freqMap.get(piece) ?? 0;
-    if (STANDARD_ENGLISH_WORDS.has(piece)) return Math.max(repoFreq, 12);
-    if (GENERIC_ENGINEERING_STEMS.has(piece)) return Math.max(repoFreq, 10);
+    const dictFloor = Math.min(24, Math.max(10, Math.round(this.meanStemFreq * 0.35)));
+    if (STANDARD_ENGLISH_WORDS.has(piece)) return Math.max(repoFreq, dictFloor);
+    if (GENERIC_ENGINEERING_STEMS.has(piece)) return Math.max(repoFreq, Math.max(10, dictFloor - 2));
     return repoFreq;
   }
 
@@ -1036,9 +1097,10 @@ export class RoninSplitter {
   private scorePiece(piece: string): number {
     if (!this.isValidPiece(piece)) return -1e15;
     const freq = this.effectiveFreq(piece);
-    // Favor longer meaningful stems gently so `context` beats `con` + `text`
+    // Favor longer meaningful stems gently so `context` beats `con` + `text`;
+    // normalize by `meanStemFreq` so scores remain scale-invariant across repo sizes.
     const lengthBonus = Math.min(piece.length, 8) * 0.35;
-    return Math.log((freq + 1) / (this.totalCount + 100)) + lengthBonus;
+    return Math.log((freq + 1) / (this.meanStemFreq + 1)) + lengthBonus;
   }
 }
 

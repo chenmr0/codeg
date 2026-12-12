@@ -147,6 +147,8 @@ export interface GlossaryTermEntry {
   reviewed?: boolean;
   /** Explicit lock marker: never overwritten by automated LLM generation */
   locked?: boolean;
+  /** Preserved unknown / user-authored YAML fields for lossless round-trips */
+  extraFields?: Record<string, unknown>;
 }
 
 /** One Contextive-compatible scoped glossary document (*.glossary.yml) */
@@ -165,6 +167,8 @@ export interface ScopedGlossaryDocument {
   scopeAliases: string[];
   /** Terms defined in this scope */
   terms: GlossaryTermEntry[];
+  /** Preserved unknown / user-authored context-level YAML fields */
+  extraFields?: Record<string, unknown>;
 }
 
 export interface GlossaryManifest {

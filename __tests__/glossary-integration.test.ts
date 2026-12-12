@@ -406,10 +406,20 @@ int smf_sm_release_session(smf_sm_ctx_t *ctx) {
     });
     expect(longMiss?.unmatchedTokens).toContain('nonexistent_xyz_handler_999');
 
-    // 4f. Verify Hallucinated-Identifier Recovery vs Real-Symbol Silence:
-    //   - Real indexed exact symbol bag stays 100% silent (zero interference)
-    const realSymBag = expandQueryWithGlossary(loaded, db, 'upf_pfcp_find_far');
-    expect(realSymBag).toBeNull();
+    // 4f. Verify Pure-Code Silence vs Hallucinated-Identifier Recovery:
+    //   - Real indexed exact symbol bag, bare stems, and queries naming explicit file paths
+    //     MUST stay 100% silent (zero glossary seed injection or scope hijacking!).
+    expect(expandQueryWithGlossary(loaded, db, 'upf_pfcp_find_far')).toBeNull();
+    expect(expandQueryWithGlossary(loaded, db, 'far')).toBeNull();
+    expect(expandQueryWithGlossary(loaded, db, 'pfcp far handler')).toBeNull();
+    expect(expandQueryWithGlossary(loaded, db, 'src/upf/pfcp-far.c upf_sess_establish')).toBeNull();
+
+    const pureCodeRes = await new UpstreamExplore(createUpstreamExploreGraph(cg, { likePrefilter: false }), {
+      names: { explore: 'codegraph explore', node: 'codegraph node' },
+      served: new Set(['explore', 'node']),
+    }).execute('codegraph_explore', { query: 'pfcp far handler' });
+    const pureCodeText = pureCodeRes.content.map(c => c.text).join('\n');
+    expect(pureCodeText).not.toContain('**Glossary**');
 
     //   - Completely nonexistent gibberish snake_case stays silent (no false seeding)
     const gibberishBag = expandQueryWithGlossary(loaded, db, 'foobar_baz_qux nonexistent_fake_fn');
@@ -456,6 +466,20 @@ int smf_sm_release_session(smf_sm_ctx_t *ctx) {
     expect(farAfter?.reviewed).toBe(true);
     expect(farAfter?.locked).toBe(true);
 
+    // Corrupted existing YAML must make `generateRepoGlossary` fail loudly instead of silently wiping locks
+    const brokenPath = path.join(dataDir, 'glossaries', 'src-broken.glossary.yml');
+    fs.writeFileSync(brokenPath, 'contexts:\n  - name: "broken\n    terms: [bad', 'utf8');
+    await expect(
+      generateRepoGlossary(db, {
+        projectRoot: repoRoot,
+        dataDir,
+        providerConfig: { provider: 'none' },
+        minFreq: 2,
+        scopes: ['src/upf'],
+      }),
+    ).rejects.toThrow(/Refusing to overwrite corrupted glossary file/i);
+    fs.unlinkSync(brokenPath);
+
     // Export Markdown review checklist
     const reviewMdPath = path.join(dataDir, 'glossaries', 'review.md');
     expect(runGlossaryExportReview(repoRoot, dataDir, { top: '10', output: reviewMdPath })).toBe(0);
@@ -477,6 +501,46 @@ int smf_sm_release_session(smf_sm_ctx_t *ctx) {
     expect(mcpEngine.hasDefaultCodeGraph()).toBe(true);
     const mcpStatusRes = await mcpEngine.getToolHandler().execute('status', {});
     expect(mcpStatusRes.content.map(c => c.text).join('\n')).not.toContain('Index refresh is still running');
+    // Dynamic tool description: `tools/list` appends glossary guidance ONLY when glossary exists & enabled
+    const listedWithGlossary = mcpEngine.getToolHandler().getTools();
+    const exploreWithGloss = listedWithGlossary.find(t => t.name === 'explore');
+    const qDescWith = (exploreWithGloss?.inputSchema.properties.query as { description: string } | undefined)?.description ?? '';
+    expect(qDescWith).toContain('Active repo glossary');
+    const prevDisable = process.env.CODEGRAPH_DISABLE_GLOSSARY;
+    process.env.CODEGRAPH_DISABLE_GLOSSARY = '1';
+    try {
+      const listedDisabled = mcpEngine.getToolHandler().getTools();
+      const exploreDisabled = listedDisabled.find(t => t.name === 'explore');
+      const qDescDisabled = (exploreDisabled?.inputSchema.properties.query as { description: string } | undefined)?.description ?? '';
+      expect(qDescDisabled).not.toContain('Active repo glossary');
+      expect(qDescDisabled).not.toContain('Chinese');
+    } finally {
+      if (prevDisable !== undefined) process.env.CODEGRAPH_DISABLE_GLOSSARY = prevDisable;
+      else delete process.env.CODEGRAPH_DISABLE_GLOSSARY;
+    }
+
+    // Verify atomic YAML writes left no lingering `.tmp.*` artifacts
+    const glossDirEntries = fs.readdirSync(path.join(dataDir, 'glossaries'));
+    expect(glossDirEntries.some(f => f.includes('.tmp.'))).toBe(false);
+
+    // Verify subprocess timeout fails fast (throws promptly without 3x retry amplification)
+    const tTimeout0 = Date.now();
+    await expect(
+      generateRepoGlossary(db, {
+        projectRoot: repoRoot,
+        dataDir,
+        providerConfig: {
+          provider: 'cmd',
+          llmCmd: `"${process.execPath}" -e "setTimeout(()=>{}, 10000)"`,
+          timeoutMs: 300,
+        },
+        minFreq: 2,
+        refreshCache: true,
+        scopes: ['src/amf'],
+      }),
+    ).rejects.toThrow(/timed out/i);
+    // If timeouts were retried 3x with 2.5s+5s backoff, this would take >8.4s; fail-fast completes in <3.5s
+    expect(Date.now() - tTimeout0).toBeLessThan(3500);
     await mcpEngine.stopAndDrain();
 
     // 5. Verify `removeDirectory` (`codegraph uninit`) preserves `glossaries/`

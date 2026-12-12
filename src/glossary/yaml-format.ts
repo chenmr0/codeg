@@ -1,410 +1,306 @@
 /**
- * Contextive-compatible scoped `*.glossary.yml` serializer and parser.
+ * Contextive-compatible scoped `*.glossary.yml` serializer and parser backed by
+ * the standards-compliant `yaml` (YAML 1.2) package.
  *
  * Compatible with `dev-cycles/contextive` IDE plugins (`contexts` -> `name`,
  * `domainVisionStatement`, `paths`, `terms` -> `name`, `definition`, `aliases`)
  * while storing structured CodeGraph metadata (`stem`, `english`, `zh`,
  * `category`, `verification`, `verificationReason`, `frequency`, `sampleSymbols`,
- * `scopeAliases`) cleanly in the same human-editable YAML file.
+ * `scopeAliases`, `reviewed`, `locked`) and preserving unknown user-authored
+ * fields and multiline block scalars (`|` / `>`) cleanly across round-trips.
  *
- * Zero external YAML dependencies.
+ * Strict error semantics: malformed YAML or invalid top-level structure throws
+ * an Error rather than silently misparsing corrupt data.
  */
 
+import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import type {
   GlossaryTermEntry,
   ScopedGlossaryDocument,
   VerificationStatus,
 } from './types';
 
-function quoteYamlString(value: string): string {
-  const cleaned = value.replace(/\r?\n/g, ' ').trim();
-  return JSON.stringify(cleaned);
+const KNOWN_CONTEXT_KEYS = new Set<string>([
+  'name',
+  'scope',
+  'domainVisionStatement',
+  'paths',
+  'scopeAliases',
+  'terms',
+]);
+
+const KNOWN_TERM_KEYS = new Set<string>([
+  'name',
+  'stem',
+  'english',
+  'zh',
+  'category',
+  'verification',
+  'verificationReason',
+  'reviewed',
+  'locked',
+  'frequency',
+  'definition',
+  'aliases',
+  'sampleSymbols',
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function unquoteYamlScalar(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
-    try {
-      return JSON.parse(trimmed) as string;
-    } catch {
-      return trimmed.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
-    }
-  }
-  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
-    return trimmed.slice(1, -1).replace(/''/g, "'");
-  }
-  // Strip trailing inline comment on unquoted scalars
-  const hashIdx = trimmed.indexOf(' #');
-  return (hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed).trim();
+function asString(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return '';
 }
 
-function parseInlineYamlList(raw: string): string[] {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return [];
-  const inner = trimmed.slice(1, -1).trim();
-  if (!inner) return [];
-  const items: string[] = [];
-  let cur = '';
-  let quote: '"' | "'" | null = null;
-  let escaped = false;
-
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i]!;
-    if (quote) {
-      cur += ch;
-      if (escaped) { escaped = false; continue; }
-      if (quote === '"' && ch === '\\') { escaped = true; continue; }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      cur += ch;
-      continue;
-    }
-    if (ch === ',') {
-      const val = unquoteYamlScalar(cur);
-      if (val) items.push(val);
-      cur = '';
-      continue;
-    }
-    cur += ch;
+function asStringList(value: unknown, fieldName: string, fileLabel: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw new Error(`Invalid glossary YAML (${fileLabel}): "${fieldName}" must be a list`);
   }
-  const tail = unquoteYamlScalar(cur);
-  if (tail) items.push(tail);
-  return items;
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+      const s = String(item).trim();
+      if (s) out.push(s);
+    }
+  }
+  return out;
+}
+
+function asBoolean(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    if (lower === 'true' || lower === 'yes' || lower === '1') return true;
+    if (lower === 'false' || lower === 'no' || lower === '0') return false;
+  }
+  if (typeof value === 'number') return value !== 0;
+  return undefined;
+}
+
+function extractExtraFields(
+  obj: Record<string, unknown>,
+  knownKeys: ReadonlySet<string>,
+): Record<string, unknown> | undefined {
+  const extra: Record<string, unknown> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(obj)) {
+    if (knownKeys.has(k) || v === undefined) continue;
+    extra[k] = v;
+    count++;
+  }
+  return count > 0 ? extra : undefined;
 }
 
 /**
- * Serialize a ScopedGlossaryDocument to Contextive-compatible YAML.
+ * Serialize a ScopedGlossaryDocument to Contextive-compatible YAML 1.2.
+ * Preserves multiline definitions (emitted cleanly as YAML block scalars)
+ * and any user-authored `extraFields` on contexts or terms.
  */
 export function serializeGlossaryYaml(doc: ScopedGlossaryDocument): string {
-  const lines: string[] = [
-    '# CodeGraph Scoped Repository Glossary (Contextive-compatible)',
-    `# Scope: ${doc.scope}`,
-    'contexts:',
-    `  - name: ${quoteYamlString(doc.name)}`,
-    `    scope: ${quoteYamlString(doc.scope)}`,
-    `    domainVisionStatement: ${quoteYamlString(doc.domainVisionStatement)}`,
-  ];
-
-  if (doc.paths.length > 0) {
-    lines.push('    paths:');
-    for (const p of doc.paths) {
-      lines.push(`      - ${quoteYamlString(p)}`);
-    }
-  }
-
-  if (doc.scopeAliases.length > 0) {
-    lines.push('    scopeAliases:');
-    for (const alias of doc.scopeAliases) {
-      lines.push(`      - ${quoteYamlString(alias)}`);
-    }
-  }
-
-  lines.push('    terms:');
-  for (const term of doc.terms) {
-    lines.push(`      - name: ${quoteYamlString(term.name)}`);
-    lines.push(`        stem: ${quoteYamlString(term.stem)}`);
-    lines.push(`        english: ${quoteYamlString(term.english)}`);
-    lines.push(`        zh: ${quoteYamlString(term.zh)}`);
-    lines.push(`        category: ${quoteYamlString(term.category)}`);
-    lines.push(`        verification: ${quoteYamlString(term.verification)}`);
+  const serializedTerms = doc.terms.map((term) => {
+    const entry: Record<string, unknown> = {
+      name: term.name,
+      stem: term.stem,
+      english: term.english,
+      zh: term.zh,
+      category: term.category,
+      verification: term.verification,
+    };
     if (term.verificationReason && term.verification !== 'verified') {
-      lines.push(`        verificationReason: ${quoteYamlString(term.verificationReason)}`);
+      entry.verificationReason = term.verificationReason;
     }
     if (term.reviewed) {
-      lines.push('        reviewed: true');
+      entry.reviewed = true;
     }
     if (term.locked) {
-      lines.push('        locked: true');
+      entry.locked = true;
     }
     if (term.frequency !== undefined) {
-      lines.push(`        frequency: ${Math.max(0, Math.round(term.frequency))}`);
+      entry.frequency = Math.max(0, Math.round(term.frequency));
     }
-    lines.push(`        definition: ${quoteYamlString(term.definition)}`);
+    entry.definition = term.definition;
     if (term.aliases.length > 0) {
-      lines.push('        aliases:');
-      for (const a of term.aliases) {
-        lines.push(`          - ${quoteYamlString(a)}`);
-      }
+      entry.aliases = term.aliases;
     }
     if (term.sampleSymbols && term.sampleSymbols.length > 0) {
-      lines.push('        sampleSymbols:');
-      for (const sym of term.sampleSymbols) {
-        lines.push(`          - ${quoteYamlString(sym)}`);
+      entry.sampleSymbols = term.sampleSymbols;
+    }
+    if (term.extraFields) {
+      for (const [k, v] of Object.entries(term.extraFields)) {
+        if (!KNOWN_TERM_KEYS.has(k) && v !== undefined) {
+          entry[k] = v;
+        }
+      }
+    }
+    return entry;
+  });
+
+  const ctxObj: Record<string, unknown> = {
+    name: doc.name,
+    scope: doc.scope,
+    domainVisionStatement: doc.domainVisionStatement,
+  };
+  if (doc.paths.length > 0) {
+    ctxObj.paths = doc.paths;
+  }
+  if (doc.scopeAliases.length > 0) {
+    ctxObj.scopeAliases = doc.scopeAliases;
+  }
+  if (doc.extraFields) {
+    for (const [k, v] of Object.entries(doc.extraFields)) {
+      if (!KNOWN_CONTEXT_KEYS.has(k) && v !== undefined) {
+        ctxObj[k] = v;
       }
     }
   }
+  ctxObj.terms = serializedTerms;
 
-  lines.push('');
-  return lines.join('\n');
+  const header = [
+    '# CodeGraph Scoped Repository Glossary (Contextive-compatible)',
+    `# Scope: ${doc.scope}`,
+    '',
+  ].join('\n');
+
+  const body = stringifyYaml(
+    { contexts: [ctxObj] },
+    {
+      indent: 2,
+      lineWidth: 0,
+      defaultKeyType: 'PLAIN',
+    },
+  );
+
+  return `${header}${body.endsWith('\n') ? body : `${body}\n`}`;
 }
 
 /**
  * Parse a Contextive-compatible `*.glossary.yml` file into one or more
  * ScopedGlossaryDocument objects. Also gracefully parses plain Contextive YAML
- * authored by humans without CodeGraph-specific fields (`stem`/`english`/`zh`).
+ * authored by humans without CodeGraph-specific fields (`stem`/`english`/`zh`),
+ * while preserving block scalars (`|` / `>`), comments, and unknown user fields.
+ *
+ * Throws on invalid YAML syntax or malformed top-level structure so corrupted
+ * files never silently poison retrieval or overwrite human edits.
  */
 export function parseGlossaryYaml(content: string, filePath?: string): ScopedGlossaryDocument[] {
+  const fileLabel = filePath ?? '<inline>';
+  const trimmed = content.trim();
+  if (!trimmed) return [];
+
+  const parsed: unknown = parseYaml(content, {
+    strict: true,
+    uniqueKeys: false,
+  });
+
+  // Comment-only YAML parses to `null`
+  if (parsed === null || parsed === undefined) return [];
+
+  if (!isPlainRecord(parsed) || !Array.isArray(parsed.contexts)) {
+    throw new Error(`Invalid glossary YAML (${fileLabel}): expected top-level object with "contexts" array`);
+  }
+
   const docs: ScopedGlossaryDocument[] = [];
-  const rawLines = content.split(/\r?\n/);
 
-  interface MutableTerm {
-    name: string;
-    stem?: string;
-    english?: string;
-    zh?: string;
-    category?: 'domain' | 'engineering';
-    verification?: VerificationStatus;
-    verificationReason?: string;
-    reviewed?: boolean;
-    locked?: boolean;
-    frequency?: number;
-    definition: string;
-    aliases: string[];
-    sampleSymbols: string[];
-  }
+  for (let ctxIdx = 0; ctxIdx < parsed.contexts.length; ctxIdx++) {
+    const rawCtx = parsed.contexts[ctxIdx];
+    if (!isPlainRecord(rawCtx)) {
+      throw new Error(`Invalid glossary YAML (${fileLabel}): contexts[${ctxIdx}] must be a mapping`);
+    }
 
-  interface MutableContext {
-    name: string;
-    scope?: string;
-    domainVisionStatement: string;
-    paths: string[];
-    scopeAliases: string[];
-    terms: MutableTerm[];
-  }
+    const name = asString(rawCtx.name).trim();
+    const explicitScope = asString(rawCtx.scope).trim();
+    const domainVisionStatement = asString(rawCtx.domainVisionStatement).trim();
+    const paths = asStringList(rawCtx.paths, `contexts[${ctxIdx}].paths`, fileLabel);
+    const scopeAliases = dedupeAliases(asStringList(rawCtx.scopeAliases, `contexts[${ctxIdx}].scopeAliases`, fileLabel));
+    const scope = explicitScope || inferScopeFromPaths(paths, name);
+    const ctxExtra = extractExtraFields(rawCtx, KNOWN_CONTEXT_KEYS);
 
-  let currentCtx: MutableContext | null = null;
-  let currentTerm: MutableTerm | null = null;
-  let activeList: 'paths' | 'scopeAliases' | 'aliases' | 'sampleSymbols' | null = null;
-  let ctxIndent = -1;
-  let termIndent = -1;
+    const rawTerms = rawCtx.terms;
+    if (rawTerms !== undefined && rawTerms !== null && !Array.isArray(rawTerms)) {
+      throw new Error(`Invalid glossary YAML (${fileLabel}): contexts[${ctxIdx}].terms must be a list`);
+    }
 
-  const finalizeContext = (ctx: MutableContext): ScopedGlossaryDocument => {
-    const scope = ctx.scope || inferScopeFromPaths(ctx.paths, ctx.name);
-    const terms: GlossaryTermEntry[] = ctx.terms
-      .filter(t => (t.stem || t.name).trim().length > 0)
-      .map(t => {
-        const stem = (t.stem || inferStemFromTermName(t.name, t.aliases)).toLowerCase();
-        const english = t.english || t.name;
-        const zh = t.zh || '';
-        const aliases = dedupeAliases([
-          ...t.aliases,
-          stem,
-          t.name,
-          english,
-          ...(zh ? [zh] : []),
-        ]);
-        return {
-          stem,
-          name: t.name || stem.toUpperCase(),
-          english,
-          zh,
-          definition: t.definition || (zh ? `${zh} (${english})` : english),
-          aliases,
-          category: t.category === 'engineering' ? 'engineering' : 'domain',
-          verification: normalizeVerificationStatus(t.verification),
-          verificationReason: t.verificationReason,
-          ...(t.reviewed ? { reviewed: true } : {}),
-          ...(t.locked ? { locked: true } : {}),
-          frequency: t.frequency,
-          sampleSymbols: t.sampleSymbols.length > 0 ? t.sampleSymbols : undefined,
-        };
+    const terms: GlossaryTermEntry[] = [];
+    for (let termIdx = 0; termIdx < (rawTerms?.length ?? 0); termIdx++) {
+      const rawTerm = rawTerms![termIdx];
+      if (!isPlainRecord(rawTerm)) {
+        throw new Error(`Invalid glossary YAML (${fileLabel}): contexts[${ctxIdx}].terms[${termIdx}] must be a mapping`);
+      }
+
+      const termName = asString(rawTerm.name).trim();
+      const rawStem = asString(rawTerm.stem).trim().toLowerCase();
+      if (!rawStem && !termName) continue;
+
+      const rawAliases = asStringList(rawTerm.aliases, `contexts[${ctxIdx}].terms[${termIdx}].aliases`, fileLabel);
+      const sampleSymbols = asStringList(
+        rawTerm.sampleSymbols,
+        `contexts[${ctxIdx}].terms[${termIdx}].sampleSymbols`,
+        fileLabel,
+      );
+      const stem = (rawStem || inferStemFromTermName(termName, rawAliases)).toLowerCase();
+      const english = asString(rawTerm.english).trim() || termName || stem;
+      const zh = asString(rawTerm.zh).trim();
+      // Preserve intentional newlines in multiline block-scalar definitions; trim only trailing whitespace
+      const rawDef = asString(rawTerm.definition).replace(/\r\n/g, '\n').trim();
+      const definition = rawDef || (zh ? `${zh} (${english})` : english);
+
+      const categoryRaw = asString(rawTerm.category).trim().toLowerCase();
+      const category: 'domain' | 'engineering' = categoryRaw === 'engineering' ? 'engineering' : 'domain';
+      const verification = normalizeVerificationStatus(asString(rawTerm.verification).trim());
+      const verificationReason = asString(rawTerm.verificationReason).trim() || undefined;
+      const reviewed = asBoolean(rawTerm.reviewed);
+      const locked = asBoolean(rawTerm.locked);
+      const freqNum = typeof rawTerm.frequency === 'number'
+        ? rawTerm.frequency
+        : typeof rawTerm.frequency === 'string' && rawTerm.frequency.trim() !== ''
+          ? Number(rawTerm.frequency)
+          : undefined;
+      const frequency = freqNum !== undefined && Number.isFinite(freqNum) ? freqNum : undefined;
+      const termExtra = extractExtraFields(rawTerm, KNOWN_TERM_KEYS);
+
+      const aliases = dedupeAliases([
+        ...rawAliases,
+        stem,
+        termName,
+        english,
+        ...(zh ? [zh] : []),
+      ]);
+
+      terms.push({
+        stem,
+        name: termName || stem.toUpperCase(),
+        english,
+        zh,
+        definition,
+        aliases,
+        category,
+        verification,
+        ...(verificationReason ? { verificationReason } : {}),
+        ...(reviewed ? { reviewed: true } : {}),
+        ...(locked ? { locked: true } : {}),
+        ...(frequency !== undefined ? { frequency } : {}),
+        ...(sampleSymbols.length > 0 ? { sampleSymbols } : {}),
+        ...(termExtra ? { extraFields: termExtra } : {}),
       });
+    }
 
-    return {
+    docs.push({
       scope,
-      name: ctx.name || scope,
-      domainVisionStatement: ctx.domainVisionStatement || '',
-      paths: ctx.paths.length > 0 ? ctx.paths : (scope === '_global' ? ['**/*'] : [`${scope}/**`]),
+      name: name || scope,
+      domainVisionStatement,
+      paths: paths.length > 0 ? paths : (scope === '_global' ? ['**/*'] : [`${scope}/**`]),
       filePath,
-      scopeAliases: dedupeAliases(ctx.scopeAliases),
+      scopeAliases,
       terms,
-    };
-  };
-
-  for (const rawLine of rawLines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-
-    const indent = rawLine.length - rawLine.trimStart().length;
-
-    // Top-level `contexts:` header
-    if (indent === 0 && /^contexts\s*:/.test(trimmed)) {
-      activeList = null;
-      continue;
-    }
-
-    // List item starting with `- `
-    if (trimmed.startsWith('- ')) {
-      const rest = trimmed.slice(2).trim();
-
-      // List item inside an active scalar list (`paths`, `scopeAliases`, `aliases`, `sampleSymbols`)
-      if (activeList && !/^[a-zA-Z_][a-zA-Z0-9_]*\s*:/.test(rest)) {
-        const val = unquoteYamlScalar(rest);
-        if (val) {
-          if (activeList === 'paths' && currentCtx) currentCtx.paths.push(val);
-          else if (activeList === 'scopeAliases' && currentCtx) currentCtx.scopeAliases.push(val);
-          else if (activeList === 'aliases' && currentTerm) currentTerm.aliases.push(val);
-          else if (activeList === 'sampleSymbols' && currentTerm) currentTerm.sampleSymbols.push(val);
-        }
-        continue;
-      }
-
-      // Context item vs Term item (`- key: value`)
-      const kv = splitKeyValue(rest);
-      if (kv) {
-        // Is this a new context or a new term?
-        const isContextStart =
-          currentCtx === null ||
-          indent <= ctxIndent ||
-          (ctxIndent === -1 && indent <= 4);
-
-        if (isContextStart && (termIndent === -1 || indent < termIndent)) {
-          if (currentCtx) docs.push(finalizeContext(currentCtx));
-          ctxIndent = indent;
-          termIndent = -1;
-          currentTerm = null;
-          activeList = null;
-          currentCtx = {
-            name: '',
-            domainVisionStatement: '',
-            paths: [],
-            scopeAliases: [],
-            terms: [],
-          };
-          applyContextField(currentCtx, kv.key, kv.value, (list) => { activeList = list; });
-          continue;
-        }
-
-        // Otherwise, start of a new term entry under `terms:`
-        if (currentCtx) {
-          termIndent = indent;
-          activeList = null;
-          currentTerm = {
-            name: '',
-            definition: '',
-            aliases: [],
-            sampleSymbols: [],
-          };
-          currentCtx.terms.push(currentTerm);
-          applyTermField(currentTerm, kv.key, kv.value, (list) => { activeList = list; });
-          continue;
-        }
-      }
-      continue;
-    }
-
-    // Key: value property line
-    const kv = splitKeyValue(trimmed);
-    if (!kv || !currentCtx) continue;
-
-    if (currentTerm && termIndent >= 0 && indent > termIndent) {
-      activeList = null;
-      applyTermField(currentTerm, kv.key, kv.value, (list) => { activeList = list; });
-    } else {
-      if (kv.key === 'terms') {
-        activeList = null;
-        currentTerm = null;
-        continue;
-      }
-      activeList = null;
-      applyContextField(currentCtx, kv.key, kv.value, (list) => { activeList = list; });
-    }
+      ...(ctxExtra ? { extraFields: ctxExtra } : {}),
+    });
   }
 
-  if (currentCtx) docs.push(finalizeContext(currentCtx));
   return docs;
-}
-
-function splitKeyValue(line: string): { key: string; value: string } | null {
-  const m = line.match(/^([a-zA-Z_][a-zA-Z0-9_-]*)\s*:\s*(.*)$/);
-  if (!m) return null;
-  return { key: m[1]!, value: m[2] ?? '' };
-}
-
-function applyContextField(
-  ctx: {
-    name: string;
-    scope?: string;
-    domainVisionStatement: string;
-    paths: string[];
-    scopeAliases: string[];
-  },
-  key: string,
-  rawValue: string,
-  setActiveList: (list: 'paths' | 'scopeAliases' | null) => void,
-): void {
-  if (key === 'paths') {
-    if (rawValue.trim().startsWith('[')) ctx.paths.push(...parseInlineYamlList(rawValue));
-    else setActiveList('paths');
-  } else if (key === 'scopeAliases') {
-    if (rawValue.trim().startsWith('[')) ctx.scopeAliases.push(...parseInlineYamlList(rawValue));
-    else setActiveList('scopeAliases');
-  } else if (key === 'name') {
-    ctx.name = unquoteYamlScalar(rawValue);
-  } else if (key === 'scope') {
-    ctx.scope = unquoteYamlScalar(rawValue);
-  } else if (key === 'domainVisionStatement') {
-    ctx.domainVisionStatement = unquoteYamlScalar(rawValue);
-  }
-}
-
-function applyTermField(
-  term: {
-    name: string;
-    stem?: string;
-    english?: string;
-    zh?: string;
-    category?: 'domain' | 'engineering';
-    verification?: VerificationStatus;
-    verificationReason?: string;
-    reviewed?: boolean;
-    locked?: boolean;
-    frequency?: number;
-    definition: string;
-    aliases: string[];
-    sampleSymbols: string[];
-  },
-  key: string,
-  rawValue: string,
-  setActiveList: (list: 'aliases' | 'sampleSymbols' | null) => void,
-): void {
-  if (key === 'aliases') {
-    if (rawValue.trim().startsWith('[')) term.aliases.push(...parseInlineYamlList(rawValue));
-    else setActiveList('aliases');
-  } else if (key === 'sampleSymbols') {
-    if (rawValue.trim().startsWith('[')) term.sampleSymbols.push(...parseInlineYamlList(rawValue));
-    else setActiveList('sampleSymbols');
-  } else if (key === 'name') {
-    term.name = unquoteYamlScalar(rawValue);
-  } else if (key === 'stem') {
-    term.stem = unquoteYamlScalar(rawValue).toLowerCase();
-  } else if (key === 'english') {
-    term.english = unquoteYamlScalar(rawValue);
-  } else if (key === 'zh') {
-    term.zh = unquoteYamlScalar(rawValue);
-  } else if (key === 'category') {
-    const v = unquoteYamlScalar(rawValue).toLowerCase();
-    term.category = v === 'engineering' ? 'engineering' : 'domain';
-  } else if (key === 'verification') {
-    term.verification = normalizeVerificationStatus(unquoteYamlScalar(rawValue));
-  } else if (key === 'verificationReason') {
-    term.verificationReason = unquoteYamlScalar(rawValue);
-  } else if (key === 'reviewed') {
-    const v = unquoteYamlScalar(rawValue).toLowerCase();
-    term.reviewed = v === 'true' || v === 'yes' || v === '1';
-  } else if (key === 'locked') {
-    const v = unquoteYamlScalar(rawValue).toLowerCase();
-    term.locked = v === 'true' || v === 'yes' || v === '1';
-  } else if (key === 'frequency') {
-    const n = Number(unquoteYamlScalar(rawValue));
-    if (Number.isFinite(n)) term.frequency = n;
-  } else if (key === 'definition') {
-    term.definition = unquoteYamlScalar(rawValue);
-  }
 }
 
 function normalizeVerificationStatus(raw?: string): VerificationStatus {

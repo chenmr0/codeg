@@ -891,13 +891,13 @@ export const tools: ToolDefinition[] = [
   },
   {
     name: 'explore',
-    description: 'Explore code from space-separated symbols, file paths, or Chinese/domain business terms (pass Chinese terms directly when symbols are unknown—do NOT guess English identifiers). Default returns flow + source; includeCode=false gives lightweight locate mode (~2–4KB: Flow, files + :start-end, Callers/Tests).',
+    description: 'Explore related code from space-separated symbols, file names/paths, or short code terms. Default returns call flow + relevant source; set includeCode=false for lightweight locate mode (~2–4KB: Flow, ranked files with symbol :start-end ranges, Subtypes, Callers/Tests, no source bodies).',
     inputSchema: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: 'Space-separated exact symbols/file paths (when already known), OR original Chinese/domain business nouns and actions separated by spaces (e.g. "连接池 超时 重试 熔断" — strip filler words; NEVER translate unknown Chinese terms into guessed English C++ identifiers, because the repo glossary expands Chinese business terms into codebase stems automatically).',
+          description: 'Space-separated symbols, file names/paths, or short code terms.',
         },
         includeCode: {
           type: 'boolean',

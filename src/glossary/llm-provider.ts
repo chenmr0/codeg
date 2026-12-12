@@ -28,10 +28,20 @@ export interface GlossaryLLMProvider {
   complete(prompt: string): Promise<LLMCallResult>;
 }
 
+export class LLMTimeoutError extends Error {
+  readonly isTimeout = true;
+  constructor(message: string) {
+    super(message);
+    this.name = 'LLMTimeoutError';
+  }
+}
+
 interface ResolvedBinary {
   command: string;
   prefixArgs: string[];
   useShell: boolean;
+  /** True on Windows when launching `.cmd`/`.bat` via `cmd.exe /d /s /c` with explicit verbatim quoting */
+  isWindowsBatch?: boolean;
   resolvedPath: string;
 }
 
@@ -43,11 +53,24 @@ const HARNESS_BINARY_ALIASES: Record<'agy' | 'codeagent' | 'claude' | 'codex', r
   codex: ['codex'],
 };
 
+function quoteCmdExeToken(token: string): string {
+  // Always quote paths/args containing spaces or cmd metacharacters cleanly for `cmd.exe /d /s /c`.
+  if (token.length === 0) return '""';
+  if (!/[\s"&|<>^()%!]/.test(token)) return token;
+  return `"${token.replace(/"/g, '""')}"`;
+}
+
 function wrapExecutablePath(filePath: string): ResolvedBinary {
   if (process.platform === 'win32') {
     const lower = filePath.toLowerCase();
     if (lower.endsWith('.cmd') || lower.endsWith('.bat')) {
-      return { command: 'cmd.exe', prefixArgs: ['/d', '/s', '/c', filePath], useShell: false, resolvedPath: filePath };
+      return {
+        command: process.env.ComSpec || 'cmd.exe',
+        prefixArgs: [filePath],
+        useShell: false,
+        isWindowsBatch: true,
+        resolvedPath: filePath,
+      };
     }
     if (lower.endsWith('.ps1')) {
       return {
@@ -198,19 +221,73 @@ export function detectAvailableProviders(): GlossaryLLMProviderName[] {
 }
 
 /**
- * Spawn a CLI subprocess, write `stdinText` to stdin, and collect stdout/stderr
- * with timeout enforcement.
+ * Terminate a subprocess AND all of its descendant child processes cleanly so
+ * timed-out `.cmd` / shell / agent harnesses never leave orphan processes behind.
  */
-function runSubprocessWithStdin(
+function killProcessTree(child: ReturnType<typeof spawn>): void {
+  const pid = child.pid;
+  if (pid) {
+    if (process.platform === 'win32') {
+      try {
+        spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+          timeout: 5000,
+        });
+        return;
+      } catch {
+        // Fall through to child.kill()
+      }
+    } else {
+      try {
+        process.kill(-pid, 'SIGKILL');
+        return;
+      } catch {
+        // Fall through to child.kill()
+      }
+    }
+  }
+  try {
+    child.kill('SIGKILL');
+  } catch {
+    // Ignore already-exited child
+  }
+}
+
+/**
+ * Spawn a CLI subprocess, write `stdinText` to stdin, and collect stdout/stderr
+ * with process-tree timeout enforcement and Windows space-safe `.cmd` handling.
+ */
+export function runSubprocessWithStdin(
   command: string,
   args: string[],
   stdinText: string,
-  options: { timeoutMs: number; cwd?: string; useShell?: boolean },
+  options: { timeoutMs: number; cwd?: string; useShell?: boolean; isWindowsBatch?: boolean },
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
+    let spawnCommand = command;
+    let spawnArgs = args;
+    let windowsVerbatimArguments = false;
+
+    if (options.isWindowsBatch && process.platform === 'win32' && args.length > 0) {
+      // `cmd.exe /d /s /c` strips ONLY the single outermost quote pair when `/s` is set,
+      // allowing paths with spaces (e.g. `C:\My Tools\agy.cmd`) AND quoted arguments to
+      // coexist safely without `cmd.exe` splitting on the first space!
+      const [batchPath, ...restArgs] = args;
+      const innerCmd = [
+        quoteCmdExeToken(batchPath!),
+        ...restArgs.map(quoteCmdExeToken),
+      ].join(' ');
+      spawnCommand = command;
+      spawnArgs = ['/d', '/s', '/c', `"${innerCmd}"`];
+      windowsVerbatimArguments = true;
+    }
+
+    const child = spawn(spawnCommand, spawnArgs, {
       cwd: options.cwd,
       shell: options.useShell ?? false,
+      detached: process.platform !== 'win32',
+      windowsVerbatimArguments,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -222,8 +299,8 @@ function runSubprocessWithStdin(
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try { child.kill('SIGKILL'); } catch { /* ignore */ }
-      reject(new Error(`LLM CLI command timed out after ${options.timeoutMs}ms: ${command}`));
+      killProcessTree(child);
+      reject(new LLMTimeoutError(`LLM CLI command timed out after ${options.timeoutMs}ms: ${command}`));
     }, options.timeoutMs);
 
     child.stdout.setEncoding('utf8');
@@ -302,6 +379,7 @@ class HarnessCliProvider implements GlossaryLLMProvider {
       timeoutMs: this.timeoutMs,
       cwd: this.cwd,
       useShell: this.resolved.useShell,
+      isWindowsBatch: this.resolved.isWindowsBatch,
     });
 
     if (res.exitCode !== 0) {

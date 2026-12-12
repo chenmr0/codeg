@@ -526,8 +526,10 @@ export class ContextBuilder {
 
     // Step 2: Look up exact matches for extracted symbols
     let exactMatches: SearchResult[] = [];
+    let hasExplicitSymbolHits = false;
     const glossarySeedIds = new Set<string>();
-    if (symbolsFromQuery.length > 0 || opts.seedNames.length > 0 || opts.glossarySeedNodes.length > 0) {
+    const glossarySeedResults: SearchResult[] = [];
+    if (symbolsFromQuery.length > 0 || opts.seedNames.length > 0) {
       try {
         if (symbolsFromQuery.length > 0) {
           // Get more results so we can apply co-location boosting before trimming
@@ -535,6 +537,7 @@ export class ContextBuilder {
             limit: Math.ceil(opts.searchLimit * 5),
             kinds: opts.nodeKinds && opts.nodeKinds.length > 0 ? opts.nodeKinds : undefined,
           });
+          hasExplicitSymbolHits = exactMatches.length > 0;
         }
 
         // Step 2a: segment-vocabulary seeds. Word-level query terms cannot
@@ -557,27 +560,6 @@ export class ContextBuilder {
             exactMatches.push({ ...r, score: r.score * 0.6 });
           }
           logDebug('Segment seed matches', { seedNames: opts.seedNames, added: known.size });
-        }
-
-        // Step 2b (glossary): scoped repository glossary seeds deterministically
-        // expanded from Chinese/business terminology -> C/C++ stems. Normalized
-        // into the exact-match score range while preserving relative stem-hit
-        // and static-role ranking, never displacing explicitly named symbols.
-        if (opts.glossarySeedNodes.length > 0) {
-          const knownGlossary = new Set(exactMatches.map((r) => r.node.id));
-          const maxRawScore = Math.max(1, ...opts.glossarySeedNodes.map((g) => g.score));
-          for (const item of opts.glossarySeedNodes.slice(0, Math.ceil(opts.searchLimit * 3))) {
-            if (opts.nodeKinds && opts.nodeKinds.length > 0 && !opts.nodeKinds.includes(item.node.kind)) continue;
-            glossarySeedIds.add(item.node.id);
-            if (knownGlossary.has(item.node.id)) continue;
-            knownGlossary.add(item.node.id);
-            // Scale into 12..32 so top multi-stem scoped glossary hits compete
-            // cleanly against noisy single-token FTS hits on mixed queries (e.g.
-            // "UPF 转发动作规则") while staying below explicit named identifiers.
-            const normalizedScore = 12 + 20 * Math.min(1, item.score / maxRawScore);
-            exactMatches.push({ node: item.node, score: normalizedScore });
-          }
-          logDebug('Glossary seed matches', { added: glossarySeedIds.size });
         }
 
         // Co-location boost: when multiple extracted symbols appear in the same file,
@@ -608,6 +590,30 @@ export class ContextBuilder {
       } catch (error) {
         logDebug('Exact symbol lookup failed', { error: String(error) });
       }
+    }
+
+    // Step 2b (glossary): secondary channel for scoped repository glossary seeds
+    // expanded from Chinese/business terminology -> C/C++ stems. Kept separate from
+    // `exactMatches` so glossary seeds never displace explicitly named symbols:
+    //   - When explicit symbols matched (`hasExplicitSymbolHits`), score strictly below
+    //     explicit exact matches (`0.35..0.85` vs `1.0+`).
+    //   - When no explicit symbols matched (pure business/Chinese query), score `4..12`
+    //     to preserve relative stem-hit and static-role ranking cleanly.
+    if (opts.glossarySeedNodes.length > 0) {
+      const maxRawScore = Math.max(1, ...opts.glossarySeedNodes.map((g) => g.score));
+      const seenGlossary = new Set<string>();
+      for (const item of opts.glossarySeedNodes.slice(0, Math.ceil(opts.searchLimit * 3))) {
+        if (opts.nodeKinds && opts.nodeKinds.length > 0 && !opts.nodeKinds.includes(item.node.kind)) continue;
+        if (seenGlossary.has(item.node.id)) continue;
+        seenGlossary.add(item.node.id);
+        glossarySeedIds.add(item.node.id);
+        const ratio = Math.min(1, Math.max(0, item.score / maxRawScore));
+        const normalizedScore = hasExplicitSymbolHits
+          ? 0.35 + 0.50 * ratio
+          : 4.0 + 8.0 * ratio;
+        glossarySeedResults.push({ node: item.node, score: normalizedScore });
+      }
+      logDebug('Glossary seed matches', { added: glossarySeedResults.length, hasExplicitSymbolHits });
     }
 
     // Step 2b: Search for extracted symbols as definition (class/interface) prefixes.
@@ -770,6 +776,17 @@ export class ContextBuilder {
       }
     }
 
+    // Add secondary glossary seed matches (never overwriting higher exact-match scores)
+    for (const result of glossarySeedResults) {
+      const existing = resultById.get(result.node.id);
+      if (existing) {
+        existing.score = Math.max(existing.score, result.score);
+      } else {
+        resultById.set(result.node.id, result);
+        searchResults.push(result);
+      }
+    }
+
     // Add text search results, upgrading scores for duplicates
     for (const result of textResults) {
       const existing = resultById.get(result.node.id);
@@ -901,9 +918,10 @@ export class ContextBuilder {
         } else if (distinctiveExactMatchIds.has(result.node.id)) {
           // Exact match on a distinctive identifier the user explicitly named —
           // keep full score (e.g. "LiveEditMode DevServerPreview").
-        } else if (glossarySeedIds.has(result.node.id)) {
-          // Resolved from the scoped repository glossary bridging Chinese/business
-          // terminology to C/C++ stems — retain full glossary score.
+        } else if (!hasExplicitSymbolHits && glossarySeedIds.has(result.node.id)) {
+          // Pure business/Chinese query with no explicit symbol matches — retain full
+          // scoped glossary score; when explicit symbols were named, glossary seeds
+          // undergo normal single-term dampening.
         } else if (exactMatchIds.has(result.node.id)) {
           // Exact match on a COMMON word (e.g. "flat" → FLAT): high-scoring noise
           // inflated by the +exact-name bonus, corroborated by no other query

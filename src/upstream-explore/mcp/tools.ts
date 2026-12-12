@@ -1670,7 +1670,7 @@ export const tools: ToolDefinition[] = [
       properties: {
         query: {
           type: 'string',
-          description: 'One or more symbol names, source files, or short code terms separated by spaces. Use "ObSqlTransControl::end_trans ob_sql_trans_control.cpp" to combine a symbol and file, or "mutateElement renderScene" to explore a call flow. Keep original Chinese/domain business terms as space-separated core nouns and actions (strip conversational filler; do not translate domain terms into guessed English identifiers—the repo glossary expands them automatically).',
+          description: 'One or more symbol names, source files, or short code terms separated by spaces. Use "ObSqlTransControl::end_trans ob_sql_trans_control.cpp" to combine a symbol and file, or "mutateElement renderScene" to explore a call flow.',
         },
         maxFiles: {
           type: 'number',
@@ -2666,9 +2666,11 @@ export class ToolHandler {
         // otherwise drops it at the score floor before named-first can help.
         group.score += namedDataAnchorIds.has(node.id) ? 50 : 50 * relevanceWeight(node, true);
       } else if (topGlossarySeedIds.has(node.id)) {
-        // Top precision hits from scoped repository glossary expansion deserve
-        // protection against being drowned out by peripheral neighbors in huge files.
-        group.score += 32 * relevanceWeight(node, true);
+        // When the query already named explicit symbols/files, keep glossary seeds
+        // strictly below named/entry scores; on pure business queries, protect top
+        // glossary seeds from being drowned out by peripheral neighbors.
+        const hasNamedAnchors = namedSeedIds.size > 0 || pinnedSet.size > 0;
+        group.score += (hasNamedAnchors ? 8 : 24) * relevanceWeight(node, true);
       } else if (entryNodeIds.has(node.id)) {
         group.score += 10 * relevanceWeight(node, true);
       } else if (connectedToEntry.has(node.id)) {
@@ -2958,7 +2960,9 @@ export class ToolHandler {
     // buried-rescue pass) is the lexically-dissimilar answer; give it the named
     // tier so it isn't buried under files that merely share surface words (#1064).
     for (const fp of changeSurfaceFiles) namedSeedFiles.add(fp);
-    if (topGlossarySeedIds.size > 0) {
+    // Only promote top glossary seeds into the named tier when the user did NOT
+    // explicitly name any indexed symbols or pinned files (pure business/Chinese queries).
+    if (topGlossarySeedIds.size > 0 && namedSeedFiles.size === 0 && pinnedSet.size === 0) {
       let addedGlossaryFiles = 0;
       for (const id of topGlossarySeedIds) {
         if (addedGlossaryFiles >= 3) break;

@@ -10,17 +10,21 @@ import {
   extractJsonFromLLMText,
   isLikelyEnglishTypo,
   isNoiseToken,
+  LLMTimeoutError,
   loadRepoGlossary,
   matchQueryAgainstGlossary,
   parseGlossaryYaml,
+  resolveCliBinary,
   resolveHarnessBinary,
   RoninSplitter,
+  runSubprocessWithStdin,
   serializeGlossaryYaml,
   splitIdentifierStage1,
   tokenizeIdentifier,
   verifyAbbreviationExpansion,
   type ScopedGlossaryDocument,
 } from '../src/glossary';
+import { tools as mcpStaticTools } from '../src/mcp/tools';
 
 describe('Glossary Tokenizer (Stage 1 typos + Stage 2 Ronin + nostril filter)', () => {
   it('splits snake_case, CamelCase, acronym boundaries, and strips C typedef suffixes', () => {
@@ -654,5 +658,189 @@ describe('Glossary Hint Scope-Term Relevance & English Synonym Matching', () => 
       clearGlossaryCache();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('handles Stage-1 telecom mixed-case/plural/versioned acronyms and scale-invariant Ronin splitting at N>=1M', () => {
+    // Stage-1 edge cases verified by review
+    expect(splitIdentifierStage1('eNodeB').map(t => t.stem)).toEqual(['enodeb']);
+    expect(splitIdentifierStage1('gNodeBId').map(t => t.stem)).toEqual(['gnodeb', 'id']);
+    expect(splitIdentifierStage1('handleENodeBConfig').map(t => t.stem)).toEqual(['handle', 'enodeb', 'config']);
+    expect(splitIdentifierStage1('eNB').map(t => t.stem)).toEqual(['enb']);
+    expect(splitIdentifierStage1('eNBId').map(t => t.stem)).toEqual(['enb', 'id']);
+    expect(splitIdentifierStage1('pdcpPDUs').map(t => t.stem)).toEqual(['pdcp', 'pdus']);
+    expect(splitIdentifierStage1('pdcpPDUsCount').map(t => t.stem)).toEqual(['pdcp', 'pdus', 'count']);
+    expect(splitIdentifierStage1('GTPv2Msg').map(t => t.stem)).toEqual(['gtpv2', 'msg']);
+    expect(splitIdentifierStage1('IPv4Addr').map(t => t.stem)).toEqual(['ipv4', 'addr']);
+    expect(splitIdentifierStage1('HTMLParser').map(t => t.stem)).toEqual(['html', 'parser']);
+    expect(splitIdentifierStage1('mSessionCtx').map(t => t.stem)).toEqual(['session', 'ctx']);
+
+    // Ronin scale invariance: must split glued compounds identically at N = 1,000,000+ (OceanBase scale)
+    const megaCorpus = new Map<string, number>([
+      ['scell', 450],
+      ['act', 600],
+      ['pwr', 400],
+      ['ctrl', 550],
+      ['smf', 800],
+      ['ctx', 900],
+      ['mem', 200],
+      ['table', 400],
+      ['memtable', 350],
+      ['scellact', 4],
+      ['pwrctrl', 5],
+      ['smfctx', 3],
+    ]);
+    // Simulate 50,000 other unique stems totaling ~1,000,000 occurrences
+    for (let i = 0; i < 50_000; i++) {
+      megaCorpus.set(`tok${i}`, 20);
+    }
+    const megaRonin = new RoninSplitter(megaCorpus);
+    expect(megaRonin.split('scellact')).toEqual(['scell', 'act']);
+    expect(megaRonin.split('pwrctrl')).toEqual(['pwr', 'ctrl']);
+    expect(megaRonin.split('smfctx')).toEqual(['smf', 'ctx']);
+    // High-frequency established standalone term must stay unsplit
+    expect(megaRonin.split('memtable')).toEqual(['memtable']);
+    expect(megaRonin.split('handover')).toEqual(['handover']);
+  });
+
+  it('parses YAML block scalars & unknown fields losslessly, rejects corrupt YAML strictly, and gates .contextive/ opt-in', () => {
+    const richYaml = `
+# Human-edited Contextive file with block scalar, comments, and custom metadata
+contexts:
+  - name: "src/upf"
+    scope: "src/upf"
+    owner: "core-team"
+    domainVisionStatement: |
+      User Plane Function (UPF) subsystem.
+      Handles PFCP rules & downlink buffering.
+    paths:
+      - "src/upf/**"
+    scopeAliases:
+      - "upf"
+      - "用户面"
+    terms:
+      - name: "FAR"
+        stem: "far"
+        english: "Forwarding Action Rule"
+        zh: "转发动作规则"
+        category: "domain"
+        verification: "verified"
+        reviewed: true
+        locked: true
+        customTag: "3gpp-29.244"
+        definition: |
+          转发动作规则（Forwarding Action Rule）。
+          控制匹配 PDR 后执行转发、缓存或丢弃。
+        aliases:
+          - "far"
+          - "转发动作规则" # inline comment
+`;
+    const parsed = parseGlossaryYaml(richYaml, 'rich.glossary.yml');
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]!.domainVisionStatement).toContain('User Plane Function (UPF) subsystem.');
+    expect(parsed[0]!.domainVisionStatement).toContain('Handles PFCP rules & downlink buffering.');
+    expect(parsed[0]!.extraFields).toEqual({ owner: 'core-team' });
+    const far = parsed[0]!.terms[0]!;
+    expect(far.definition).toContain('转发动作规则（Forwarding Action Rule）。');
+    expect(far.definition).toContain('控制匹配 PDR 后执行转发、缓存或丢弃。');
+    expect(far.definition).not.toBe('|');
+    expect(far.reviewed).toBe(true);
+    expect(far.locked).toBe(true);
+    expect(far.extraFields).toEqual({ customTag: '3gpp-29.244' });
+
+    // Round-trip through serializeGlossaryYaml preserves block definition & unknown fields!
+    const roundTripped = parseGlossaryYaml(serializeGlossaryYaml(parsed[0]!), 'rt.glossary.yml');
+    expect(roundTripped[0]!.extraFields).toEqual({ owner: 'core-team' });
+    expect(roundTripped[0]!.terms[0]!.definition).toBe(far.definition);
+    expect(roundTripped[0]!.terms[0]!.extraFields).toEqual({ customTag: '3gpp-29.244' });
+
+    // Corrupt YAML must throw explicitly (never silently misparse!)
+    expect(() => parseGlossaryYaml('contexts:\n  - name: "unclosed\n    terms: [1, 2', 'bad.glossary.yml')).toThrow();
+    expect(() => parseGlossaryYaml('just_a_scalar: true', 'missing-contexts.glossary.yml')).toThrow();
+
+    // `.contextive/` must NOT auto-load unless explicitly opted in, and corrupt files degrade cleanly
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-glossary-contextive-'));
+    const prevEnv = process.env.CODEGRAPH_GLOSSARY_LOAD_CONTEXTIVE;
+    delete process.env.CODEGRAPH_GLOSSARY_LOAD_CONTEXTIVE;
+    try {
+      const dataDir = path.join(tmpDir, '.codegraph-wx');
+      const projectRoot = path.join(tmpDir, 'repo');
+      const contextiveDir = path.join(projectRoot, '.contextive');
+      const localGlossDir = path.join(dataDir, 'glossaries');
+      fs.mkdirSync(contextiveDir, { recursive: true });
+      fs.mkdirSync(localGlossDir, { recursive: true });
+
+      fs.writeFileSync(path.join(contextiveDir, 'repo.glossary.yml'), richYaml, 'utf8');
+      // Only `.contextive/` exists -> default loader returns null!
+      clearGlossaryCache();
+      expect(loadRepoGlossary(dataDir, projectRoot)).toBeNull();
+
+      // Explicit opt-in loads `.contextive/`
+      const optedIn = loadRepoGlossary(dataDir, projectRoot, { includeContextive: true });
+      expect(optedIn).not.toBeNull();
+      expect(optedIn!.documents).toHaveLength(1);
+
+      // When BOTH `.codegraph-wx/glossaries/` and `.contextive/` define `src/upf`,
+      // local `.codegraph-wx` wins with ZERO duplicate scopes; corrupt sibling file is safely skipped
+      const localDoc: ScopedGlossaryDocument = {
+        ...parsed[0]!,
+        terms: [{ ...far, zh: '本地优先转发规则', aliases: ['far', '本地优先转发规则'] }],
+      };
+      fs.writeFileSync(path.join(localGlossDir, 'src-upf.glossary.yml'), serializeGlossaryYaml(localDoc), 'utf8');
+      fs.writeFileSync(path.join(localGlossDir, 'broken.glossary.yml'), 'contexts:\n  - name: "broken\n    [bad', 'utf8');
+      clearGlossaryCache();
+      const merged = loadRepoGlossary(dataDir, projectRoot, { includeContextive: true });
+      expect(merged).not.toBeNull();
+      expect(merged!.documents.filter(d => d.scope === 'src/upf')).toHaveLength(1);
+      expect(merged!.byScope.get('src/upf')!.terms[0]!.zh).toBe('本地优先转发规则');
+    } finally {
+      if (prevEnv !== undefined) process.env.CODEGRAPH_GLOSSARY_LOAD_CONTEXTIVE = prevEnv;
+      else delete process.env.CODEGRAPH_GLOSSARY_LOAD_CONTEXTIVE;
+      clearGlossaryCache();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps static MCP explore tool description clean of glossary steering', () => {
+    const exploreTool = mcpStaticTools.find(t => t.name === 'explore');
+    expect(exploreTool).toBeDefined();
+    expect(exploreTool!.description).not.toContain('Chinese');
+    expect(exploreTool!.description).not.toContain('glossary');
+    const queryDesc = (exploreTool!.inputSchema.properties.query as { description: string }).description;
+    expect(queryDesc).not.toContain('Chinese');
+    expect(queryDesc).not.toContain('glossary');
+  });
+
+  it('executes Windows .cmd paths containing spaces cleanly and rejects subprocess timeouts with LLMTimeoutError', async () => {
+    if (process.platform === 'win32') {
+      const spacedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg batch with spaces '));
+      try {
+        const cmdPath = path.join(spacedDir, 'echo tool.cmd');
+        fs.writeFileSync(cmdPath, '@echo off\r\necho ARG1=%~1\r\nmore\r\n', 'utf8');
+        const resolved = resolveCliBinary(cmdPath);
+        expect(resolved).not.toBeNull();
+        expect(resolved!.isWindowsBatch).toBe(true);
+        const res = await runSubprocessWithStdin(
+          resolved!.command,
+          [...resolved!.prefixArgs, 'hello world'],
+          'ping-from-stdin\n',
+          { timeoutMs: 5000, useShell: resolved!.useShell, isWindowsBatch: resolved!.isWindowsBatch },
+        );
+        expect(res.exitCode).toBe(0);
+        expect(res.stdout).toContain('ARG1=hello world');
+        expect(res.stdout).toContain('ping-from-stdin');
+      } finally {
+        fs.rmSync(spacedDir, { recursive: true, force: true });
+      }
+    }
+
+    // Timeout enforcement throws typed LLMTimeoutError promptly
+    await expect(
+      runSubprocessWithStdin(
+        process.execPath,
+        ['-e', 'setTimeout(() => {}, 10000)'],
+        '',
+        { timeoutMs: 250 },
+      ),
+    ).rejects.toBeInstanceOf(LLMTimeoutError);
   });
 });

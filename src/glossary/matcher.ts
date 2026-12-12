@@ -452,9 +452,24 @@ function scoreFeatureOverlap(
 // Glossary Discovery & Stat-Cached Loader
 // -----------------------------------------------------------------------------
 
-function discoverGlossaryFiles(dataDir: string, projectRoot?: string): string[] {
+export interface LoadRepoGlossaryOptions {
+  /**
+   * Explicitly opt into loading repo-checked-in `.contextive/*.glossary.yml` files.
+   * Disabled by default to prevent untrusted repository prompt injection and
+   * duplicate scope loading (can also be enabled via `CODEGRAPH_GLOSSARY_LOAD_CONTEXTIVE=1`).
+   */
+  includeContextive?: boolean;
+}
+
+function discoverGlossaryFiles(
+  dataDir: string,
+  projectRoot?: string,
+  includeContextive = false,
+): string[] {
   const dirs = [path.join(dataDir, GLOSSARIES_SUBDIR)];
-  if (projectRoot) {
+  const allowContextive =
+    includeContextive || process.env.CODEGRAPH_GLOSSARY_LOAD_CONTEXTIVE === '1';
+  if (projectRoot && allowContextive) {
     const contextiveDir = path.join(projectRoot, '.contextive');
     if (fs.existsSync(contextiveDir)) dirs.push(contextiveDir);
   }
@@ -463,18 +478,22 @@ function discoverGlossaryFiles(dataDir: string, projectRoot?: string): string[] 
   for (const dir of dirs) {
     if (!fs.existsSync(dir)) continue;
     try {
+      const dirFiles: string[] = [];
       const entries = fs.readdirSync(dir, { withFileTypes: true });
       for (const entry of entries) {
-        if (files.length >= MAX_GLOSSARY_FILES) break;
+        if (files.length + dirFiles.length >= MAX_GLOSSARY_FILES) break;
         if (entry.isSymbolicLink() || !entry.isFile()) continue;
         if (!/\.glossary\.ya?ml$/i.test(entry.name)) continue;
-        files.push(path.join(dir, entry.name));
+        dirFiles.push(path.join(dir, entry.name));
       }
+      // Sort within each directory so local `.codegraph-wx/glossaries/` always takes
+      // precedence over `.contextive/` when deduplicating overlapping scopes.
+      dirFiles.sort();
+      files.push(...dirFiles);
     } catch {
       // Ignore unreadable directory
     }
   }
-  files.sort();
   return files;
 }
 
@@ -482,15 +501,21 @@ function discoverGlossaryFiles(dataDir: string, projectRoot?: string): string[] 
  * Load and compile all scoped `*.glossary.yml` files for a project (stat-cached),
  * including the in-memory field-layered CJK Bigram + English stem index.
  */
-export function loadRepoGlossary(dataDir: string, projectRoot?: string): LoadedRepoGlossary | null {
+export function loadRepoGlossary(
+  dataDir: string,
+  projectRoot?: string,
+  options: LoadRepoGlossaryOptions = {},
+): LoadedRepoGlossary | null {
   const glossaryDir = path.join(dataDir, GLOSSARIES_SUBDIR);
-  const files = discoverGlossaryFiles(dataDir, projectRoot);
+  const includeContextive =
+    options.includeContextive === true || process.env.CODEGRAPH_GLOSSARY_LOAD_CONTEXTIVE === '1';
+  const files = discoverGlossaryFiles(dataDir, projectRoot, includeContextive);
   if (files.length === 0) {
     glossaryCache.delete(glossaryDir);
     return null;
   }
 
-  const stampParts: string[] = [];
+  const stampParts: string[] = [`ctx:${includeContextive ? '1' : '0'}`];
   const readableFiles: string[] = [];
   for (const file of files) {
     try {
@@ -529,8 +554,11 @@ export function loadRepoGlossary(dataDir: string, projectRoot?: string): LoadedR
       const content = fs.readFileSync(file, 'utf8');
       const parsedDocs = parseGlossaryYaml(content, file);
       for (const doc of parsedDocs) {
+        // Deduplicate scopes strictly: first-seen scope (local `.codegraph-wx/glossaries/`
+        // ahead of `.contextive/`) owns the scope so duplicate files never double-index.
+        if (byScope.has(doc.scope)) continue;
+        byScope.set(doc.scope, doc);
         documents.push(doc);
-        if (!byScope.has(doc.scope)) byScope.set(doc.scope, doc);
 
         // Register scope routing triggers & Layer-2 domainVisionStatement index
         if (doc.scope !== GLOBAL_SCOPE_ID) {
@@ -1780,6 +1808,13 @@ export function expandQueryWithGlossary(
     const cleanedTokens = rawTokens
       .map(t => t.replace(/^[("'\[`]+|[)"'\]`,;:.]+$/g, ''))
       .filter(Boolean);
+    const hasFileToken = cleanedTokens.some(isFileLikeToken);
+    // Pure-ASCII queries that explicitly name a source file path (e.g. `src/upf/context.c upf_sess_establish`)
+    // should always flow directly to Explore's native file/symbol pinners without glossary injection.
+    if (hasFileToken) {
+      return null;
+    }
+
     const allCodeOrFile =
       cleanedTokens.length > 0 &&
       cleanedTokens.every(t => isCodeShapedIdentifier(t) || isFileLikeToken(t));
@@ -1807,9 +1842,9 @@ export function expandQueryWithGlossary(
       if (splitParts.length === 0) return null;
       effectiveQuery = splitParts.join(' ');
       hallucinatedRecovery = true;
-    } else if (codeTokens.length >= 2 && missingTokens.length > codeTokens.length / 2) {
-      // Mixed query like `ue_cell ul_olla dl_olla process_nack cqi report`:
-      // expand the missing compound tokens into atomic stems while keeping plain words intact.
+    } else if (codeTokens.length >= 2 && indexedCount === 0 && missingTokens.length > codeTokens.length / 2) {
+      // Mixed query like `ue_cell ul_olla dl_olla process_nack cqi report` where none of the
+      // compound identifiers exist in the index: expand missing compounds into atomic stems.
       const missingSet = new Set(missingTokens);
       const rebuilt: string[] = [];
       const seenParts = new Set<string>();
@@ -1826,6 +1861,9 @@ export function expandQueryWithGlossary(
         effectiveQuery = rebuilt.join(' ');
         hallucinatedRecovery = true;
       }
+    } else if (indexedCount > 0) {
+      // Pure-ASCII query naming real indexed code symbols stays 100% silent.
+      return null;
     }
   } else if (hasCjk) {
     // Mixed CJK + compound ASCII query (e.g. `"rlc_am 轮询重传 状态禁止 重建"`, `"ObDtlDfc 阻塞"`):
@@ -1853,19 +1891,23 @@ export function expandQueryWithGlossary(
 
   const matched = matchQueryAgainstGlossary(glossary, effectiveQuery);
 
+  // A genuine translation for pure-ASCII queries means a domain concept was translated
+  // from a different phrase/synonym into a codebase stem (e.g. "downlink cache rule" -> ~bar
+  // or "Packet Forwarding Control Protocol" -> pfcp), NEVER a bare stem self-hit (`far` -> `far`,
+  // `pfcp far handler`) or generic engineering synonym (`request` -> `req`).
   const hasTranslation = matched.matches.some(m => {
     const qNorm = normalizeQueryText(m.queryTerm);
-    return HAS_CJK_RE.test(qNorm) || qNorm !== m.stem || m.matchSource !== 'exact_alias';
+    if (HAS_CJK_RE.test(qNorm)) return true;
+    return m.category === 'domain' && (qNorm !== m.stem || m.matchSource !== 'exact_alias');
   });
 
-  // For pure English/identifier queries with no translation, no hallucinated-identifier recovery,
-  // and no fuzzy hints, stay silent.
+  // For pure-ASCII/code queries with no real domain translation and no hallucinated-identifier
+  // recovery, stay 100% silent — NEVER let non-empty `scopeHints` break silence!
   if (
     options.onlyWhenCjkOrTranslated !== false &&
     !hasCjk &&
     !hasTranslation &&
-    !hallucinatedRecovery &&
-    matched.scopeHints.length === 0
+    !hallucinatedRecovery
   ) {
     return null;
   }
@@ -2189,46 +2231,113 @@ export function expandQueryWithGlossary(
     }
   }
 
-  // Fallback LIKE scan when `name_segment_vocab` is empty or very few hits
-  if (!useVocab || nodeRowsById.size < 12) {
-    const topStemsForLike = [...stemWeights.entries()]
+  // Indexed prefix supplement via `name_segment_vocab` when exact segment hits are sparse,
+  // avoiding unindexed `LIKE '%st%'` full-table scans on million-node repos.
+  if (useVocab && nodeRowsById.size < 12) {
+    const topStemsForPrefix = [...stemWeights.entries()]
+      .filter(([s, w]) => w >= 2.2 && s.length >= 3)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)
+      .map(([s]) => s);
+
+    const extraPrefixNames = new Set<string>();
+    for (const st of topStemsForPrefix) {
+      const upperBound = `${st.slice(0, -1)}${String.fromCharCode(st.charCodeAt(st.length - 1) + 1)}`;
+      try {
+        const prefixRows = db.prepare(
+          `SELECT name FROM name_segment_vocab
+           WHERE segment >= ? AND segment < ?
+           ORDER BY length(name) ASC
+           LIMIT 60`,
+        ).all(st, upperBound) as Array<{ name: string }>;
+        for (const r of prefixRows) {
+          if (!candidateNames.has(r.name)) extraPrefixNames.add(r.name);
+          let segs = candidateNames.get(r.name);
+          if (!segs) { segs = new Set(); candidateNames.set(r.name, segs); }
+          segs.add(st);
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+    if (extraPrefixNames.size > 0) {
+      loadNodesByNames([...extraPrefixNames]);
+    }
+  } else if (!useVocab) {
+    // Legacy DB without `name_segment_vocab`: prefer FTS5 `nodes_fts` first, and only allow
+    // a bounded `LIKE` fallback on small repos (< 50k nodes) so large repos never full-scan.
+    let smallRepoForLike = false;
+    try {
+      const probe = db.prepare('SELECT 1 FROM nodes LIMIT 1 OFFSET 50000').get();
+      smallRepoForLike = probe === undefined;
+    } catch {
+      smallRepoForLike = false;
+    }
+
+    const topStemsForFallback = [...stemWeights.entries()]
       .filter(([, w]) => w >= 2.2)
       .sort((a, b) => b[1] - a[1])
       .slice(0, 4)
       .map(([s]) => s);
 
-    for (const st of topStemsForLike) {
-      const pattern = `%${st}%`;
-      let rows: CandidateNodeRow[];
-      if (matched.routedPathPrefixes.length > 0) {
-        const pathClauses = matched.routedPathPrefixes.map(() => "REPLACE(n.file_path, '\\', '/') LIKE ?").join(' OR ');
-        const pathArgs = matched.routedPathPrefixes.map(p => `${p}%`);
-        rows = db.prepare(
-          `SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path, n.start_line, n.end_line,
-                  n.is_declaration, ${genSelect}
-           FROM nodes n
-           LEFT JOIN files f ON f.path = n.file_path
-           WHERE lower(n.name) LIKE ?
-             AND (${pathClauses})
-             AND n.kind NOT IN ('file', 'import', 'export', 'parameter')
-           LIMIT 120`,
-        ).all(pattern, ...pathArgs) as CandidateNodeRow[];
-      } else {
-        rows = db.prepare(
-          `SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path, n.start_line, n.end_line,
-                  n.is_declaration, ${genSelect}
-           FROM nodes n
-           LEFT JOIN files f ON f.path = n.file_path
-           WHERE lower(n.name) LIKE ?
-             AND n.kind NOT IN ('file', 'import', 'export', 'parameter')
-           LIMIT 120`,
-        ).all(pattern) as CandidateNodeRow[];
+    if (smallRepoForLike) {
+      for (const st of topStemsForFallback) {
+        const pattern = `%${st}%`;
+        let rows: CandidateNodeRow[];
+        if (matched.routedPathPrefixes.length > 0) {
+          const pathClauses = matched.routedPathPrefixes.map(() => "REPLACE(n.file_path, '\\', '/') LIKE ?").join(' OR ');
+          const pathArgs = matched.routedPathPrefixes.map(p => `${p}%`);
+          rows = db.prepare(
+            `SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path, n.start_line, n.end_line,
+                    n.is_declaration, ${genSelect}
+             FROM nodes n
+             LEFT JOIN files f ON f.path = n.file_path
+             WHERE lower(n.name) LIKE ?
+               AND (${pathClauses})
+               AND n.kind NOT IN ('file', 'import', 'export', 'parameter')
+             LIMIT 120`,
+          ).all(pattern, ...pathArgs) as CandidateNodeRow[];
+        } else {
+          rows = db.prepare(
+            `SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path, n.start_line, n.end_line,
+                    n.is_declaration, ${genSelect}
+             FROM nodes n
+             LEFT JOIN files f ON f.path = n.file_path
+             WHERE lower(n.name) LIKE ?
+               AND n.kind NOT IN ('file', 'import', 'export', 'parameter')
+             LIMIT 120`,
+          ).all(pattern) as CandidateNodeRow[];
+        }
+        for (const r of rows) {
+          nodeRowsById.set(r.id, r);
+          let segs = candidateNames.get(r.name);
+          if (!segs) { segs = new Set(); candidateNames.set(r.name, segs); }
+          segs.add(st);
+        }
       }
-      for (const r of rows) {
-        nodeRowsById.set(r.id, r);
-        let segs = candidateNames.get(r.name);
-        if (!segs) { segs = new Set(); candidateNames.set(r.name, segs); }
-        segs.add(st);
+    } else {
+      for (const st of topStemsForFallback) {
+        if (!/^[a-z0-9_]+$/.test(st)) continue;
+        try {
+          const rows = db.prepare(
+            `SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path, n.start_line, n.end_line,
+                    n.is_declaration, ${genSelect}
+             FROM nodes_fts fts
+             JOIN nodes n ON n.rowid = fts.rowid
+             LEFT JOIN files f ON f.path = n.file_path
+             WHERE nodes_fts MATCH ?
+               AND n.kind NOT IN ('file', 'import', 'export', 'parameter')
+             LIMIT 120`,
+          ).all(`name:${st}*`) as CandidateNodeRow[];
+          for (const r of rows) {
+            nodeRowsById.set(r.id, r);
+            let segs = candidateNames.get(r.name);
+            if (!segs) { segs = new Set(); candidateNames.set(r.name, segs); }
+            segs.add(st);
+          }
+        } catch {
+          // Non-fatal if FTS5 table is unavailable
+        }
       }
     }
   }

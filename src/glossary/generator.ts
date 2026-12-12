@@ -19,6 +19,7 @@ import { detectScopeForPath, extractGlossaryCandidates, GLOBAL_SCOPE_ID } from '
 import {
   createGlossaryLLMProvider,
   extractJsonFromLLMText,
+  LLMTimeoutError,
   type GlossaryLLMProvider,
 } from './llm-provider';
 import type {
@@ -108,26 +109,56 @@ export interface GlossaryStatusSummary {
   uncoveredScopes: string[];
 }
 
-function loadExistingGlossaryDocs(glossaryDir: string): Map<string, ScopedGlossaryDocument> {
+function writeFileAtomic(targetPath: string, content: string): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`,
+  );
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
+function loadExistingGlossaryDocs(
+  glossaryDir: string,
+  options: { strict?: boolean } = {},
+): Map<string, ScopedGlossaryDocument> {
   const map = new Map<string, ScopedGlossaryDocument>();
   if (!fs.existsSync(glossaryDir)) return map;
+  let entries: fs.Dirent[];
   try {
-    const entries = fs.readdirSync(glossaryDir, { withFileTypes: true });
-    for (const entry of entries) {
-      if (!entry.isFile() || entry.isSymbolicLink()) continue;
-      if (!/\.glossary\.ya?ml$/i.test(entry.name)) continue;
-      const fullPath = path.join(glossaryDir, entry.name);
-      try {
-        const docs = parseGlossaryYaml(fs.readFileSync(fullPath, 'utf8'), fullPath);
-        for (const doc of docs) {
-          if (!map.has(doc.scope)) map.set(doc.scope, doc);
-        }
-      } catch {
-        // Ignore malformed YAML when scanning existing docs
+    entries = fs.readdirSync(glossaryDir, { withFileTypes: true });
+  } catch (err) {
+    if (options.strict) throw err;
+    return map;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.isSymbolicLink()) continue;
+    if (!/\.glossary\.ya?ml$/i.test(entry.name)) continue;
+    const fullPath = path.join(glossaryDir, entry.name);
+    try {
+      const docs = parseGlossaryYaml(fs.readFileSync(fullPath, 'utf8'), fullPath);
+      for (const doc of docs) {
+        if (!map.has(doc.scope)) map.set(doc.scope, doc);
       }
+    } catch (err) {
+      if (options.strict) {
+        throw new Error(
+          `Refusing to overwrite corrupted glossary file "${fullPath}" (fix YAML syntax first so human-reviewed entries are not lost): ${(err as Error).message}`,
+        );
+      }
+      // Read-only callers (e.g. `codegraph status`) safely skip malformed files
     }
-  } catch {
-    // Ignore unreadable glossary directory
   }
   return map;
 }
@@ -473,8 +504,10 @@ function parseBatchLLMResponse(
   return { scopeSummary, scopeAliases, items };
 }
 
+// Retry ONLY short transient transport/rate-limit errors — NEVER subprocess timeouts
+// (which already waited `timeoutMs` and would multiply stalls & orphan risk by 3x).
 const TRANSIENT_LLM_ERROR_RE =
-  /\b(?:eof|econnreset|etimedout|eai_again|enotfound|epipe|socket hang up|timed out|timeout|rate limit|429|500|502|503|504|temporarily unavailable|connection reset)\b/i;
+  /\b(?:eof|econnreset|eai_again|enotfound|epipe|socket hang up|rate limit|429|500|502|503|504|temporarily unavailable|connection reset)\b/i;
 
 const PERMANENT_LLM_ERROR_RE =
   /\b(?:401|402|403|billing_error|insufficient balance|invalid api key|unauthorized|not found)\b/i;
@@ -493,6 +526,9 @@ async function completeWithTransientRetry(
       return res.text;
     } catch (err) {
       lastErr = err;
+      if (err instanceof LLMTimeoutError) {
+        throw err;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       const isPermanent = PERMANENT_LLM_ERROR_RE.test(msg);
       const isTransient = !isPermanent && TRANSIENT_LLM_ERROR_RE.test(msg);
@@ -618,27 +654,30 @@ export async function generateRepoGlossary(
   const glossaryDir = path.join(dataDir, GLOSSARIES_SUBDIR);
   const cachePath = path.join(glossaryDir, '.cache', CACHE_FILENAME);
 
-  // Load any existing `*.glossary.yml` documents so human-reviewed (`reviewed: true` /
+  // Load any existing `*.glossary.yml` documents strictly so human-reviewed (`reviewed: true` /
   // `locked: true`) entries and untouched scopes in `--incremental` / `--scopes` runs
-  // are preserved instead of overwritten.
-  const existingDocsByScope = loadExistingGlossaryDocs(glossaryDir);
+  // are preserved, and corrupted hand-edited files fail loudly rather than getting clobbered.
+  const existingDocsByScope = loadExistingGlossaryDocs(glossaryDir, { strict: true });
   const protectedTermsByScope = new Map<string, Map<string, GlossaryTermEntry>>();
   const incrementalTermsByScope = new Map<string, Map<string, GlossaryTermEntry>>();
 
-  for (const [scopeId, doc] of existingDocsByScope) {
-    const protMap = new Map<string, GlossaryTermEntry>();
-    const incMap = new Map<string, GlossaryTermEntry>();
-    for (const term of doc.terms) {
-      if (!forceOverwriteReviewed && (term.reviewed || term.locked)) {
-        protMap.set(term.stem, term);
-      }
-      if (incremental && (term.verification === 'verified' || term.verification === 'conventional')) {
-        incMap.set(term.stem, term);
+  const collectExistingTerms = (docsByScope: Map<string, ScopedGlossaryDocument>) => {
+    for (const [scopeId, doc] of docsByScope) {
+      let protMap = protectedTermsByScope.get(scopeId);
+      let incMap = incrementalTermsByScope.get(scopeId);
+      for (const term of doc.terms) {
+        if (!forceOverwriteReviewed && (term.reviewed || term.locked)) {
+          if (!protMap) { protMap = new Map(); protectedTermsByScope.set(scopeId, protMap); }
+          protMap.set(term.stem, term);
+        }
+        if (incremental && (term.verification === 'verified' || term.verification === 'conventional')) {
+          if (!incMap) { incMap = new Map(); incrementalTermsByScope.set(scopeId, incMap); }
+          incMap.set(term.stem, term);
+        }
       }
     }
-    if (protMap.size > 0) protectedTermsByScope.set(scopeId, protMap);
-    if (incMap.size > 0) incrementalTermsByScope.set(scopeId, incMap);
-  }
+  };
+  collectExistingTerms(existingDocsByScope);
 
   // Step 1: Extract candidates & CodeGraph co-occurrence context
   const snapshot = extractGlossaryCandidates(db, {
@@ -895,8 +934,15 @@ export async function generateRepoGlossary(
     await runWithConcurrency(tasks, provider ? concurrency : 1);
   }
 
-  // Step 3: Assemble ScopedGlossaryDocument objects and emit YAML files
+  // Step 3: Re-read existing YAML right before writing so any human edits / `reviewed` /
+  // `locked` entries saved while LLM batches were running are merged cleanly and never lost.
   fs.mkdirSync(glossaryDir, { recursive: true });
+  const latestDocsByScope = loadExistingGlossaryDocs(glossaryDir, { strict: true });
+  for (const [scopeId, latestDoc] of latestDocsByScope) {
+    existingDocsByScope.set(scopeId, latestDoc);
+  }
+  collectExistingTerms(latestDocsByScope);
+
   const documents: ScopedGlossaryDocument[] = [];
   const emittedRepoFiles: string[] = [];
 
@@ -1009,10 +1055,11 @@ export async function generateRepoGlossary(
       filePath: outPath,
       scopeAliases,
       terms,
+      ...(existingDoc?.extraFields ? { extraFields: existingDoc.extraFields } : {}),
     };
 
     const yamlText = serializeGlossaryYaml(doc);
-    fs.writeFileSync(outPath, yamlText, 'utf8');
+    writeFileAtomic(outPath, yamlText);
     documents.push(doc);
 
     manifestFiles.push({
@@ -1034,8 +1081,7 @@ export async function generateRepoGlossary(
         const leaf = scope.id.split('/').filter(Boolean).pop() ?? 'module';
         repoOutPath = path.join(projectRoot, scope.id, `${leaf}.glossary.yml`);
       }
-      fs.mkdirSync(path.dirname(repoOutPath), { recursive: true });
-      fs.writeFileSync(repoOutPath, yamlText, 'utf8');
+      writeFileAtomic(repoOutPath, yamlText);
       emittedRepoFiles.push(repoOutPath);
     }
   }
@@ -1081,10 +1127,9 @@ export async function generateRepoGlossary(
     files: manifestFiles,
   };
 
-  fs.writeFileSync(
+  writeFileAtomic(
     path.join(glossaryDir, GLOSSARY_MANIFEST_FILE),
     JSON.stringify(manifest, null, 2) + '\n',
-    'utf8',
   );
 
   return {
