@@ -60,7 +60,7 @@ const FUZZY_CJK_STOPWORDS = new Set<string>([
   '提供', '完成', '使用', '对应', '获取', '设置', '需要', '允许', '触发', '记录',
   '标识', '控制面', '用户面', '信令', '报文', '通信', '核心网', '架构', '基础',
   '通用', '默认', '全局', '局部', '交互', '转发', '传输', '连接', '会话', '单元',
-  '算法', '计算', '技术', '机制', '方案', '方法', '策略', '数据', '比特',
+  '算法', '计算', '技术', '机制', '方案', '方法', '策略', '数据', '比特', '定时', '时器',
 ]);
 
 /**
@@ -977,6 +977,8 @@ export function matchQueryAgainstGlossary(
     scopeScores.set(trig.doc.scope, (scopeScores.get(trig.doc.scope) ?? 0) + weight);
     consumedPhrases.push(trig.triggerNorm);
   }
+  // Snapshot scopes matched by explicit scopeTriggers BEFORE term/vision signals are blended in.
+  const explicitTriggerScopes = new Set<string>(scopeScores.keys());
 
   // ---------------------------------------------------------------------------
   // 2. Layer 1A: Exact Alias / ZH / English Matching (longest-first + span guard)
@@ -993,23 +995,48 @@ export function matchQueryAgainstGlossary(
 
   const rawHits: RawHit[] = [];
   const matchedDomainCjkSpans: string[] = [];
+  const matchedLongCjkSpans: string[] = [];
+
+  const isSwallowedByLongerSpans = (aliasCompact: string, spans: string[]): boolean => {
+    if (spans.length === 0) return false;
+    let masked = queryCompact;
+    let strippedAny = false;
+    for (const span of spans) {
+      if (span.length > aliasCompact.length && span.includes(aliasCompact)) {
+        masked = masked.split(span).join(' ');
+        strippedAny = true;
+      }
+    }
+    return strippedAny && !masked.includes(aliasCompact);
+  };
 
   for (const entry of glossary.aliases) {
     if (!matchesAliasInQuery(queryNorm, queryCompact, entry.aliasNorm, entry.aliasCompact, entry.isCjk)) {
       continue;
     }
 
-    // Span-containment guard: if a shorter generic/engineering CJK alias (e.g. "接口" -> api)
-    // is strictly contained inside an already-matched longer `domain` CJK alias (e.g. "数据库接口" -> dbi),
-    // skip the inner generic match so it cannot pollute retrieval with unrelated stems!
-    if (entry.isCjk && entry.term.category === 'engineering') {
-      const swallowed = matchedDomainCjkSpans.some(
-        span => span.length > entry.aliasCompact.length && span.includes(entry.aliasCompact),
-      );
-      if (swallowed) continue;
+    // Full-category CJK span-containment guard (aliases are sorted longest-first):
+    //   1) Skip any shorter `engineering` CJK alias (e.g. "接口"->api, "定时器"->timer)
+    //      strictly swallowed inside an already-matched longer `domain` CJK alias
+    //      (e.g. "数据库接口"->dbi, "寻呼定时器"->t3413).
+    //   2) Skip ANY 2-char CJK alias (whether `engineering` OR `domain`, e.g. "定时"->timing)
+    //      that only appears inside an already-matched >=3-char CJK alias (e.g. "定时器" or
+    //      "寻呼定时器") and never occurs independently elsewhere in the query.
+    if (entry.isCjk) {
+      if (entry.term.category === 'engineering') {
+        if (isSwallowedByLongerSpans(entry.aliasCompact, matchedDomainCjkSpans)) continue;
+        if (entry.aliasCompact.length <= 2 && isSwallowedByLongerSpans(entry.aliasCompact, matchedLongCjkSpans)) {
+          continue;
+        }
+      } else if (entry.aliasCompact.length <= 2) {
+        if (isSwallowedByLongerSpans(entry.aliasCompact, matchedLongCjkSpans)) continue;
+      }
     }
-    if (entry.isCjk && entry.term.category === 'domain' && entry.aliasCompact.length >= 3) {
-      matchedDomainCjkSpans.push(entry.aliasCompact);
+    if (entry.isCjk && entry.aliasCompact.length >= 3) {
+      matchedLongCjkSpans.push(entry.aliasCompact);
+      if (entry.term.category === 'domain') {
+        matchedDomainCjkSpans.push(entry.aliasCompact);
+      }
     }
 
     const isExactStemSelf = !entry.isCjk && entry.aliasNorm === entry.term.stem;
@@ -1101,7 +1128,7 @@ export function matchQueryAgainstGlossary(
   //    also inject `namf`!
   // ---------------------------------------------------------------------------
   let fuzzyResidualCompact = queryCompact;
-  for (const span of matchedDomainCjkSpans.sort((a, b) => b.length - a.length)) {
+  for (const span of [...matchedLongCjkSpans].sort((a, b) => b.length - a.length)) {
     fuzzyResidualCompact = fuzzyResidualCompact.split(span).join(' ');
   }
   let fuzzyResidualNorm = queryNorm;
@@ -1130,9 +1157,21 @@ export function matchQueryAgainstGlossary(
       const scopeStemKey = `${entry.doc.scope}:${entry.term.stem}`;
       if (exactHitStemKeys.has(scopeStemKey)) continue;
 
-      const targetFeats = entry.isCjk ? entry.cjkBigrams : entry.enStems;
+      // For mixed English+CJK aliases (e.g. "Configuration Update定时器"), evaluate coverage
+      // over BOTH CJK bigrams and English stems so matching only the generic suffix ("定时器")
+      // can never score 100% coverage while ignoring the distinguishing English tokens!
+      const isMixedAlias = entry.isCjk && entry.enStems.size > 0;
+      const targetFeats = isMixedAlias
+        ? new Set<string>([...entry.cjkBigrams, ...entry.enStems])
+        : entry.isCjk
+          ? entry.cjkBigrams
+          : entry.enStems;
       if (targetFeats.size < 1) continue;
-      const qFeats = entry.isCjk ? queryCjkBigramsAll : queryEnStemsResidual;
+      const qFeats = isMixedAlias
+        ? queryFeatsResidual
+        : entry.isCjk
+          ? queryCjkBigramsAll
+          : queryEnStemsResidual;
       if (qFeats.size === 0) continue;
 
       const ov = scoreFeatureOverlap(qFeats, targetFeats, glossary.featureIdf);
@@ -1233,13 +1272,42 @@ export function matchQueryAgainstGlossary(
   // Always let Layer-1 domain term hits (concentrated in <= 4 scopes) contribute
   // to scopeScores — NOT only when `scopeScores.size === 0`!
   // E.g. "移动性管理" hits `src/amf` via scopeAliases AND `src/mme` via `emm`!
+  //
+  // Global-shadowing guard: stems already owned by `_global` (e.g. `sess`/"会话",
+  // `ue`/"终端", `nf`/"网元", `plmn`) or 2-char CJK aliases defined in `_global`
+  // represent ubiquitous repo-wide concepts. Even if a subsystem file also carries
+  // a local copy for IDE hover, it must NOT hijack subsystem scope routing or
+  // multi-scope co-activation away from genuinely subsystem-specific domain terms!
+  const globalDoc = glossary.byScope.get(GLOBAL_SCOPE_ID);
+  const globalStemSet = new Set<string>();
+  const globalShortCjkAliases = new Set<string>();
+  if (globalDoc) {
+    for (const t of globalDoc.terms) {
+      globalStemSet.add(t.stem);
+      for (const a of [t.zh, ...t.aliases]) {
+        const c = normalizeCjkCompact(normalizeQueryText(a));
+        if (HAS_CJK_RE.test(c) && c.length === 2) {
+          globalShortCjkAliases.add(c);
+        }
+      }
+    }
+  }
+  const isGlobalShadowedHit = (hit: RawHit): boolean =>
+    globalStemSet.has(hit.term.stem) ||
+    (hit.isCjk && hit.aliasCompact.length <= 2 && globalShortCjkAliases.has(hit.aliasCompact));
+
   const termScopesByPhrase = new Map<string, Set<string>>();
+  const maxFreqByStem = new Map<string, number>();
   for (const hit of rawHits) {
     if (hit.doc.scope === GLOBAL_SCOPE_ID || hit.term.category !== 'domain') continue;
     if (hit.source === 'fuzzy_definition') continue;
     let s = termScopesByPhrase.get(hit.aliasCompact);
     if (!s) { s = new Set(); termScopesByPhrase.set(hit.aliasCompact, s); }
     s.add(hit.doc.scope);
+    const freq = hit.term.frequency ?? 0;
+    if (freq > (maxFreqByStem.get(hit.term.stem) ?? 0)) {
+      maxFreqByStem.set(hit.term.stem, freq);
+    }
   }
 
   const coActivatedByMultiScopeTerm = new Set<string>();
@@ -1248,7 +1316,25 @@ export function matchQueryAgainstGlossary(
     if (hit.source === 'fuzzy_definition') continue;
     const scopesForPhrase = termScopesByPhrase.get(hit.aliasCompact);
     const spread = scopesForPhrase?.size ?? 1;
+    if (isGlobalShadowedHit(hit)) {
+      // Gentle tie-breaking nudge only; never activates a subsystem solo or triggers co-activation.
+      const nudge = (hit.source === 'exact_alias' ? 0.35 : 0.2) / Math.sqrt(spread);
+      scopeScores.set(hit.doc.scope, (scopeScores.get(hit.doc.scope) ?? 0) + nudge);
+      continue;
+    }
     if (spread <= 4) {
+      // Incidental low-frequency reference guard: if the SAME stem appears in multiple scopes
+      // and this scope holds < 12% of the primary owner's symbol frequency (e.g. `pdr` freq 3 in
+      // `src/sgwc` vs freq 94 in `lib/pfcp`), dampen its boost and skip co-activation so it
+      // cannot steal routed slots from primary subsystems.
+      const maxStemFreq = maxFreqByStem.get(hit.term.stem) ?? 0;
+      const hitFreq = hit.term.frequency ?? 0;
+      const isIncidentalRef = spread >= 2 && maxStemFreq >= 10 && hitFreq > 0 && hitFreq / maxStemFreq < 0.12;
+      if (isIncidentalRef) {
+        const damped = (hit.source === 'exact_alias' ? 0.45 : 0.25) / Math.sqrt(spread);
+        scopeScores.set(hit.doc.scope, (scopeScores.get(hit.doc.scope) ?? 0) + damped);
+        continue;
+      }
       // Multi-scope domain phrase (e.g. "移动性管理" in src/mme + lib/nas + src/amf)
       // explicitly co-activates sibling scopes so single-scope bias cannot bury MME!
       const boost = hit.source === 'exact_alias' ? (2.8 / Math.sqrt(spread)) : (1.5 / Math.sqrt(spread));
@@ -1265,11 +1351,10 @@ export function matchQueryAgainstGlossary(
     scopeScores.set(scopeId, existing + (existing > 0 ? vScore * 0.45 : vScore));
   }
 
-  const explicitTriggerScopes = new Set<string>(scopeScores.keys());
   const exactDomainStemsByScope = new Map<string, Set<string>>();
   for (const hit of rawHits) {
     if (hit.doc.scope === GLOBAL_SCOPE_ID || hit.term.category !== 'domain') continue;
-    if (hit.source !== 'exact_alias') continue;
+    if (hit.source !== 'exact_alias' || isGlobalShadowedHit(hit)) continue;
     let st = exactDomainStemsByScope.get(hit.doc.scope);
     if (!st) { st = new Set(); exactDomainStemsByScope.set(hit.doc.scope, st); }
     st.add(hit.term.stem);
@@ -1332,8 +1417,11 @@ export function matchQueryAgainstGlossary(
 
     const catMult = hit.term.category === 'domain' ? 1.25 : 0.75;
     const srcMult = hit.source === 'exact_alias' ? 1.0 : hit.source === 'fuzzy_alias' ? 0.85 : 0.45;
+    // Break exact ties between co-routed scopes by favoring the stronger-scoring routed scope
+    // (e.g. `pdr` resolves to `lib/pfcp` when `bar`+`far` also hit `lib/pfcp`, instead of `src/smf`).
+    const scopeRankTieBreak = inRouted ? Math.min(0.4, (scopeScores.get(docScope) ?? 0) * 0.025) : 0;
 
-    const score = hit.strength * scopeMult * verMult * catMult * srcMult;
+    const score = hit.strength * scopeMult * verMult * catMult * srcMult + scopeRankTieBreak;
     const existing = bestByStem.get(hit.term.stem);
     if (!existing || score > existing.matchStrength) {
       bestByStem.set(hit.term.stem, {

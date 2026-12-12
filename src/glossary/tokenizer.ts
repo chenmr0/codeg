@@ -138,7 +138,7 @@ export const STANDARD_ENGLISH_WORDS = new Set<string>([
   'composite', 'compress', 'compressed', 'compression', 'compute', 'computed', 'concat',
   'conceal', 'concealed', 'concept', 'concurrent', 'condition', 'conditional', 'conditions',
   'config', 'configure', 'configured', 'configuration', 'confirm', 'confirmation', 'conflict',
-  'congestion', 'connect', 'connected', 'connection', 'connections', 'connector', 'console',
+  'congestion', 'connect', 'connected', 'connection', 'connections', 'connectivity', 'connector', 'console',
   'const', 'constant', 'constants', 'constraint', 'construct', 'constructor', 'consume',
   'consumer', 'contact', 'contain', 'container', 'contains', 'content', 'contents', 'context',
   'contexts', 'continue', 'continuous', 'contract', 'control', 'controller', 'controls',
@@ -211,7 +211,7 @@ export const STANDARD_ENGLISH_WORDS = new Set<string>([
   'importance', 'important', 'imported', 'imports', 'improve', 'in', 'inactive', 'inbound',
   'inc', 'include', 'included', 'includes', 'incoming', 'incomplete', 'increase', 'increment',
   'incremental', 'index', 'indexed', 'indexer', 'indexes', 'indexing', 'indicate', 'indication',
-  'indicator', 'indirect', 'individual', 'infer', 'infinite', 'info', 'information', 'ingress',
+  'indicator', 'indirect', 'individual', 'infer', 'infinite', 'info', 'inform', 'information', 'ingress',
   'inherit', 'inherited', 'init', 'initial', 'initialize', 'initialized', 'initializer',
   'initiate', 'initiated', 'initiator', 'inject', 'injected', 'inline', 'inner', 'input',
   'inputs', 'insert', 'inserted', 'insertion', 'inside', 'inspect', 'install', 'installer',
@@ -264,7 +264,7 @@ export const STANDARD_ENGLISH_WORDS = new Set<string>([
   'octets', 'odd', 'of', 'off', 'offer', 'offline', 'offset', 'offsets', 'often', 'ok',
   'okay', 'old', 'older', 'omit', 'on', 'once', 'one', 'online', 'only', 'op', 'opaque',
   'open', 'opened', 'opening', 'operand', 'operate', 'operation', 'operational', 'operations', 'operator',
-  'opt', 'optimal', 'optimize', 'option', 'optional', 'options', 'or', 'oracle', 'order',
+  'opt', 'optimal', 'optimization', 'optimize', 'option', 'optional', 'options', 'or', 'oracle', 'order',
   'ordered', 'ordering', 'ordinary', 'org', 'origin', 'original', 'other', 'others', 'out',
   'outbound', 'outcome', 'outer', 'outgoing', 'output', 'outputs', 'over', 'overall',
   'overflow', 'overhead', 'overlap', 'overlay', 'overload', 'override', 'overridden',
@@ -300,7 +300,7 @@ export const STANDARD_ENGLISH_WORDS = new Set<string>([
   'question', 'queue', 'queued', 'queues', 'quick', 'quiet', 'quit', 'quota', 'quote',
   'quoted',
   'race', 'radio', 'radius', 'radix', 'raise', 'ran', 'random', 'range', 'ranges', 'ranging', 'rank', 'ranked',
-  'ranking', 'rapid', 'rare', 'rat', 'rate', 'rates', 'ratio', 'raw', 'reach', 'reachable', 'react',
+  'ranking', 'rapid', 'rare', 'rat', 'rate', 'rates', 'ratio', 'raw', 're', 'reach', 'reachable', 'react',
   'reactive', 'read', 'readable', 'reader', 'readers', 'reading', 'readonly', 'reads',
   'ready', 'real', 'realm', 'realpath', 'reason', 'rebind', 'reboot', 'rebuild', 'recall',
   'receipt', 'receive', 'received', 'receiver', 'receiving', 'recent', 'recipient', 'reclaim',
@@ -327,7 +327,7 @@ export const STANDARD_ENGLISH_WORDS = new Set<string>([
   'rotate', 'rotation', 'round', 'route', 'routed', 'router', 'routes', 'routine', 'routing',
   'row', 'rows', 'rule', 'rules', 'run', 'runner', 'running', 'runtime',
   'safe', 'safety', 'salt', 'same', 'sample', 'sampled', 'sampler', 'samples', 'sampling',
-  'sandbox', 'sanitize', 'satisfy', 'save', 'saved', 'scalar', 'scale', 'scaled', 'scaling',
+  'sandbox', 'sanitize', 'satisfy', 'save', 'saved', 'saving', 'scalar', 'scale', 'scaled', 'scaling',
   'scan', 'scanned', 'scanner', 'scanning', 'scenario', 'scene', 'schedule', 'scheduled',
   'scheduler', 'schema', 'scheme', 'scope', 'scoped', 'scopes', 'score', 'scored', 'scoring',
   'scratch', 'screen', 'script', 'scroll', 'seal', 'seam', 'search', 'searched', 'searches',
@@ -366,7 +366,7 @@ export const STANDARD_ENGLISH_WORDS = new Set<string>([
   'subtype', 'subtypes', 'succeed', 'success', 'successful', 'such', 'suffix', 'suffixes',
   'suggest', 'suite', 'sum', 'summary', 'summarize', 'super', 'supersequence', 'supplement',
   'supply', 'support', 'supported', 'suppress', 'surface', 'survive', 'suspend', 'suspended',
-  'swap', 'sweep', 'switch', 'switched', 'switcher', 'symbol', 'symbolic', 'symbols',
+  'swap', 'sweep', 'switch', 'switched', 'switcher', 'switching', 'symbol', 'symbolic', 'symbols',
   'symlink', 'sync', 'synced', 'synchronize', 'synchronous', 'synonym', 'synonyms', 'syntax',
   'synth', 'synthesize', 'synthesized', 'synthesizer', 'system', 'systems',
   'tab', 'table', 'tables', 'tag', 'tagged', 'tags', 'tail', 'take', 'taken', 'talk',
@@ -378,7 +378,7 @@ export const STANDARD_ENGLISH_WORDS = new Set<string>([
   'think', 'third', 'this', 'those', 'though', 'thread', 'threads', 'three', 'threshold',
   'throttle', 'through', 'throughput', 'throw', 'tick', 'ticket', 'tie', 'tiebreak', 'tier',
   'tiered', 'tiers', 'tight', 'tile', 'time', 'timed', 'timeline', 'timeout', 'timeouts',
-  'timer', 'timers', 'timestamp', 'tiny', 'tip', 'title', 'to', 'today', 'toggle', 'token',
+  'timer', 'timers', 'timestamp', 'timing', 'tiny', 'tip', 'title', 'to', 'today', 'toggle', 'token',
   'tokenize', 'tokenizer', 'tokens', 'tolerance', 'tolerant', 'tone', 'too', 'tool',
   'toolkit', 'tools', 'top', 'topic', 'topology', 'total', 'touch', 'touched', 'toward',
   'trace', 'traced', 'tracer', 'tracing', 'track', 'tracked', 'tracker', 'tracking', 'trade',
@@ -389,7 +389,7 @@ export const STANDARD_ENGLISH_WORDS = new Set<string>([
   'trie', 'trigger', 'triggered', 'trim', 'trimmed', 'triple', 'trivial', 'true', 'truncate',
   'truncated', 'trunk', 'trust', 'trusted', 'try', 'trying', 'tune', 'tunnel', 'tunneling',
   'tunnels', 'tuple', 'turn', 'twice', 'two', 'type', 'typed', 'typedef', 'types', 'typical',
-  'uint', 'ultimate', 'unambiguous', 'unbind', 'unbounded', 'uncaught', 'unchanged',
+  'uint', 'ultimate', 'unambiguous', 'unavailability', 'unbind', 'unbounded', 'uncaught', 'unchanged',
   'uncheck', 'unchecked', 'uncompressed', 'unconditional', 'undef', 'undefined', 'under',
   'underline', 'underlying', 'undo', 'unexpected', 'unfiltered', 'unhandled', 'uni',
   'unicast', 'unicode', 'unified', 'uniform', 'unify', 'unindexed', 'uninit', 'union',
@@ -445,7 +445,7 @@ const NEVER_RESCUE_AS_ACRONYM = new Set<string>([
   'date', 'year', 'hour', 'last', 'next', 'prev', 'root', 'head', 'tail', 'left', 'high', 'low', 'fast', 'slow',
   'long', 'real', 'full', 'half', 'both', 'each', 'some', 'many', 'same', 'self', 'auto', 'test', 'mock', 'stub',
   'zero', 'one', 'two', 'four', 'five', 'six', 'ten', 'add', 'del', 'get', 'set', 'put', 'new', 'old', 'end',
-  'use', 'all', 'any', 'not', 'has', 'was', 'are', 'for', 'the', 'and', 'but', 'out', 'key', 'val', 'len', 'pos',
+  'use', 'used', 'non', 'all', 'any', 'not', 'has', 'was', 'are', 'for', 'the', 'and', 'but', 'out', 'key', 'val', 'len', 'pos',
   'bit', 'num', 'cnt', 'idx', 'ptr', 'ref', 'arg', 'opt', 'err', 'msg', 'pkt', 'buf', 'str', 'log', 'dbg', 'ver',
   'rev', 'tag', 'map', 'vec', 'arr', 'que', 'row', 'col', 'top', 'mid', 'run', 'job', 'app', 'lib', 'sys', 'dev',
   'net', 'web', 'raw', 'hex', 'bin', 'txt', 'doc', 'eof', 'eol', 'pad', 'hop', 'box', 'dot', 'wait', 'stop', 'done',
@@ -877,8 +877,14 @@ export function classifyStem(
     if (NEVER_RESCUE_AS_ACRONYM.has(lower)) return 'standard';
     const upper = options.uppercaseRatio ?? 0;
     const spec = options.specificity ?? 0;
-    // Short acronyms that happen to spell an English word (RAN, FAR, BAR, MAR, RAT, MAC, CAP, ...)
-    if (lower.length <= AMBIGUOUS_ENGLISH_ACRONYM_MAX_LEN && (upper >= 0.35 || spec >= 0.55 || (upper >= 0.2 && spec >= 0.35))) {
+    // Short acronyms that happen to spell an English word (RAN, FAR, BAR, MAR, RAT, MAC, CAP, ...).
+    // For 2-letter standard English words (e.g. `re`), require real UPPERCASE acronym evidence
+    // (`RE` in PHY Resource Element) rather than rescuing lowercase prefixes (`re_attempt`) via specificity.
+    const rescueHit = lower.length <= 2
+      ? upper >= 0.35
+      : lower.length <= AMBIGUOUS_ENGLISH_ACRONYM_MAX_LEN &&
+        (upper >= 0.35 || spec >= 0.55 || (upper >= 0.2 && spec >= 0.35));
+    if (rescueHit) {
       return 'domain';
     }
     return 'standard';

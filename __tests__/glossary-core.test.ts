@@ -469,4 +469,190 @@ describe('Glossary Hint Scope-Term Relevance & English Synonym Matching', () => 
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('blocks swallowed 2-char domain aliases, mixed-alias suffix false positives, and _global-shadowed scope hijacking', () => {
+    // 1) 2-letter standard English prefix (`re`) stays standard when lowercase, rescued only when uppercase (`RE`)
+    expect(classifyStem('re', { uppercaseRatio: 0.0, specificity: 1.0 })).toBe('standard');
+    expect(classifyStem('re', { uppercaseRatio: 0.8, specificity: 0.9 })).toBe('domain');
+    expect(classifyStem('timing', { uppercaseRatio: 0.0, specificity: 1.0 })).toBe('standard');
+    expect(classifyStem('used', { uppercaseRatio: 0.5, specificity: 1.0 })).toBe('standard');
+    expect(classifyStem('non', { uppercaseRatio: 0.5, specificity: 1.0 })).toBe('standard');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-glossary-span-global-'));
+    try {
+      const glossDir = path.join(tmpDir, 'glossaries');
+      fs.mkdirSync(glossDir, { recursive: true });
+
+      const globalDoc: ScopedGlossaryDocument = {
+        scope: '_global',
+        name: 'Global',
+        domainVisionStatement: 'Shared repo terms.',
+        paths: ['**/*'],
+        scopeAliases: [],
+        terms: [
+          {
+            stem: 'timer', name: 'TIMER', english: 'Timer', zh: '定时器',
+            definition: '通用定时器。', aliases: ['timer', '定时器'],
+            category: 'engineering', verification: 'verified', frequency: 500, sampleSymbols: [],
+          },
+          {
+            stem: 'sess', name: 'SESS', english: 'Session', zh: '会话',
+            definition: '通用协议会话上下文。', aliases: ['sess', 'Session', '会话'],
+            category: 'domain', verification: 'verified', frequency: 395, sampleSymbols: [],
+          },
+        ],
+      };
+
+      const nasDoc: ScopedGlossaryDocument = {
+        scope: 'lib/nas',
+        name: 'lib/nas',
+        domainVisionStatement: '3GPP NAS protocol encoder/decoder.',
+        paths: ['lib/nas/**'],
+        scopeAliases: ['lib/nas', 'nas', '非接入层'],
+        terms: [
+          {
+            stem: 'timing', name: 'TIMING', english: 'Timing', zh: '定时',
+            definition: 'RAN 定时同步 IE。', aliases: ['timing', '定时', '定时同步'],
+            category: 'domain', verification: 'verified', frequency: 10, sampleSymbols: [],
+          },
+        ],
+      };
+
+      const amfDoc: ScopedGlossaryDocument = {
+        scope: 'src/amf',
+        name: 'src/amf',
+        domainVisionStatement: '5G Access and Mobility Management Function.',
+        paths: ['src/amf/**'],
+        scopeAliases: ['src/amf', 'amf'],
+        terms: [
+          {
+            stem: 't3555', name: 'T3555', english: 'Timer T3555', zh: 'T3555配置更新定时器',
+            definition: '5GMM 配置更新定时器。',
+            aliases: ['t3555', 'T3555配置更新定时器', 'Configuration Update定时器'],
+            category: 'domain', verification: 'verified', frequency: 12, sampleSymbols: [],
+          },
+        ],
+      };
+
+      const mmeDoc: ScopedGlossaryDocument = {
+        scope: 'src/mme',
+        name: 'src/mme',
+        domainVisionStatement: '4G MME mobility and paging state machine.',
+        paths: ['src/mme/**'],
+        scopeAliases: ['src/mme', 'mme'],
+        terms: [
+          {
+            stem: 't3413', name: 'T3413', english: 'Timer T3413', zh: '寻呼定时器',
+            definition: 'MME 寻呼超时重传定时器。', aliases: ['t3413', '寻呼定时器'],
+            category: 'domain', verification: 'verified', frequency: 15, sampleSymbols: [],
+          },
+        ],
+      };
+
+      const pfcpDoc: ScopedGlossaryDocument = {
+        scope: 'lib/pfcp',
+        name: 'lib/pfcp',
+        domainVisionStatement: 'PFCP rules PDR FAR BAR.',
+        paths: ['lib/pfcp/**'],
+        scopeAliases: ['lib/pfcp', 'pfcp'],
+        terms: [
+          {
+            stem: 'pdr', name: 'PDR', english: 'Packet Detection Rule', zh: '数据包检测规则',
+            definition: '入站报文匹配规则。', aliases: ['pdr', '数据包检测规则'],
+            category: 'domain', verification: 'verified', frequency: 94, sampleSymbols: [],
+          },
+          {
+            stem: 'far', name: 'FAR', english: 'Forwarding Action Rule', zh: '转发动作规则',
+            definition: '报文转发与缓存动作规则。', aliases: ['far', '转发动作规则'],
+            category: 'domain', verification: 'verified', frequency: 81, sampleSymbols: [],
+          },
+          {
+            stem: 'bar', name: 'BAR', english: 'Buffering Action Rule', zh: '缓存动作规则',
+            definition: '下行数据缓存动作规则。', aliases: ['bar', '缓存动作规则', '下行数据缓存规则'],
+            category: 'domain', verification: 'verified', frequency: 48, sampleSymbols: [],
+          },
+        ],
+      };
+
+      const smfDoc: ScopedGlossaryDocument = {
+        scope: 'src/smf',
+        name: 'src/smf',
+        domainVisionStatement: '5G SMF session management.',
+        paths: ['src/smf/**'],
+        scopeAliases: ['src/smf', 'smf'],
+        terms: [
+          {
+            stem: 'pdr', name: 'PDR', english: 'Packet Detection Rule', zh: '数据包检测规则',
+            definition: 'SMF 下发的数据包检测规则。', aliases: ['pdr', '数据包检测规则'],
+            category: 'domain', verification: 'verified', frequency: 25, sampleSymbols: [],
+          },
+        ],
+      };
+
+      const sgwcDoc: ScopedGlossaryDocument = {
+        scope: 'src/sgwc',
+        name: 'src/sgwc',
+        domainVisionStatement: '4G SGW-C gateway control plane.',
+        paths: ['src/sgwc/**'],
+        scopeAliases: ['src/sgwc', 'sgwc'],
+        terms: [
+          {
+            stem: 'sess', name: 'SESS', english: 'Session', zh: '会话',
+            definition: 'SGW-C PDN 会话上下文。', aliases: ['sess', 'Session', '会话'],
+            category: 'domain', verification: 'verified', frequency: 34, sampleSymbols: [],
+          },
+          {
+            stem: 'pdr', name: 'PDR', english: 'Packet Detection Rule', zh: '数据包检测规则',
+            definition: 'SGW-C 中少量引用的 PDR 规则。', aliases: ['pdr', '数据包检测规则'],
+            category: 'domain', verification: 'verified', frequency: 3, sampleSymbols: [],
+          },
+        ],
+      };
+
+      for (const [fname, doc] of [
+        ['_global.glossary.yml', globalDoc],
+        ['lib-nas.glossary.yml', nasDoc],
+        ['src-amf.glossary.yml', amfDoc],
+        ['src-mme.glossary.yml', mmeDoc],
+        ['lib-pfcp.glossary.yml', pfcpDoc],
+        ['src-smf.glossary.yml', smfDoc],
+        ['src-sgwc.glossary.yml', sgwcDoc],
+      ] as const) {
+        fs.writeFileSync(path.join(glossDir, fname), serializeGlossaryYaml(doc), 'utf8');
+      }
+
+      clearGlossaryCache();
+      const loaded = loadRepoGlossary(tmpDir)!;
+
+      // 2) Swallowed 2-char domain alias "定时" inside "寻呼定时器" must NOT trigger `timing [lib/nas]`
+      const qPaging = matchQueryAgainstGlossary(loaded, '寻呼 定时器 重传 最大重试 寻呼失败');
+      expect(qPaging.domainStems).toContain('t3413');
+      expect(qPaging.domainStems).not.toContain('timing');
+      expect(qPaging.domainStems).not.toContain('t3555');
+      expect(qPaging.routedScopes).toEqual(['src/mme']);
+
+      // 3) Swallowed 2-char domain alias "定时" inside engineering "定时器" ("建链定时器") must NOT trigger
+      //    `timing [lib/nas]` OR bogus mixed-alias fuzzy hit `"Configuration Update定时器" -> t3555 [src/amf]`
+      const qTimer = matchQueryAgainstGlossary(loaded, '建链定时器 重连退避');
+      expect(qTimer.engineeringStems).toContain('timer');
+      expect(qTimer.domainStems).not.toContain('timing');
+      expect(qTimer.domainStems).not.toContain('t3555');
+      expect(qTimer.routedScopes).not.toContain('lib/nas');
+      expect(qTimer.routedScopes).not.toContain('src/amf');
+
+      // 4) Independent occurrence of "定时" outside "定时器" is still preserved
+      const qTimingIndependent = matchQueryAgainstGlossary(loaded, '定时器 定时同步');
+      expect(qTimingIndependent.domainStems).toContain('timing');
+
+      // 5) `_global`-shadowed `sess` ("会话") in `src/sgwc` must NOT hijack scope routing from `lib/pfcp`,
+      //    and `pdr` disambiguates to top-scoring `lib/pfcp` instead of `src/smf`
+      const qPfcp = matchQueryAgainstGlossary(loaded, '下行缓存 数据包检测规则 转发动作 会话修改 缓存报文');
+      expect(qPfcp.routedScopes[0]).toBe('lib/pfcp');
+      expect(qPfcp.routedScopes).not.toContain('src/sgwc');
+      expect(qPfcp.matches.find(m => m.stem === 'pdr')?.scope).toBe('lib/pfcp');
+    } finally {
+      clearGlossaryCache();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
