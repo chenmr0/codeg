@@ -406,13 +406,21 @@ int smf_sm_release_session(smf_sm_ctx_t *ctx) {
     });
     expect(longMiss?.unmatchedTokens).toContain('nonexistent_xyz_handler_999');
 
-    // 4f. Verify Pure-Code Silence vs Hallucinated-Identifier Recovery:
-    //   - Real indexed exact symbol bag, bare stems, and queries naming explicit file paths
+    // 4f. Verify Pure-Code & Pure-ASCII Prose Silence vs Exact Multi-Word & Hallucinated Recovery:
+    //   - Real indexed exact symbol bag, bare stems, explicit file paths, and fuzzy English prose
     //     MUST stay 100% silent (zero glossary seed injection or scope hijacking!).
     expect(expandQueryWithGlossary(loaded, db, 'upf_pfcp_find_far')).toBeNull();
     expect(expandQueryWithGlossary(loaded, db, 'far')).toBeNull();
     expect(expandQueryWithGlossary(loaded, db, 'pfcp far handler')).toBeNull();
     expect(expandQueryWithGlossary(loaded, db, 'src/upf/pfcp-far.c upf_sess_establish')).toBeNull();
+    expect(expandQueryWithGlossary(loaded, db, 'session buffer forward rule')).toBeNull();
+    expect(expandQueryWithGlossary(loaded, db, 'downlink cache rule')).toBeNull();
+
+    //   - Explicit exact multi-word English domain expansion (`Forwarding Action Rule` -> `far`)
+    //     still translates cleanly!
+    const exactFullEn = expandQueryWithGlossary(loaded, db, 'Forwarding Action Rule');
+    expect(exactFullEn).not.toBeNull();
+    expect(exactFullEn!.domainStems).toContain('far');
 
     const pureCodeRes = await new UpstreamExplore(createUpstreamExploreGraph(cg, { likePrefilter: false }), {
       names: { explore: 'codegraph explore', node: 'codegraph node' },

@@ -118,7 +118,25 @@ function writeFileAtomic(targetPath: string, content: string): void {
   );
   try {
     fs.writeFileSync(tmpPath, content, 'utf8');
-    fs.renameSync(tmpPath, targetPath);
+    // On Windows, AV scanners/indexers can briefly hold a handle on the target or tmp file
+    // causing transient EPERM/EBUSY on `renameSync`; retry briefly before failing.
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        fs.renameSync(tmpPath, targetPath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 3) {
+          const until = Date.now() + 25 * (attempt + 1);
+          while (Date.now() < until) { /* brief sync backoff */ }
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);

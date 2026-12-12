@@ -1650,6 +1650,22 @@ const KIND_BOOST: Record<string, number> = {
   variable: 0.9,
 };
 
+const smallRepoForLikeCache = new WeakMap<SqliteDatabase, boolean>();
+
+function isSmallRepoForLike(db: SqliteDatabase): boolean {
+  const cached = smallRepoForLikeCache.get(db);
+  if (cached !== undefined) return cached;
+  let small = false;
+  try {
+    const probe = db.prepare('SELECT 1 FROM nodes LIMIT 1 OFFSET 50000').get();
+    small = probe === undefined;
+  } catch {
+    small = false;
+  }
+  smallRepoForLikeCache.set(db, small);
+  return small;
+}
+
 function hasVocabTable(db: SqliteDatabase): boolean {
   try {
     const exists = db
@@ -1891,14 +1907,20 @@ export function expandQueryWithGlossary(
 
   const matched = matchQueryAgainstGlossary(glossary, effectiveQuery);
 
-  // A genuine translation for pure-ASCII queries means a domain concept was translated
-  // from a different phrase/synonym into a codebase stem (e.g. "downlink cache rule" -> ~bar
-  // or "Packet Forwarding Control Protocol" -> pfcp), NEVER a bare stem self-hit (`far` -> `far`,
-  // `pfcp far handler`) or generic engineering synonym (`request` -> `req`).
+  // On pure-ASCII Explore queries (`onlyWhenCjkOrTranslated !== false`), only treat an
+  // EXACT multi-word English domain expansion (e.g. "Forwarding Action Rule" -> `far`,
+  // "Packet Forwarding Control Protocol" -> `pfcp`) as a genuine translation — never bare
+  // stem self-hits (`far`, `pfcp far handler`), single-word generic translations (`session`),
+  // or fuzzy English synonym guesses (`session buffer forward rule`, `downlink cache rule`).
   const hasTranslation = matched.matches.some(m => {
     const qNorm = normalizeQueryText(m.queryTerm);
     if (HAS_CJK_RE.test(qNorm)) return true;
-    return m.category === 'domain' && (qNorm !== m.stem || m.matchSource !== 'exact_alias');
+    return (
+      m.category === 'domain' &&
+      m.matchSource === 'exact_alias' &&
+      qNorm !== m.stem &&
+      /\s/.test(qNorm)
+    );
   });
 
   // For pure-ASCII/code queries with no real domain translation and no hallucinated-identifier
@@ -2244,9 +2266,14 @@ export function expandQueryWithGlossary(
     for (const st of topStemsForPrefix) {
       const upperBound = `${st.slice(0, -1)}${String.fromCharCode(st.charCodeAt(st.length - 1) + 1)}`;
       try {
+        // Bound the indexed prefix scan to 300 rows BEFORE sorting by length so hot prefixes
+        // (`req`, `get`, `ctx`) never materialize tens of thousands of rows on huge repos.
         const prefixRows = db.prepare(
-          `SELECT name FROM name_segment_vocab
-           WHERE segment >= ? AND segment < ?
+          `SELECT name FROM (
+             SELECT name FROM name_segment_vocab
+             WHERE segment >= ? AND segment < ?
+             LIMIT 300
+           )
            ORDER BY length(name) ASC
            LIMIT 60`,
         ).all(st, upperBound) as Array<{ name: string }>;
@@ -2265,14 +2292,8 @@ export function expandQueryWithGlossary(
     }
   } else if (!useVocab) {
     // Legacy DB without `name_segment_vocab`: prefer FTS5 `nodes_fts` first, and only allow
-    // a bounded `LIKE` fallback on small repos (< 50k nodes) so large repos never full-scan.
-    let smallRepoForLike = false;
-    try {
-      const probe = db.prepare('SELECT 1 FROM nodes LIMIT 1 OFFSET 50000').get();
-      smallRepoForLike = probe === undefined;
-    } catch {
-      smallRepoForLike = false;
-    }
+    // a bounded `LIKE` fallback on small repos (< 50k nodes, cached per db) so large repos never full-scan.
+    const smallRepoForLike = isSmallRepoForLike(db);
 
     const topStemsForFallback = [...stemWeights.entries()]
       .filter(([, w]) => w >= 2.2)

@@ -661,16 +661,29 @@ describe('Glossary Hint Scope-Term Relevance & English Synonym Matching', () => 
   });
 
   it('handles Stage-1 telecom mixed-case/plural/versioned acronyms and scale-invariant Ronin splitting at N>=1M', () => {
-    // Stage-1 edge cases verified by review
+    // Stage-1 edge cases verified by review (including N3 regressions)
     expect(splitIdentifierStage1('eNodeB').map(t => t.stem)).toEqual(['enodeb']);
     expect(splitIdentifierStage1('gNodeBId').map(t => t.stem)).toEqual(['gnodeb', 'id']);
     expect(splitIdentifierStage1('handleENodeBConfig').map(t => t.stem)).toEqual(['handle', 'enodeb', 'config']);
     expect(splitIdentifierStage1('eNB').map(t => t.stem)).toEqual(['enb']);
+    expect(splitIdentifierStage1('gNB').map(t => t.stem)).toEqual(['gnb']);
     expect(splitIdentifierStage1('eNBId').map(t => t.stem)).toEqual(['enb', 'id']);
+    expect(splitIdentifierStage1('vCPUCount').map(t => t.stem)).toEqual(['vcpu', 'count']);
+    // Hungarian pointer/global prefixes MUST NOT glue onto uppercase acronyms (`pPDU`, `pUE`, `gUE`)
+    expect(splitIdentifierStage1('pPDU').map(t => t.stem)).toEqual(['pdu']);
+    expect(splitIdentifierStage1('pUE').map(t => t.stem)).toEqual(['ue']);
+    expect(splitIdentifierStage1('pFAR').map(t => t.stem)).toEqual(['far']);
+    expect(splitIdentifierStage1('gUE').map(t => t.stem)).toEqual(['ue']);
+    // Plural & versioned acronyms + protocol prefix boundaries (`S1APIEs`, `GTPv2Msg`, `recv2`, `conv3Layer`)
     expect(splitIdentifierStage1('pdcpPDUs').map(t => t.stem)).toEqual(['pdcp', 'pdus']);
     expect(splitIdentifierStage1('pdcpPDUsCount').map(t => t.stem)).toEqual(['pdcp', 'pdus', 'count']);
+    expect(splitIdentifierStage1('S1APIEs').map(t => t.stem)).toEqual(['s1ap', 'ies']);
+    expect(splitIdentifierStage1('NGAPIEs').map(t => t.stem)).toEqual(['ngap', 'ies']);
     expect(splitIdentifierStage1('GTPv2Msg').map(t => t.stem)).toEqual(['gtpv2', 'msg']);
+    expect(splitIdentifierStage1('TLSv1Auth').map(t => t.stem)).toEqual(['tlsv1', 'auth']);
     expect(splitIdentifierStage1('IPv4Addr').map(t => t.stem)).toEqual(['ipv4', 'addr']);
+    expect(splitIdentifierStage1('recv2').map(t => t.stem)).toEqual(['recv']);
+    expect(splitIdentifierStage1('conv3Layer').map(t => t.stem)).toEqual(['conv', 'layer']);
     expect(splitIdentifierStage1('HTMLParser').map(t => t.stem)).toEqual(['html', 'parser']);
     expect(splitIdentifierStage1('mSessionCtx').map(t => t.stem)).toEqual(['session', 'ctx']);
 
@@ -753,9 +766,10 @@ contexts:
     expect(roundTripped[0]!.terms[0]!.definition).toBe(far.definition);
     expect(roundTripped[0]!.terms[0]!.extraFields).toEqual({ customTag: '3gpp-29.244' });
 
-    // Corrupt YAML must throw explicitly (never silently misparse!)
+    // Corrupt YAML and duplicate mapping keys must throw explicitly (never silently misparse!)
     expect(() => parseGlossaryYaml('contexts:\n  - name: "unclosed\n    terms: [1, 2', 'bad.glossary.yml')).toThrow();
     expect(() => parseGlossaryYaml('just_a_scalar: true', 'missing-contexts.glossary.yml')).toThrow();
+    expect(() => parseGlossaryYaml('contexts:\n  - name: "a"\n    name: "b"\n    terms: []\n', 'dup-keys.glossary.yml')).toThrow();
 
     // `.contextive/` must NOT auto-load unless explicitly opted in, and corrupt files degrade cleanly
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-glossary-contextive-'));

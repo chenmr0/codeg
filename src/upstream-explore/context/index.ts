@@ -537,7 +537,19 @@ export class ContextBuilder {
             limit: Math.ceil(opts.searchLimit * 5),
             kinds: opts.nodeKinds && opts.nodeKinds.length > 0 ? opts.nodeKinds : undefined,
           });
-          hasExplicitSymbolHits = exactMatches.length > 0;
+          // Only treat a query as having explicit named-symbol anchors when a
+          // distinctive identifier NOT already consumed as a glossary stem matched
+          // in `exactMatches` (so a short domain stem like `far` or `UPF` inside
+          // `"UPF 转发动作规则"` does not demote the glossary's own seeds).
+          const glossaryStemSet = new Set(opts.glossaryStems.map(s => s.toLowerCase()));
+          const explicitDistinctive = new Set(
+            symbolsFromQuery
+              .filter(s => isDistinctiveIdentifier(s) && !glossaryStemSet.has(s.toLowerCase()))
+              .map(s => s.toLowerCase()),
+          );
+          hasExplicitSymbolHits = exactMatches.some(r =>
+            explicitDistinctive.has(r.node.name.toLowerCase()),
+          );
         }
 
         // Step 2a: segment-vocabulary seeds. Word-level query terms cannot

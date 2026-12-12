@@ -220,6 +220,9 @@ export function detectAvailableProviders(): GlossaryLLMProviderName[] {
   return found;
 }
 
+const activeSubprocesses = new Set<ReturnType<typeof spawn>>();
+let subprocessCleanupRegistered = false;
+
 /**
  * Terminate a subprocess AND all of its descendant child processes cleanly so
  * timed-out `.cmd` / shell / agent harnesses never leave orphan processes behind.
@@ -229,12 +232,12 @@ function killProcessTree(child: ReturnType<typeof spawn>): void {
   if (pid) {
     if (process.platform === 'win32') {
       try {
-        spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        const res = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
           windowsHide: true,
           stdio: 'ignore',
           timeout: 5000,
         });
-        return;
+        if (!res.error && res.status === 0) return;
       } catch {
         // Fall through to child.kill()
       }
@@ -254,6 +257,39 @@ function killProcessTree(child: ReturnType<typeof spawn>): void {
   }
 }
 
+function killAllActiveSubprocesses(): void {
+  for (const child of activeSubprocesses) {
+    killProcessTree(child);
+  }
+  activeSubprocesses.clear();
+}
+
+function ensureSubprocessCleanupRegistered(): void {
+  if (subprocessCleanupRegistered) return;
+  subprocessCleanupRegistered = true;
+  process.on('exit', killAllActiveSubprocesses);
+  for (const sig of ['SIGINT', 'SIGTERM'] as const) {
+    const handler = () => {
+      killAllActiveSubprocesses();
+      // Only re-raise when we are the sole listener (avoid hijacking host signal handlers,
+      // while ensuring Ctrl-C / SIGTERM still terminates the process as expected).
+      if (process.listenerCount(sig) <= 1) {
+        process.removeListener(sig, handler);
+        if (process.platform === 'win32') {
+          process.exit(sig === 'SIGINT' ? 130 : 143);
+        } else {
+          try {
+            process.kill(process.pid, sig);
+          } catch {
+            process.exit(sig === 'SIGINT' ? 130 : 143);
+          }
+        }
+      }
+    };
+    process.on(sig, handler);
+  }
+}
+
 /**
  * Spawn a CLI subprocess, write `stdinText` to stdin, and collect stdout/stderr
  * with process-tree timeout enforcement and Windows space-safe `.cmd` handling.
@@ -264,6 +300,7 @@ export function runSubprocessWithStdin(
   stdinText: string,
   options: { timeoutMs: number; cwd?: string; useShell?: boolean; isWindowsBatch?: boolean },
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  ensureSubprocessCleanupRegistered();
   return new Promise((resolve, reject) => {
     let spawnCommand = command;
     let spawnArgs = args;
@@ -291,6 +328,7 @@ export function runSubprocessWithStdin(
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
+    activeSubprocesses.add(child);
 
     let stdout = '';
     let stderr = '';
@@ -299,6 +337,7 @@ export function runSubprocessWithStdin(
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      activeSubprocesses.delete(child);
       killProcessTree(child);
       reject(new LLMTimeoutError(`LLM CLI command timed out after ${options.timeoutMs}ms: ${command}`));
     }, options.timeoutMs);
@@ -309,6 +348,7 @@ export function runSubprocessWithStdin(
     child.stderr.on('data', (chunk: string) => { stderr += chunk; });
 
     child.on('error', (err) => {
+      activeSubprocesses.delete(child);
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -316,6 +356,7 @@ export function runSubprocessWithStdin(
     });
 
     child.on('close', (code) => {
+      activeSubprocesses.delete(child);
       if (settled) return;
       settled = true;
       clearTimeout(timer);

@@ -7,10 +7,12 @@
  * while storing structured CodeGraph metadata (`stem`, `english`, `zh`,
  * `category`, `verification`, `verificationReason`, `frequency`, `sampleSymbols`,
  * `scopeAliases`, `reviewed`, `locked`) and preserving unknown user-authored
- * fields and multiline block scalars (`|` / `>`) cleanly across round-trips.
+ * fields (`extraFields`) and multiline block scalars (`|` / `>`) across
+ * round-trips (note: YAML comments are parsed cleanly on read but are not
+ * preserved when regenerated via `serializeGlossaryYaml`).
  *
- * Strict error semantics: malformed YAML or invalid top-level structure throws
- * an Error rather than silently misparsing corrupt data.
+ * Strict error semantics: malformed YAML, duplicate keys, or invalid top-level
+ * structure throws an Error rather than silently misparsing corrupt data.
  */
 
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
@@ -181,10 +183,10 @@ export function serializeGlossaryYaml(doc: ScopedGlossaryDocument): string {
  * Parse a Contextive-compatible `*.glossary.yml` file into one or more
  * ScopedGlossaryDocument objects. Also gracefully parses plain Contextive YAML
  * authored by humans without CodeGraph-specific fields (`stem`/`english`/`zh`),
- * while preserving block scalars (`|` / `>`), comments, and unknown user fields.
+ * preserving block scalars (`|` / `>`) and unknown user fields (`extraFields`).
  *
- * Throws on invalid YAML syntax or malformed top-level structure so corrupted
- * files never silently poison retrieval or overwrite human edits.
+ * Throws on invalid YAML syntax, duplicate mapping keys, or malformed top-level
+ * structure so corrupted files never silently poison retrieval or overwrite human edits.
  */
 export function parseGlossaryYaml(content: string, filePath?: string): ScopedGlossaryDocument[] {
   const fileLabel = filePath ?? '<inline>';
@@ -193,7 +195,7 @@ export function parseGlossaryYaml(content: string, filePath?: string): ScopedGlo
 
   const parsed: unknown = parseYaml(content, {
     strict: true,
-    uniqueKeys: false,
+    uniqueKeys: true,
   });
 
   // Comment-only YAML parses to `null`

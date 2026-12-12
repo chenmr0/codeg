@@ -475,10 +475,11 @@ function isCohesiveProtocolAlnum(token: string): boolean {
 }
 
 /**
- * Cohesive mixed-case domain compounds whose single-letter prefix/suffix
- * must stay attached during Stage-1 CamelCase splitting (e.g. `eNodeB`, `gNodeB`).
+ * Cohesive mixed-case domain compounds (`eNodeB`, `gNodeB`) and known telecom
+ * protocol prefixes immediately followed by another ALL-CAPS token (`S1APIEs`,
+ * `NGAPIEs`, `GTPv2IEs`, `5GMMMsg`) that must stay intact during Stage-1 splitting.
  */
-const COHESIVE_MIXED_CASE_RE = /([eg]NodeB|ENodeB|GNodeB)/g;
+const COHESIVE_MIXED_CASE_RE = /([eg]NodeB|ENodeB|GNodeB|(?:S1AP|X2AP|F1AP|E2AP|NGAP|GTPv[12]|IPv[46]|HTTP[123]|ASN1|5GMM|5GSM|5GS|3GPP)(?=[A-Z]))/g;
 
 /**
  * Stage-1 identifier splitter (crate-ci/typos inspired state machine).
@@ -597,10 +598,15 @@ function splitCaseAndDigitBoundariesCore(part: string): string[] {
 
     let splitHere = false;
     // lower -> Upper: `fooBar` -> `foo` | `Bar`,
-    // EXCEPT single lowercase prefix attached to an ALL-CAPS acronym (`eNB`, `gNB`, `vCPU`, `uMAC`)
+    // EXCEPT whitelisted single-letter telecom/virtualization prefixes attached to an
+    // ALL-CAPS acronym (`eNB`, `eMBB`, `gNB`, `vCPU`, `vNF`) — never Hungarian pointers (`pPDU`, `pUE`, `gUE`).
     if (isLower(prev) && isUpper(curr)) {
-      const isSinglePrefixAcronym = i === start + 1 && next !== '' && isUpper(next);
-      if (!isSinglePrefixAcronym) {
+      const isWhitelistedPrefixAcronym =
+        i === start + 1 &&
+        next !== '' &&
+        isUpper(next) &&
+        (prev === 'e' || prev === 'v' || (prev === 'g' && curr === 'N' && next === 'B'));
+      if (!isWhitelistedPrefixAcronym) {
         splitHere = true;
       }
     }
@@ -618,11 +624,11 @@ function splitCaseAndDigitBoundariesCore(part: string): string[] {
     else if (isDigit(prev) && isUpper(curr) && next && isLower(next)) {
       splitHere = true;
     }
-    // letter -> digit when preceding chunk is a full word (len >= 4) and not ipv4/http2/gtpv2/sha256
+    // letter -> digit when preceding chunk is a full word (len >= 4) and not an uppercase versioned acronym (`GTPv2`/`TLSv1`/`IPv4`)
     else if (!isDigit(prev) && isDigit(curr)) {
       const prefix = part.slice(start, i);
       const rest = part.slice(start);
-      const isVersionMarker = (prev === 'v' || prev === 'V') && prefix.length >= 3;
+      const isVersionMarker = /^[A-Z]{2,}[vV]$/.test(prefix);
       if (!isVersionMarker && !isCohesiveProtocolAlnum(rest) && prefix.length >= 4) {
         splitHere = true;
       }
