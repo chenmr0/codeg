@@ -61,9 +61,15 @@ function cppFunctionAround(cls: Node, context: ResolutionContext): Node | null {
   const hit = memo.get(cls.id);
   if (hit !== undefined) return hit;
   const scope = cppParentScope(cls.qualifiedName);
-  const fn = (scope ? context.getNodesByQualifiedName(scope) : []).find((f) =>
-    (f.kind === 'function' || f.kind === 'method') && f.filePath === cls.filePath &&
-    f.startLine <= cls.startLine && f.endLine >= cls.startLine) ?? null;
+  // A function enclosing `cls` must live in `cls.filePath`; scanning the file's
+  // nodes avoids querying thousands of repo-wide namespace nodes (e.g. `oceanbase`).
+  const fn = scope
+    ? context.getNodesInFile(cls.filePath).find((f) =>
+        f.qualifiedName === scope &&
+        (f.kind === 'function' || f.kind === 'method') &&
+        f.startLine <= cls.startLine &&
+        f.endLine >= cls.startLine) ?? null
+    : null;
   memo.set(cls.id, fn);
   return fn;
 }

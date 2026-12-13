@@ -6,6 +6,16 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { performance } from 'node:perf_hooks';
+import {
+  RESOLVE_PROFILE_ENABLED,
+  drainProfile,
+  formatProfile,
+  mergeProfile,
+  newProfile,
+  recordRef,
+  timeStage,
+} from './resolve-profile';
 import { Node, UnresolvedReference, Edge, Language } from '../types';
 import { QueryBuilder, SCOPED_REFERENCE_BATCH_SIZE, SUPERTYPE_NODE_KINDS, type PendingReferenceCursor } from '../db/queries';
 import {
@@ -26,6 +36,8 @@ import {
   sameInstantiationLanguageFamily,
   crossesKnownFamily,
   isValidInstantiationTarget,
+  clearNameMatcherMemos,
+  clearNameMatcherSupertypeMemos,
 } from './name-matcher';
 import { resolveViaImport, resolveJvmImport, extractImportMappings, extractReExports, loadCppIncludeDirs, clearImportMappingCache, clearImportPathCache, isPhpIncludePathRef } from './import-resolver';
 import { detectFrameworks, isFrameworkEnabled } from './frameworks';
@@ -256,6 +268,7 @@ export class ReferenceResolver {
   private nodeKindCache = new Map<string, Node['kind']>(); // compact id -> kind cache for createEdges
   private cppMacroNames: Set<string> | null = null; // lazy superset of C/C++ macro names for O(1) gate
   private cppPureMacroNames: Set<string> | null = null; // lazy C/C++ macro names with no callable collision
+  private cppClassQualifiedNames: Set<string> | null = null; // lazy C/C++ class/struct/union qualifiedNames
   private fileCache: LRUCache<string, string | null>; // per-file content cache
   private fileExistsMemo = new Map<string, boolean>(); // bounded negative/positive memo for fileExists
   private readonly textCache = new ResolutionTextCache();
@@ -270,6 +283,7 @@ export class ReferenceResolver {
   private methodOwnerIndexCache: LRUCache<string, Map<string, Node[]>>;
   private nodesByKindCache = new Map<Node['kind'], Node[]>();
   private supertypeGeneration = 0;
+  private staticEdgeSnapshot = false;
   private supertypeInProgress = new Set<string>();
   private supertypeMemo = new Map<string, { generation: number; values: string[]; declared: boolean }>();
   private readonly equivalenceCachesEnabled =
@@ -438,6 +452,18 @@ export class ReferenceResolver {
   /**
    * Clear internal caches
    */
+  /** Read-only worker connections observe a static edge snapshot between recycles. */
+  setStaticEdgeSnapshot(enabled: boolean): void {
+    this.staticEdgeSnapshot = enabled;
+  }
+
+  /** Advance the supertype generation after a worker reopens a newer SQLite snapshot. */
+  invalidateSupertypeCaches(): void {
+    this.supertypeGeneration++;
+    if (this.supertypeMemo.size > 50_000) this.supertypeMemo.clear();
+    if (this.context) clearNameMatcherSupertypeMemos(this.context);
+  }
+
   /** Refresh project configuration even when source bytes have not changed. */
   resetProjectConfiguration(): void {
     this.projectAliases = undefined;
@@ -453,6 +479,7 @@ export class ReferenceResolver {
     this.nodeKindCache.clear();
     this.cppMacroNames = null;
     this.cppPureMacroNames = null;
+    this.cppClassQualifiedNames = null;
     this.fileCache.clear();
     this.fileExistsMemo.clear();
     this.textCache.clear();
@@ -486,6 +513,7 @@ export class ReferenceResolver {
       clearCppMacroVisibility(this.context);
       clearCppIncluderMemos(this.context);
       clearImportPathCache(this.context);
+      clearNameMatcherMemos(this.context);
     }
   }
 
@@ -595,6 +623,16 @@ export class ReferenceResolver {
         const result = this.queries.getNodesByQualifiedNameExact(qualifiedName);
         this.qualifiedNameCache.set(qualifiedName, result);
         return result;
+      },
+
+      hasCppClassQualifiedName: (qualifiedName: string) => {
+        if (this.cppClassQualifiedNames === null) {
+          this.cppClassQualifiedNames =
+            typeof this.queries.getCppClassQualifiedNames === 'function'
+              ? this.queries.getCppClassQualifiedNames()
+              : new Set();
+        }
+        return this.cppClassQualifiedNames.has(qualifiedName);
       },
 
       getNodesByKind: (kind: Node['kind']) => {
@@ -924,10 +962,14 @@ export class ReferenceResolver {
     // share bounded indexed probes until their cache epoch is invalidated.
     if (diagnostics) diagnostics.refs = unresolvedRefs.length;
     this.warmCaches(diagnostics, nameLookup);
-    // Implements/extends edges may have advanced since the previous batch.
-    // Reuse supertype answers only within this fixed-edge-state call.
-    this.supertypeGeneration++;
-    if (this.supertypeMemo.size > 50_000) this.supertypeMemo.clear();
+    // Implements/extends edges may have advanced since the previous batch on a
+    // writer connection. Read-only workers observe a static snapshot until
+    // recycled, so preserve `supertypeMemo` across their 500-ref chunks.
+    if (!this.staticEdgeSnapshot) {
+      this.supertypeGeneration++;
+      if (this.supertypeMemo.size > 50_000) this.supertypeMemo.clear();
+      clearNameMatcherSupertypeMemos(this.context);
+    }
 
     const resolved: ResolvedRef[] = [];
     const unresolved: UnresolvedRef[] = [];
@@ -960,7 +1002,17 @@ export class ReferenceResolver {
           finally { if (diagnostics) promotionMs += performance.now() - started; }
         }
         const ref = refs[i]!; // Array index is guaranteed to be in bounds
+        const profT0 = RESOLVE_PROFILE_ENABLED ? performance.now() : 0;
         const outcome = this.resolveOneDetailed(ref);
+        if (RESOLVE_PROFILE_ENABLED) {
+          recordRef(
+            `${ref.language}:${ref.referenceKind}`,
+            ref.referenceName,
+            outcome.outcome,
+            outcome.outcome === 'resolved' ? outcome.match.resolvedBy : '-',
+            performance.now() - profT0,
+          );
+        }
 
         if (outcome.outcome === 'resolved') {
           resolved.push(outcome.match);
@@ -1036,6 +1088,7 @@ export class ReferenceResolver {
       ...(discardedLegacy.length > 0 ? { discardedLegacy } : {}),
       deferredChain: this.deferredChainRefs.splice(0),
       byMethod: result.stats.byMethod,
+      ...(RESOLVE_PROFILE_ENABLED ? { profile: drainProfile() } : {}),
     };
   }
 
@@ -1159,12 +1212,12 @@ export class ReferenceResolver {
       (ref.language === 'c' || ref.language === 'cpp') &&
       /^\w+$/.test(ref.referenceName)
     ) {
-      if (this.isPureCppMacroName(ref.referenceName)) {
+      if (timeStage('prune:pureMacroSet', () => this.isPureCppMacroName(ref.referenceName))) {
         return { outcome: 'discarded' };
       }
       if (
         (!this.context.hasCppFunctionMacroName || this.context.hasCppFunctionMacroName(ref.referenceName)) &&
-        isVisibleCppMacro(ref, this.context)
+        timeStage('prune:isVisibleCppMacro', () => isVisibleCppMacro(ref, this.context))
       ) {
         return { outcome: 'discarded' };
       }
@@ -1176,7 +1229,7 @@ export class ReferenceResolver {
     // C/C++ base-class lookup follows C++ lexical/using/alias/macro-namespace
     // scoping directly and never falls through to generic name heuristics.
     if (isCppSupertypeRef(ref)) {
-      return wrap(matchCppSupertype(ref, this.context));
+      return wrap(timeStage('cppSupertype', () => matchCppSupertype(ref, this.context)));
     }
 
     // C++ stack construction (`ns::T::T/<arity>`) resolves directly to the
@@ -1195,14 +1248,14 @@ export class ReferenceResolver {
           return { outcome: 'unresolved' };
         }
       }
-      return wrap(matchCppConstructor(ref, this.context));
+      return wrap(timeStage('cppConstructor', () => matchCppConstructor(ref, this.context)));
     }
 
     // Function-as-value references (`&fn`, `&Cls::method`, callback tables)
     // resolve strictly to callable targets via matchFunctionRef.
     if (ref.referenceKind === 'function_ref') {
       if (!this.hasAnyPossibleMatch(ref.referenceName)) return { outcome: 'unresolved' };
-      return wrap(this.gateLanguage(matchFunctionRef(ref, this.context), ref));
+      return wrap(timeStage('functionRef', () => this.gateLanguage(matchFunctionRef(ref, this.context), ref)));
     }
 
     // Fast pre-filter: skip if no symbol with this name exists anywhere
@@ -1243,7 +1296,8 @@ export class ReferenceResolver {
     // edge between two KNOWN families (see its doc), never a `calls` bridge or
     // a config↔code edge.
     for (const framework of this.frameworks) {
-      const result = this.gateFrameworkLanguage(framework.resolve(ref, this.context), ref);
+      const result = timeStage(`framework:${framework.name}`, () =>
+        this.gateFrameworkLanguage(framework.resolve(ref, this.context), ref));
       if (result) {
         if (result.confidence >= 0.9) return { outcome: 'resolved', match: result }; // High confidence, return immediately
         candidates.push(result);
@@ -1251,7 +1305,7 @@ export class ReferenceResolver {
     }
 
     // Strategy 2: Try import-based resolution
-    const importResult = this.gateLanguage(resolveViaImport(ref, this.context), ref);
+    const importResult = timeStage('import', () => this.gateLanguage(resolveViaImport(ref, this.context), ref));
     if (importResult) {
       if (importResult.confidence >= 0.9) return { outcome: 'resolved', match: importResult };
       candidates.push(importResult);
@@ -1810,6 +1864,7 @@ export class ReferenceResolver {
     const RECYCLE_EVERY_BATCHES = 20;
     let batchesSinceRecycle = 0;
     let workerWaitMs = 0;
+    const runProfile = RESOLVE_PROFILE_ENABLED ? newProfile() : null;
     let createEdgesMs = 0;
     let commitMs = 0;
     let recycleMs = 0;
@@ -1867,6 +1922,7 @@ export class ReferenceResolver {
             batchesSinceRecycle++;
             ranParallel = true;
             this.appendDeferredFromWorkers(settled.out.deferredChain);
+            if (runProfile) mergeProfile(runProfile, settled.out.profile);
             batchDiscardedRowIds = settled.out.discardedRowIds ?? [];
             batchDiscardedLegacy = settled.out.discardedLegacy ?? [];
             const discardedCount = batchDiscardedRowIds.length + batchDiscardedLegacy.length;
@@ -2062,6 +2118,10 @@ export class ReferenceResolver {
           `workerWait=${workerWaitMs}ms, createEdges=${createEdgesMs}ms, commit=${commitMs}ms, ` +
           `recycle=${recycleMs}ms, walWait=${walWaitMs}ms, bulkEnd=${bulkEndMs}ms, rssMB=${Math.round(process.memoryUsage().rss / 1048576)})`
       );
+    }
+    if (runProfile) {
+      mergeProfile(runProfile, drainProfile());
+      console.error(formatProfile(runProfile));
     }
 
     // Dynamic-edge synthesis: now that all base `calls` edges are persisted,

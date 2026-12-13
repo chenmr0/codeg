@@ -94,6 +94,8 @@ export interface ResolutionContext {
   getMethodMatches?(typeName: string, methodName: string, language: Language): Node[];
   /** Get all nodes by qualified name */
   getNodesByQualifiedName(qualifiedName: string): Node[];
+  /** O(1) membership test for whether any C/C++ class/struct/union has this exact qualifiedName. */
+  hasCppClassQualifiedName?(qualifiedName: string): boolean;
   /** Get all nodes of a kind */
   getNodesByKind(kind: Node['kind']): Node[];
   /** Stream all nodes of a kind without materializing an array */

@@ -50,6 +50,7 @@ port.on('message', (message: WorkerMessage) => {
       queries = new QueryBuilder(db);
       resolver = new ReferenceResolver(message.projectRoot, queries);
       resolver.initialize();
+      resolver.setStaticEdgeSnapshot(true);
       port.postMessage({ type: 'ready' });
       return;
     }
@@ -70,6 +71,7 @@ port.on('message', (message: WorkerMessage) => {
       db.pragma('query_only = ON');
       db.pragma('cache_size = -32000');
       queries.rebind(db);
+      resolver?.invalidateSupertypeCaches();
       port.postMessage({ type: 'recycled', id: message.id });
       return;
     }

@@ -3785,6 +3785,19 @@ export class TreeSitterExtractor {
       && !!callable?.callable && callable.offset < offset;
   }
 
+  /** True when an unclosed `{` token precedes `child` among `errorNode`'s direct children. */
+  private followsUnclosedErrorBrace(errorNode: SyntaxNode, child: SyntaxNode): boolean {
+    let depth = 0;
+    for (let i = 0; i < errorNode.childCount; i++) {
+      const c = errorNode.child(i);
+      if (!c) continue;
+      if (c.id === child.id) return depth > 0;
+      if (c.type === '{') depth++;
+      else if (c.type === '}' && depth > 0) depth--;
+    }
+    return false;
+  }
+
   private isMisparsedCallable(name: string, node: SyntaxNode): boolean {
     if (
       (this.language === 'c' || this.language === 'cpp') &&
@@ -5775,6 +5788,13 @@ export class TreeSitterExtractor {
         // function name from inside the function_declarator so headers get
         // function nodes for their public API.
         if (hasFunctionDeclarator(child) && !isFunctionPointerVariable(child)) {
+          // Error recovery can flatten a damaged function body into this
+          // ERROR (`TEST_F(Suite, name) { ...; ASSERT_EQ(a, b); }` after a
+          // statement macro broke the parse). A declarator that follows an
+          // unclosed `{` sibling is a call statement inside that body, never a
+          // prototype — creating a function node for it fabricates a callee
+          // (`ASSERT_EQ`) that every same-named call site then binds to.
+          if (node.type === 'ERROR' && this.followsUnclosedErrorBrace(node, child)) continue;
           // The grammar cannot distinguish a scoped enumerator from a type in
           // `Widget value(Mode::ON)`. Only reclassify with local enum evidence;
           // unknown qualified names must remain eligible as parameter types.

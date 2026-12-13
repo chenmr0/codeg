@@ -15,6 +15,7 @@ import type { UnresolvedReference } from '../types';
 import { memoryBudgetBytes } from './memory-budget';
 import type { ResolvedRef, UnresolvedRef } from './types';
 import { languageScopeWorkerEnv } from '../extraction/language-scope';
+import { mergeProfile, newProfile, type ResolveProfile } from './resolve-profile';
 
 export interface ResolverAdmissionResult {
   resolved: ResolvedRef[];
@@ -23,6 +24,7 @@ export interface ResolverAdmissionResult {
   discardedLegacy?: UnresolvedRef[];
   deferredChain: UnresolvedRef[];
   byMethod: Record<string, number>;
+  profile?: ResolveProfile;
 }
 
 interface PoolWorker {
@@ -319,6 +321,10 @@ export class ResolverPool {
         combined.discardedLegacy!.push(...result.discardedLegacy);
       }
       combined.deferredChain.push(...result.deferredChain);
+      if (result.profile) {
+        combined.profile ??= newProfile();
+        mergeProfile(combined.profile, result.profile);
+      }
       for (const [method, count] of Object.entries(result.byMethod)) {
         combined.byMethod[method] = (combined.byMethod[method] || 0) + count;
       }

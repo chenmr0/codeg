@@ -3401,6 +3401,24 @@ WHERE e.kind = 'imports'
   }
 
   /**
+   * Distinct `qualified_name` values of C/C++ class/struct/union declarations.
+   * Lets C++ type-alias and supertype helpers skip namespace scopes (such as
+   * `oceanbase` with 12k+ namespace rows) in O(1) without querying SQLite.
+   */
+  getCppClassQualifiedNames(): Set<string> {
+    const out = new Set<string>();
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT qualified_name FROM nodes
+         WHERE language IN ('c', 'cpp')
+           AND kind IN ('class', 'struct', 'union')`
+      )
+      .all() as Array<{ qualified_name: string }>;
+    for (const row of rows) out.add(row.qualified_name);
+    return out;
+  }
+
+  /**
    * C/C++ macro names that do NOT collide with any C/C++/ObjC callable or
    * constructible symbol (`function`, `method`, `class`, `struct`, `union`,
    * `type_alias`). Bare C/C++ `calls` refs to these names can be discarded in

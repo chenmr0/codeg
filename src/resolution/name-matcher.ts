@@ -36,6 +36,8 @@ import { isCppMacroNode, isVisibleCppMacro } from './cpp-macro-visibility';
 import { cppIncluderChecker, cppTransitiveIncludes, isCppReachableViaInclude } from './cpp-includers';
 import { isTestFile } from '../search/query-utils';
 import { isCallTargetGateEnabled, isPruneMacroCallsEnabled } from '../extraction/symbol-scope';
+import { timeStage } from './resolve-profile';
+import { LRUCache } from './lru-cache';
 
 const CPP_CALLABLE_TARGET_KINDS: ReadonlySet<string> = new Set([
   'function',
@@ -45,6 +47,33 @@ const CPP_CALLABLE_TARGET_KINDS: ReadonlySet<string> = new Set([
   'union',
   'type_alias',
 ]);
+
+interface MethodWordIndex {
+  candidates: Node[];
+  hasSameLang: boolean;
+  byWord: Map<string, number[]>;
+}
+
+const EMPTY_NODES: Node[] = [];
+const CPP_FIELD_TYPE_MEMO = new WeakMap<ResolutionContext, LRUCache<string, string | null>>();
+const CPP_METHOD_RET_MEMO = new WeakMap<ResolutionContext, LRUCache<string, string | null>>();
+const CPP_SINGLETON_MACRO_MEMO = new WeakMap<ResolutionContext, LRUCache<string, string | null>>();
+const INHERITED_METHOD_MATCH_MEMO = new WeakMap<ResolutionContext, LRUCache<string, Node[]>>();
+const METHOD_WORD_INDEX_MEMO = new WeakMap<ResolutionContext, LRUCache<string, MethodWordIndex>>();
+
+/** Clear name-matcher caches that depend on `context.getSupertypes`. */
+export function clearNameMatcherSupertypeMemos(context: ResolutionContext): void {
+  CPP_FIELD_TYPE_MEMO.delete(context);
+  CPP_METHOD_RET_MEMO.delete(context);
+  INHERITED_METHOD_MATCH_MEMO.delete(context);
+}
+
+/** Clear all per-context name-matcher memo caches. */
+export function clearNameMatcherMemos(context: ResolutionContext): void {
+  clearNameMatcherSupertypeMemos(context);
+  CPP_SINGLETON_MACRO_MEMO.delete(context);
+  METHOD_WORD_INDEX_MEMO.delete(context);
+}
 
 interface CppReceiverCandidate {
   lineIdx: number;
@@ -746,6 +775,17 @@ export function matchByQualifiedName(
   if (!ref.referenceName.includes('::') && !ref.referenceName.includes('.')) {
     return null;
   }
+  // C/C++ qualified names are `::`-separated. A `recv.member` / `a->b.m`
+  // receiver chain (no `::`) can never equal or suffix-match one, so skip the
+  // qualified-name and name-suffix lookups (measured on OceanBase: 0 of ~900K
+  // dotted C++ calls resolved here, at ~330us each).
+  if (
+    (ref.language === 'c' || ref.language === 'cpp') &&
+    !ref.referenceName.includes('::') &&
+    ref.referenceKind !== 'imports'
+  ) {
+    return null;
+  }
 
   const lookupName =
     (ref.language === 'cpp' || ref.language === 'c') && ref.referenceName.startsWith('::')
@@ -763,9 +803,13 @@ export function matchByQualifiedName(
     }
   }
 
+  const applyQualifiedGates =
+    ref.referenceKind === 'instantiates' ||
+    isCppInheritance(ref) ||
+    (ref.referenceKind === 'calls' && (ref.language === 'c' || ref.language === 'cpp') && isCallTargetGateEnabled());
   const qualifiedCandidates = context.getNodesByQualifiedName(lookupName);
   const gatedCandidates = applyCppVisibilityGate(
-    ref.referenceKind === 'instantiates' || isCppInheritance(ref)
+    applyQualifiedGates
       ? applyReferenceGates(qualifiedCandidates, ref)
       : qualifiedCandidates,
     ref,
@@ -817,7 +861,7 @@ export function matchByQualifiedName(
     );
     if (suffixMatched.length > 0) {
       const partialCandidates = applyCppVisibilityGate(
-        ref.referenceKind === 'instantiates' || isCppInheritance(ref)
+        applyQualifiedGates
           ? applyReferenceGates(suffixMatched, ref)
           : suffixMatched,
         ref,
@@ -920,6 +964,61 @@ function matchCppMacroNamespaced(
   };
 }
 
+function directMethodMatches(
+  typeName: string,
+  methodName: string,
+  language: UnresolvedRef['language'],
+  context: ResolutionContext,
+): Node[] {
+  if (context.getMethodMatches) {
+    return context.getMethodMatches(typeName, methodName, language);
+  }
+  const methodCandidates = context.getNodesByName(methodName);
+  const want = `${typeName}::${methodName}`;
+  const matches: Node[] = [];
+  for (const m of methodCandidates) {
+    if (m.kind !== 'method' || m.language !== language) continue;
+    const qn = m.qualifiedName;
+    if (qn === want || qn.endsWith(`::${want}`)) matches.push(m);
+  }
+  return matches;
+}
+
+/**
+ * Memoized DFS over `getSupertypes` (depth < 4) returning the first supertype's
+ * direct method matches for `(typeName, methodName, language)`. Cleared whenever
+ * `supertypeGeneration` advances or caches are cleared.
+ */
+function resolveInheritedMethodNodes(
+  typeName: string,
+  methodName: string,
+  language: UnresolvedRef['language'],
+  context: ResolutionContext,
+  depth = 0,
+): Node[] {
+  if (depth === 0) {
+    let memo = INHERITED_METHOD_MATCH_MEMO.get(context);
+    if (!memo) {
+      memo = new LRUCache<string, Node[]>(32_768);
+      INHERITED_METHOD_MATCH_MEMO.set(context, memo);
+    }
+    const key = `${language}\0${typeName}\0${methodName}`;
+    const hit = memo.get(key);
+    if (hit !== undefined) return hit;
+    const found = resolveInheritedMethodNodes(typeName, methodName, language, context, 1);
+    memo.set(key, found);
+    return found;
+  }
+  if (depth > 4 || !context.getSupertypes) return EMPTY_NODES;
+  for (const supertype of context.getSupertypes(typeName, language)) {
+    const direct = directMethodMatches(supertype, methodName, language, context);
+    if (direct.length > 0) return direct;
+    const deeper = resolveInheritedMethodNodes(supertype, methodName, language, context, depth + 1);
+    if (deeper.length > 0) return deeper;
+  }
+  return EMPTY_NODES;
+}
+
 function resolveMethodOnType(
   typeName: string,
   methodName: string,
@@ -927,64 +1026,33 @@ function resolveMethodOnType(
   context: ResolutionContext,
   confidence: number,
   resolvedBy: ResolvedRef['resolvedBy'],
-  /**
-   * Optional FQN that identifies WHICH class declaration `typeName`
-   * refers to in the caller's file. When multiple candidates share
-   * the same qualifiedName (`FooConverter::convert` in both
-   * `dao/converter/` and `service/converter/`), the FQN's
-   * file-path-suffix picks the right one — the disambiguation
-   * signal Java imports carry but the call site doesn't (#314).
-   */
   preferredFqn?: string,
-  /** Recursion guard for the supertype/conformance walk. */
   depth = 0,
-  /** Optional qualified owner prefix (e.g. `device_t` vs `netlist::device_t`) for implicit-this disambiguation. */
   preferredOwner?: string,
 ): ResolvedRef | null {
-  // Look up methods by name and match by qualifiedName ending in
-  // `<typeName>::<methodName>`. This works whether the method is defined
-  // in-class (`class Foo { int bar() { ... } }`) or out-of-line in a separate
-  // file (`int Foo::bar() { ... }` in foo.cpp while class Foo is in foo.hpp).
-  // The previous same-file approach missed the latter — the typical C++ layout.
-  let matches: Node[];
-  if (context.getMethodMatches) {
-    matches = context.getMethodMatches(typeName, methodName, ref.language);
-  } else {
-    const methodCandidates = context.getNodesByName(methodName);
-    const want = `${typeName}::${methodName}`;
-    matches = [];
-    for (const m of methodCandidates) {
-      if (m.kind !== 'method') continue;
-      if (m.language !== ref.language) continue;
-      const qn = m.qualifiedName;
-      if (qn === want || qn.endsWith(`::${want}`)) {
-        matches.push(m);
-      }
-    }
-  }
-  if (ref.language === 'cpp' && matches.length > 0) {
-    matches = cppSpecializationPool(cppQualifierSpecializationPool(matches, ref, context), ref, context);
-  }
+  let matches = directMethodMatches(typeName, methodName, ref.language, context);
+  let inherited = false;
   if (matches.length === 0) {
-    // Conformance fallback: the method may be defined on a supertype `typeName`
-    // extends, or on a protocol / trait it conforms to (e.g. a Swift protocol-
-    // extension method, a C# default-interface or extension method, a Kotlin
-    // extension on a supertype). Walk supertypes transitively (depth-capped) via
-    // the resolved implements/extends edges — empty in the first resolution pass,
-    // populated in the conformance pass. Still VALIDATED (the method must exist on
-    // a supertype), so a wrong inference produces no edge.
-    if (depth < 4 && context.getSupertypes) {
+    if (depth === 0 && context.getSupertypes) {
+      matches = resolveInheritedMethodNodes(typeName, methodName, ref.language, context);
+      inherited = matches.length > 0;
+    } else if (depth < 4 && context.getSupertypes) {
       for (const supertype of context.getSupertypes(typeName, ref.language)) {
         const via = resolveMethodOnType(
           supertype, methodName, ref, context, confidence, resolvedBy, preferredFqn, depth + 1,
         );
         if (via) return via;
       }
+      return null;
     }
-    return null;
+    if (matches.length === 0) return null;
+  }
+  if (ref.language === 'cpp' && matches.length > 0) {
+    matches = cppSpecializationPool(cppQualifierSpecializationPool(matches, ref, context), ref, context);
+    if (matches.length === 0) return null;
   }
 
-  if (ref.language === 'cpp' && matches.length > 1 && preferredOwner) {
+  if (ref.language === 'cpp' && matches.length > 1 && preferredOwner && !inherited) {
     const ownerOf = (m: Node): string => {
       const stripped = stripCppTemplateArguments(m.qualifiedName);
       const sep = stripped.lastIndexOf('::');
@@ -1332,13 +1400,26 @@ function resolveCppSingletonMacroType(
   context: ResolutionContext,
   depth: number,
 ): string | null {
+  let memo = CPP_SINGLETON_MACRO_MEMO.get(context);
+  if (!memo) {
+    memo = new LRUCache<string, string | null>(4_096);
+    CPP_SINGLETON_MACRO_MEMO.set(context, memo);
+  }
+  const cacheKey = `${ref.language}\0${macroName}`;
+  const cached = memo.get(cacheKey);
+  if (cached !== undefined) return cached;
+
   const macros = context.getNodesByName(macroName).filter(
     (n) => n.kind === 'macro' && (n.language === 'cpp' || n.language === 'c') && !!n.signature,
   );
-  if (macros.length === 0) return null;
+  if (macros.length === 0) {
+    memo.set(cacheKey, null);
+    return null;
+  }
   const escaped = macroName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const defRe = new RegExp(`#\\s*define\\s+${escaped}[ \\t]+(.+)$`);
   const resolvedTypes = new Set<string>();
+  let allCallerIndependent = true;
   for (const m of macros) {
     const sig = m.signature!.replace(/\\\r?\n/g, ' ').trim();
     const dm = defRe.exec(sig);
@@ -1359,10 +1440,13 @@ function resolveCppSingletonMacroType(
     if (body.startsWith('*')) body = body.slice(1).trim();
     const call = /^(?:::)?([A-Za-z_][\w:]*(?:\.[A-Za-z_]\w*)*)\s*\(\s*\)$/.exec(body);
     if (!call || !call[1]) continue;
+    if (!call[1].includes('::')) allCallerIndependent = false;
     const ret = resolveCppCallResultType(call[1], ref, context, depth + 1);
     if (ret) resolvedTypes.add(ret);
   }
-  return resolvedTypes.size === 1 ? [...resolvedTypes][0]! : null;
+  const result = resolvedTypes.size === 1 ? [...resolvedTypes][0]! : null;
+  if (allCallerIndependent) memo.set(cacheKey, result);
+  return result;
 }
 
 /** Resolve a written C++ raw type (aliases + holder/iterator unwrapping) to a class name. */
@@ -1408,6 +1492,30 @@ export function lookupCppFieldRawType(
   depth = 0,
   seen: Set<string> = new Set(),
 ): string | null {
+  if (depth === 0) {
+    let memo = CPP_FIELD_TYPE_MEMO.get(context);
+    if (!memo) {
+      memo = new LRUCache<string, string | null>(32_768);
+      CPP_FIELD_TYPE_MEMO.set(context, memo);
+    }
+    const key = `${ref.language}\0${ownerType}\0${fieldName}`;
+    const hit = memo.get(key);
+    if (hit !== undefined) return hit;
+    const found = lookupCppFieldRawTypeUncached(ownerType, fieldName, ref, context, 0, seen);
+    memo.set(key, found);
+    return found;
+  }
+  return lookupCppFieldRawTypeUncached(ownerType, fieldName, ref, context, depth, seen);
+}
+
+function lookupCppFieldRawTypeUncached(
+  ownerType: string,
+  fieldName: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  depth: number,
+  seen: Set<string>,
+): string | null {
   if (depth > 4 || seen.has(ownerType)) return null;
   seen.add(ownerType);
   const want = `${ownerType}::${fieldName}`;
@@ -1441,7 +1549,7 @@ export function lookupCppFieldRawType(
       bases = context.getSupertypes(cppLastSegment(ownerType), ref.language);
     }
     for (const base of bases) {
-      const via = lookupCppFieldRawType(base, fieldName, ref, context, depth + 1, seen);
+      const via = lookupCppFieldRawTypeUncached(base, fieldName, ref, context, depth + 1, seen);
       if (via) return via;
     }
   }
@@ -1595,6 +1703,30 @@ function lookupCppMethodReturnType(
   depth = 0,
   seen: Set<string> = new Set(),
 ): string | null {
+  if (depth === 0) {
+    let memo = CPP_METHOD_RET_MEMO.get(context);
+    if (!memo) {
+      memo = new LRUCache<string, string | null>(32_768);
+      CPP_METHOD_RET_MEMO.set(context, memo);
+    }
+    const key = `${ref.language}\0${ownerType}\0${methodName}`;
+    const hit = memo.get(key);
+    if (hit !== undefined) return hit;
+    const found = lookupCppMethodReturnTypeUncached(ownerType, methodName, ref, context, 0, seen);
+    memo.set(key, found);
+    return found;
+  }
+  return lookupCppMethodReturnTypeUncached(ownerType, methodName, ref, context, depth, seen);
+}
+
+function lookupCppMethodReturnTypeUncached(
+  ownerType: string,
+  methodName: string,
+  ref: UnresolvedRef,
+  context: ResolutionContext,
+  depth: number,
+  seen: Set<string>,
+): string | null {
   if (depth > 4 || seen.has(ownerType)) return null;
   seen.add(ownerType);
   const want = `${ownerType}::${methodName}`;
@@ -1614,7 +1746,7 @@ function lookupCppMethodReturnType(
       bases = context.getSupertypes(cppLastSegment(ownerType), ref.language);
     }
     for (const base of bases) {
-      const inherited = lookupCppMethodReturnType(base, methodName, ref, context, depth + 1, seen);
+      const inherited = lookupCppMethodReturnTypeUncached(base, methodName, ref, context, depth + 1, seen);
       if (inherited) return inherited;
     }
   }
@@ -2258,24 +2390,89 @@ export function matchMethodCall(
       let bestMatch: Node | undefined;
       let bestScore = 0;
 
-      for (const method of methodCandidates) {
-        if (method.kind !== 'method' || method.name !== methodName ||
-            (sameLanguageCount > 0 && method.language !== ref.language)) continue;
-        const classWords = context.getLowerNameWords?.(method.qualifiedName) ??
-          (context.getNameWords?.(method.qualifiedName) ?? splitNameWords(method.qualifiedName)).map(word => word.toLowerCase());
-        let score = 0;
-        // Duplicate receiver words each contribute, but a class word matches
-        // only once per receiver word, exactly as filter(...some(...)) did.
-        for (const word of receiverWords) {
-          if (classWords.includes(word)) score++;
+      if (targetCount > 64) {
+        let memo = METHOD_WORD_INDEX_MEMO.get(context);
+        if (!memo) {
+          memo = new LRUCache<string, MethodWordIndex>(512);
+          METHOD_WORD_INDEX_MEMO.set(context, memo);
         }
-        // Bonus for same language
-        if (method.language === ref.language) score += 1;
-        if (score > bestScore) {
-          bestScore = score;
-          bestMatch = method;
-          // No later candidate can beat this score; ties keep the first match.
-          if (score === maxScore) break;
+        const indexKey = `${ref.language}\0${methodName!}`;
+        let wordIndex = memo.get(indexKey);
+        if (!wordIndex) {
+          const filtered: Node[] = [];
+          const byWord = new Map<string, number[]>();
+          const hasSameLang = sameLanguageCount > 0;
+          for (const method of methodCandidates) {
+            if (method.kind !== 'method' || method.name !== methodName ||
+                (hasSameLang && method.language !== ref.language)) continue;
+            const idx = filtered.length;
+            filtered.push(method);
+            const classWords = context.getLowerNameWords?.(method.qualifiedName) ??
+              (context.getNameWords?.(method.qualifiedName) ?? splitNameWords(method.qualifiedName)).map(word => word.toLowerCase());
+            const seenWords = new Set<string>();
+            for (const w of classWords) {
+              if (seenWords.has(w)) continue;
+              seenWords.add(w);
+              const list = byWord.get(w);
+              if (list) list.push(idx);
+              else byWord.set(w, [idx]);
+            }
+          }
+          wordIndex = { candidates: filtered, hasSameLang, byWord };
+          memo.set(indexKey, wordIndex);
+        }
+
+        if (receiverWords.length === 1 && wordIndex.hasSameLang) {
+          const list = wordIndex.byWord.get(receiverWords[0]!);
+          if (list && list.length > 0) {
+            bestMatch = wordIndex.candidates[list[0]!];
+            bestScore = 2;
+          }
+        } else {
+          const weights = new Map<string, number>();
+          for (const w of receiverWords) {
+            weights.set(w, (weights.get(w) ?? 0) + 1);
+          }
+          const overlapByIdx = new Map<number, number>();
+          for (const [w, weight] of weights) {
+            const list = wordIndex.byWord.get(w);
+            if (!list) continue;
+            for (let i = 0; i < list.length; i++) {
+              const idx = list[i]!;
+              overlapByIdx.set(idx, (overlapByIdx.get(idx) ?? 0) + weight);
+            }
+          }
+          const langBonus = wordIndex.hasSameLang ? 1 : 0;
+          let bestIdx = Infinity;
+          for (const [idx, overlap] of overlapByIdx) {
+            const score = overlap + langBonus;
+            if (score > bestScore || (score === bestScore && idx < bestIdx)) {
+              bestScore = score;
+              bestIdx = idx;
+              bestMatch = wordIndex.candidates[idx];
+            }
+          }
+        }
+      } else {
+        for (const method of methodCandidates) {
+          if (method.kind !== 'method' || method.name !== methodName ||
+              (sameLanguageCount > 0 && method.language !== ref.language)) continue;
+          const classWords = context.getLowerNameWords?.(method.qualifiedName) ??
+            (context.getNameWords?.(method.qualifiedName) ?? splitNameWords(method.qualifiedName)).map(word => word.toLowerCase());
+          let score = 0;
+          // Duplicate receiver words each contribute, but a class word matches
+          // only once per receiver word, exactly as filter(...some(...)) did.
+          for (const word of receiverWords) {
+            if (classWords.includes(word)) score++;
+          }
+          // Bonus for same language
+          if (method.language === ref.language) score += 1;
+          if (score > bestScore) {
+            bestScore = score;
+            bestMatch = method;
+            // No later candidate can beat this score; ties keep the first match.
+            if (score === maxScore) break;
+          }
         }
       }
 
@@ -2553,26 +2750,26 @@ export function matchReference(
   // Construction expressions name types. Do not run file/receiver/call-chain
   // strategies: a qualified `new A::B()` must not resolve to method `A::B`.
   if (ref.referenceKind === 'instantiates' || isCppInheritance(ref)) {
-    result = matchByQualifiedName(ref, context);
+    result = timeStage('nm:qualifiedName', () => matchByQualifiedName(ref, context));
     if (result) return result;
-    result = matchByExactName(ref, context);
+    result = timeStage('nm:exactName', () => matchByExactName(ref, context));
     if (result) return result;
-    return matchFuzzy(ref, context);
+    return timeStage('nm:fuzzy', () => matchFuzzy(ref, context));
   }
 
   // 0. File path match (e.g., "snippets/drawer-menu.liquid" → file node)
-  result = matchByFilePath(ref, context);
+  result = timeStage('nm:filePath', () => matchByFilePath(ref, context));
   if (result) return result;
 
   // 1. Qualified name match (highest confidence)
-  result = matchByQualifiedName(ref, context);
+  result = timeStage('nm:qualifiedName', () => matchByQualifiedName(ref, context));
   if (result) return result;
 
   // 1b. C++ chained call whose receiver is another call — `Foo::instance().bar()`
   // encoded as `Foo::instance().bar` by the extractor (#645). Resolve the
   // receiver's type from what the inner call returns, then the method on it.
   if (ref.language === 'cpp' || ref.language === 'c') {
-    result = matchCppCallChain(ref, context);
+    result = timeStage('nm:cppCallChain', () => matchCppCallChain(ref, context));
     if (result) return result;
   }
 
@@ -2605,21 +2802,21 @@ export function matchReference(
   }
 
   // 2. Method call pattern
-  result = matchMethodCall(ref, context);
+  result = timeStage('nm:methodCall', () => matchMethodCall(ref, context));
   if (result) return result;
 
   // 2b. C++ implicit-`this` bare member call inside a class method
   if (ref.language === 'cpp') {
-    result = matchCppImplicitThisCall(ref, context);
+    result = timeStage('nm:cppImplicitThis', () => matchCppImplicitThisCall(ref, context));
     if (result) return result;
   }
 
   // 3. Exact name match
-  result = matchByExactName(ref, context);
+  result = timeStage('nm:exactName', () => matchByExactName(ref, context));
   if (result) return result;
 
   // 4. Fuzzy match (lowest confidence)
-  result = matchFuzzy(ref, context);
+  result = timeStage('nm:fuzzy', () => matchFuzzy(ref, context));
   if (result) return result;
 
   return null;

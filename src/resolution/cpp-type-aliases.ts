@@ -384,9 +384,15 @@ function templateParametersAround(node: Node, context: ResolutionContext): Reado
   const lines = linesOf(node.filePath, context);
   if (lines) {
     collectTemplateHeader(lines, node.startLine, node.startColumn, names);
+    const parentScopes = new Set<string>();
     for (let scope = parentScope(node.qualifiedName); scope; scope = parentScope(scope)) {
-      for (const cls of context.getNodesByQualifiedName(scope)) {
-        if (!isCFamily(cls) || !CLASS_KINDS.has(cls.kind) || cls.filePath !== node.filePath) continue;
+      parentScopes.add(scope);
+    }
+    if (parentScopes.size > 0) {
+      // Scan only this file's nodes instead of calling getNodesByQualifiedName(scope)
+      // on enclosing namespaces (`oceanbase` has 12K+ namespace nodes across the repo).
+      for (const cls of context.getNodesInFile(node.filePath)) {
+        if (!isCFamily(cls) || !CLASS_KINDS.has(cls.kind) || !parentScopes.has(cls.qualifiedName)) continue;
         if (node.startLine < cls.startLine || node.startLine > (cls.endLine ?? cls.startLine)) continue;
         collectTemplateHeader(lines, cls.startLine, cls.startColumn, names);
       }
@@ -397,7 +403,15 @@ function templateParametersAround(node: Node, context: ResolutionContext): Reado
   return result;
 }
 
+function isKnownCppClassQualified(qualified: string, context: ResolutionContext): boolean {
+  if (context.hasCppClassQualifiedName) {
+    return context.hasCppClassQualifiedName(qualified);
+  }
+  return context.getNodesByQualifiedName(qualified).some((n) => isCFamily(n) && CLASS_KINDS.has(n.kind));
+}
+
 function baseClassesOf(cls: string, context: ResolutionContext): string[] {
+  if (!isKnownCppClassQualified(cls, context)) return [];
   let memo = BASES.get(context);
   if (!memo) BASES.set(context, (memo = new LRUCache(8_192)));
   const hit = memo.get(cls);
@@ -438,7 +452,7 @@ function classNamed(names: readonly string[], scopes: readonly string[], context
   const spelled = names.join('::');
   for (const scope of scopes) {
     const qualified = scope ? `${scope}::${spelled}` : spelled;
-    if (context.getNodesByQualifiedName(qualified).some((n) => isCFamily(n) && CLASS_KINDS.has(n.kind))) return qualified;
+    if (isKnownCppClassQualified(qualified, context)) return qualified;
   }
   return undefined;
 }

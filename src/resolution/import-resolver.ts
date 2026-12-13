@@ -1291,6 +1291,14 @@ export function resolveViaImport(
     return null;
   }
 
+  // C/C++ `#include` directives only resolve to files (handled above); they
+  // never bind JS/Python-style symbol import aliases (`import { a as b }`).
+  // Skipping `getImportMappings` here avoids reading/parsing `#include` lists
+  // on millions of C/C++ calls and value references.
+  if (ref.language === 'c' || ref.language === 'cpp') {
+    return null;
+  }
+
   // PHP include/require — resolve the static string path to a file→file
   // edge, mirroring the C/C++ branch above. Distinguish include PATHS from
   // namespace `use` symbols by shape: an include path contains a slash or a

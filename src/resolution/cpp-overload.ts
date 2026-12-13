@@ -223,7 +223,8 @@ function contains(outer:Node, inner:Node): boolean {
  */
 function memberIdentity(node:Node, fn:Callable, context:ResolutionContext): {owner:string|null}|null {
   const ownerName=node.qualifiedName.slice(0,-node.name.length-2);
-  const owners=context.getNodesByQualifiedName(ownerName).filter(n=>n.language==='cpp' && n.filePath===node.filePath);
+  const inFile=context.getNodesInFile(node.filePath);
+  const owners=inFile.filter(n=>n.language==='cpp' && n.qualifiedName===ownerName);
   if(owners.length!==1 || !['struct','class','union'].includes(owners[0]!.kind) || owners[0]!.typeParameters?.length) return null;
   const owner=owners[0]!;
   // Header identities also require include visibility and dependency-aware
@@ -232,8 +233,8 @@ function memberIdentity(node:Node, fn:Callable, context:ResolutionContext): {own
   if(before(node.startLine,node.startColumn,owner.endLine,owner.endColumn)) return null;
   const identity=(candidate:Callable)=>JSON.stringify([candidate.result,candidate.parameters.map(p=>scalar(p,true)),candidate.qualifiers,candidate.noexcept]);
   const key=identity(fn);
-  const declarations=context.getNodesByQualifiedName(node.qualifiedName).filter(n=>n.language==='cpp'
-    && n.kind==='method' && contains(owner,n));
+  const declarations=inFile.filter(n=>n.language==='cpp'
+    && n.kind==='method' && n.qualifiedName===node.qualifiedName && contains(owner,n));
   const matching=declarations.filter(declaration=>{
     const candidate=callable(declaration);
     return candidate && candidate.parameters.every(p=>scalar(p,true)!==null) && identity(candidate)===key;
