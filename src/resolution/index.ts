@@ -38,11 +38,16 @@ import {
   isValidInstantiationTarget,
   clearNameMatcherMemos,
   clearNameMatcherSupertypeMemos,
+  CPP_LOW_VALUE_REF_TARGET_KINDS,
 } from './name-matcher';
 import { resolveViaImport, resolveJvmImport, extractImportMappings, extractReExports, loadCppIncludeDirs, clearImportMappingCache, clearImportPathCache, isPhpIncludePathRef } from './import-resolver';
 import { detectFrameworks, isFrameworkEnabled } from './frameworks';
 import { getLanguageScopeKey, isLanguageEnabled } from '../extraction/language-scope';
-import { isPruneMacroCallsEnabled } from '../extraction/symbol-scope';
+import {
+  isDedupEdgesEnabled,
+  isPruneMacroCallsEnabled,
+  isRefTargetGateEnabled,
+} from '../extraction/symbol-scope';
 import {
   synthesizeCallbackEdges,
   synthesizeIncrementalCCppEdges,
@@ -57,7 +62,12 @@ import { ResolutionTextCache } from './text-cache';
 import { CppReceiverDeclarationCache } from './cpp-receiver-index';
 import { refineCppOverload } from './cpp-overload';
 import { isCppSupertypeRef, matchCppSupertype, clearCppSupertypeMemos } from './cpp-supertypes';
-import { isCppConstructorRef, matchCppConstructor } from './cpp-constructor';
+import {
+  CPP_CONSTRUCTOR_PRIMITIVE_TYPES,
+  clearCppConstructorMemos,
+  isCppConstructorRef,
+  matchCppConstructorDetailed,
+} from './cpp-constructor';
 import { clearCppTemplateMemos } from './cpp-templates';
 import { clearCppRawStringMemos } from './cpp-raw-strings';
 import { clearCppMacroVisibility, isVisibleCppMacro } from './cpp-macro-visibility';
@@ -236,6 +246,57 @@ const CPP_BUILT_INS = new Set([
   'move', 'forward', 'swap',
 ]);
 
+const C_CPP_STDLIB_HEADERS: ReadonlySet<string> = new Set([
+  // C standard library
+  'assert.h', 'complex.h', 'ctype.h', 'errno.h', 'fenv.h', 'float.h',
+  'inttypes.h', 'iso646.h', 'limits.h', 'locale.h', 'math.h', 'setjmp.h',
+  'signal.h', 'stdalign.h', 'stdarg.h', 'stdatomic.h', 'stdbool.h',
+  'stddef.h', 'stdint.h', 'stdio.h', 'stdlib.h', 'stdnoreturn.h',
+  'string.h', 'tgmath.h', 'threads.h', 'time.h', 'uchar.h', 'wchar.h', 'wctype.h',
+  // POSIX / Unix / Windows system headers
+  'unistd.h', 'fcntl.h', 'pthread.h', 'dlfcn.h', 'dirent.h', 'poll.h',
+  'netdb.h', 'syslog.h', 'termios.h', 'utime.h', 'pwd.h', 'grp.h',
+  'sched.h', 'semaphore.h', 'mqueue.h', 'spawn.h', 'glob.h', 'fnmatch.h',
+  'regex.h', 'getopt.h', 'strings.h', 'alloca.h', 'endian.h', 'byteswap.h',
+  'execinfo.h', 'ucontext.h', 'ifaddrs.h', 'err.h', 'sysexits.h', 'libgen.h',
+  'windows.h', 'winsock2.h', 'ws2tcpip.h', 'winbase.h', 'winnt.h',
+  'io.h', 'direct.h', 'process.h', 'malloc.h', 'memory.h', 'conio.h',
+  'tchar.h', 'intrin.h', 'immintrin.h', 'emmintrin.h', 'xmmintrin.h',
+  'pmmintrin.h', 'smmintrin.h', 'nmmintrin.h', 'avxintrin.h', 'avx2intrin.h',
+  // C++ standard library
+  'algorithm', 'any', 'array', 'atomic', 'barrier', 'bit', 'bitset',
+  'cassert', 'cctype', 'cerrno', 'cfenv', 'cfloat', 'charconv', 'chrono',
+  'cinttypes', 'climits', 'clocale', 'cmath', 'codecvt', 'compare',
+  'complex', 'concepts', 'condition_variable', 'coroutine', 'csetjmp',
+  'csignal', 'cstdarg', 'cstddef', 'cstdint', 'cstdio', 'cstdlib',
+  'cstring', 'ctime', 'cuchar', 'cwchar', 'cwctype', 'deque', 'exception',
+  'execution', 'expected', 'filesystem', 'format', 'forward_list', 'fstream',
+  'functional', 'future', 'initializer_list', 'iomanip', 'ios', 'iosfwd',
+  'iostream', 'istream', 'iterator', 'latch', 'limits', 'list', 'locale',
+  'map', 'mdspan', 'memory', 'memory_resource', 'mutex', 'new', 'numbers',
+  'numeric', 'optional', 'ostream', 'print', 'queue', 'random', 'ranges',
+  'ratio', 'regex', 'scoped_allocator', 'semaphore', 'set', 'shared_mutex',
+  'source_location', 'span', 'spanstream', 'sstream', 'stack', 'stacktrace',
+  'stdexcept', 'stdfloat', 'stop_token', 'streambuf', 'string', 'string_view',
+  'strstream', 'syncstream', 'system_error', 'thread', 'tuple', 'type_traits',
+  'typeindex', 'typeinfo', 'unordered_map', 'unordered_set', 'utility',
+  'valarray', 'variant', 'vector', 'version',
+]);
+
+const C_CPP_SYS_HEADER_PREFIXES = [
+  'sys/', 'arpa/', 'netinet/', 'net/', 'linux/', 'asm/', 'asm-generic/',
+  'bits/', 'gnu/', 'mach/', 'os/', 'x86_64-linux-gnu/', 'aarch64-linux-gnu/',
+];
+
+function isStdlibCCppHeader(name: string): boolean {
+  const normalized = name.replace(/\\/g, '/');
+  if (C_CPP_STDLIB_HEADERS.has(normalized)) return true;
+  for (const prefix of C_CPP_SYS_HEADER_PREFIXES) {
+    if (normalized.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
 /**
  * Reference Resolver
  *
@@ -266,6 +327,7 @@ export class ReferenceResolver {
   private nodeCache: LRUCache<string, Node[]>; // per-file node cache
   private nodeByIdCache: LRUCache<string, Node | null>; // node id -> node cache
   private nodeKindCache = new Map<string, Node['kind']>(); // compact id -> kind cache for createEdges
+  private activeBatchEdgeDedup: LRUCache<string, true> | null = null; // per-run edge dedup across batches
   private cppMacroNames: Set<string> | null = null; // lazy superset of C/C++ macro names for O(1) gate
   private cppPureMacroNames: Set<string> | null = null; // lazy C/C++ macro names with no callable collision
   private cppClassQualifiedNames: Set<string> | null = null; // lazy C/C++ class/struct/union qualifiedNames
@@ -506,6 +568,7 @@ export class ReferenceResolver {
     clearCanonicalCache();
     if (this.context) {
       clearCppTypeAliasMemos(this.context);
+      clearCppConstructorMemos(this.context);
       clearCppSupertypeMemos(this.context);
       clearCppNamespaceMemos(this.context);
       clearCppTemplateMemos(this.context);
@@ -1235,10 +1298,19 @@ export class ReferenceResolver {
     // C++ stack construction (`ns::T::T/<arity>`) resolves directly to the
     // matching constructor overload and never falls through to generic matchers.
     if (isCppConstructorRef(ref)) {
+      const slash = ref.referenceName.lastIndexOf('/');
+      const lastColon = ref.referenceName.lastIndexOf('::', slash);
+      const ctorName = lastColon >= 0 ? ref.referenceName.slice(lastColon + 2, slash) : '';
+      if (
+        pruneMacros &&
+        (ref.referenceName.startsWith('std::') ||
+          (ctorName &&
+            CPP_CONSTRUCTOR_PRIMITIVE_TYPES.has(ctorName) &&
+            (lastColon === ctorName.length || ref.referenceName.startsWith(`::${ctorName}::`))))
+      ) {
+        return { outcome: 'discarded' };
+      }
       if (this.knownNames || this.indexedNames) {
-        const slash = ref.referenceName.lastIndexOf('/');
-        const lastColon = ref.referenceName.lastIndexOf('::', slash);
-        const ctorName = lastColon >= 0 ? ref.referenceName.slice(lastColon + 2, slash) : '';
         if (
           ctorName &&
           !this.hasKnownName(ctorName) &&
@@ -1248,14 +1320,37 @@ export class ReferenceResolver {
           return { outcome: 'unresolved' };
         }
       }
-      return wrap(timeStage('cppConstructor', () => matchCppConstructor(ref, this.context)));
+      const ctorOutcome = timeStage('cppConstructor', () => matchCppConstructorDetailed(ref, this.context));
+      if (ctorOutcome.status === 'resolved') return { outcome: 'resolved', match: ctorOutcome.match };
+      if (ctorOutcome.status === 'discarded' && pruneMacros) return { outcome: 'discarded' };
+      return { outcome: 'unresolved' };
     }
 
     // Function-as-value references (`&fn`, `&Cls::method`, callback tables)
     // resolve strictly to callable targets via matchFunctionRef.
     if (ref.referenceKind === 'function_ref') {
-      if (!this.hasAnyPossibleMatch(ref.referenceName)) return { outcome: 'unresolved' };
-      return wrap(timeStage('functionRef', () => this.gateLanguage(matchFunctionRef(ref, this.context), ref)));
+      const isBareCCpp =
+        (ref.language === 'c' || ref.language === 'cpp') &&
+        !ref.referenceName.includes('::') &&
+        !ref.referenceName.includes('.');
+      if (!this.hasAnyPossibleMatch(ref.referenceName)) {
+        if (pruneMacros && isBareCCpp && /^[A-Z][A-Z0-9_]+$/.test(ref.referenceName)) {
+          return { outcome: 'discarded' };
+        }
+        return { outcome: 'unresolved' };
+      }
+      const fnRefMatch = timeStage('functionRef', () => this.gateLanguage(matchFunctionRef(ref, this.context), ref));
+      if (fnRefMatch) return { outcome: 'resolved', match: fnRefMatch };
+      if (pruneMacros && isBareCCpp) {
+        const named = this.context.getNodesByName(ref.referenceName);
+        if (
+          (named.length > 0 && named.every((n) => n.kind !== 'function' && n.kind !== 'method')) ||
+          /^[A-Z][A-Z0-9_]+$/.test(ref.referenceName)
+        ) {
+          return { outcome: 'discarded' };
+        }
+      }
+      return { outcome: 'unresolved' };
     }
 
     // Fast pre-filter: skip if no symbol with this name exists anywhere
@@ -1269,6 +1364,14 @@ export class ReferenceResolver {
       !this.matchesAnyImport(ref) &&
       !this.frameworks.some((f) => f.claimsReference?.(ref.referenceName))
     ) {
+      if (
+        pruneMacros &&
+        ref.referenceKind === 'imports' &&
+        (ref.language === 'c' || ref.language === 'cpp') &&
+        isStdlibCCppHeader(ref.referenceName)
+      ) {
+        return { outcome: 'discarded' };
+      }
       return { outcome: 'unresolved' };
     }
 
@@ -1342,6 +1445,38 @@ export class ReferenceResolver {
       ) {
         this.deferredChainRefs.push(ref);
       }
+      if (pruneMacros && (ref.language === 'c' || ref.language === 'cpp')) {
+        if (ref.referenceKind === 'imports' && isStdlibCCppHeader(ref.referenceName)) {
+          return { outcome: 'discarded' };
+        }
+        if (ref.referenceKind === 'references' && isRefTargetGateEnabled()) {
+          const lookupName = ref.referenceName.startsWith('::')
+            ? ref.referenceName.slice(2)
+            : ref.referenceName;
+          if (lookupName.includes('::')) {
+            const exact = this.context.getNodesByQualifiedName(lookupName);
+            if (exact.length > 0 && exact.every((n) => CPP_LOW_VALUE_REF_TARGET_KINDS.has(n.kind))) {
+              return { outcome: 'discarded' };
+            }
+            const lastSep = lookupName.lastIndexOf('::');
+            const tail = lookupName.slice(lastSep + 2);
+            if (tail) {
+              const suffix = `::${lookupName}`;
+              const matched = this.context
+                .getNodesByName(tail)
+                .filter((n) => n.qualifiedName === lookupName || n.qualifiedName.endsWith(suffix));
+              if (matched.length > 0 && matched.every((n) => CPP_LOW_VALUE_REF_TARGET_KINDS.has(n.kind))) {
+                return { outcome: 'discarded' };
+              }
+            }
+          } else {
+            const named = this.context.getNodesByName(lookupName);
+            if (named.length > 0 && named.every((n) => CPP_LOW_VALUE_REF_TARGET_KINDS.has(n.kind))) {
+              return { outcome: 'discarded' };
+            }
+          }
+        }
+      }
       return { outcome: 'unresolved' };
     }
 
@@ -1398,13 +1533,18 @@ export class ReferenceResolver {
 
     // Emit `function_ref` edges before plain `references` edges so that when
     // both resolve to the same callable at the same site, `INSERT OR IGNORE`
-    // preserves the richer `fnRef: true` metadata without losing non-callable
-    // references where `matchFunctionRef` declined.
+    // (and Batch 2.2a edge deduplication) preserves the richer `fnRef: true`
+    // metadata without losing non-callable references where `matchFunctionRef`
+    // declined.
     const ordered = [
       ...resolved.filter((r) => r.original.referenceKind === 'function_ref'),
       ...resolved.filter((r) => r.original.referenceKind !== 'function_ref'),
     ];
-    return ordered.map((ref) => {
+    const dedupEnabled = isDedupEdgesEnabled();
+    const sharedDedup = dedupEnabled ? this.activeBatchEdgeDedup : null;
+    const localDedup = dedupEnabled && !sharedDedup ? new Set<string>() : null;
+    const edges: Edge[] = [];
+    for (const ref of ordered) {
       let kind: Edge['kind'] =
         ref.original.referenceKind === 'function_ref'
           ? 'references'
@@ -1433,7 +1573,22 @@ export class ReferenceResolver {
         }
       }
 
-      return {
+      if (
+        dedupEnabled &&
+        (ref.original.language === 'c' || ref.original.language === 'cpp') &&
+        (kind === 'calls' || kind === 'references' || kind === 'instantiates')
+      ) {
+        const dedupKey = `${ref.original.fromNodeId}\0${ref.targetNodeId}\0${kind}`;
+        if (sharedDedup) {
+          if (sharedDedup.get(dedupKey)) continue;
+          sharedDedup.set(dedupKey, true);
+        } else if (localDedup) {
+          if (localDedup.has(dedupKey)) continue;
+          localDedup.add(dedupKey);
+        }
+      }
+
+      edges.push({
         source: ref.original.fromNodeId,
         target: ref.targetNodeId,
         kind,
@@ -1453,8 +1608,9 @@ export class ReferenceResolver {
             ? { fnRef: true }
             : {}),
         },
-      };
-    });
+      });
+    }
+    return edges;
   }
 
   private static partitionCleanup(refs: UnresolvedRef[]): {
@@ -1603,6 +1759,8 @@ export class ReferenceResolver {
       ? syncNameLookupMode(plan.total) : options.nameLookup ?? 'full';
     let processed = 0;
     let lastPercent = -1;
+    this.activeBatchEdgeDedup = isDedupEdgesEnabled() ? new LRUCache<string, true>(65_536) : null;
+    try {
     for (const chunk of plan.chunks) {
       let cursor: PendingReferenceCursor | undefined;
       let chunkProcessed = 0;
@@ -1662,6 +1820,9 @@ export class ReferenceResolver {
       }
     }
     return processed;
+    } finally {
+      this.activeBatchEdgeDedup = null;
+    }
   }
 
   /**
@@ -1886,6 +2047,7 @@ export class ReferenceResolver {
     });
 
     let prefetched: Prefetched | null = null;
+    this.activeBatchEdgeDedup = isDedupEdgesEnabled() ? new LRUCache<string, true>(131_072) : null;
     try {
       while (true) {
         let batch: UnresolvedReference[];
@@ -2088,6 +2250,7 @@ export class ReferenceResolver {
         afterRowId = batchLastRowId;
       }
     } finally {
+      this.activeBatchEdgeDedup = null;
       if (prefetched) {
         await prefetched.inFlight.catch(() => undefined);
       }
@@ -2379,6 +2542,15 @@ export class ReferenceResolver {
     if (!result) return result;
     const target = this.nodeById(result.targetNodeId);
     if (ref.referenceKind === 'instantiates' && target && !isValidInstantiationTarget(target, ref)) {
+      return null;
+    }
+    if (
+      ref.referenceKind === 'references' &&
+      (ref.language === 'c' || ref.language === 'cpp') &&
+      isRefTargetGateEnabled() &&
+      target &&
+      CPP_LOW_VALUE_REF_TARGET_KINDS.has(target.kind)
+    ) {
       return null;
     }
     const tgt = target?.language ?? this.getLanguageFromNodeId(result.targetNodeId);

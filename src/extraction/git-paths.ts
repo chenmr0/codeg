@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as path from 'path';
 import type { Ignore } from 'ignore';
 import { createScanCanonicalizer } from '../utils';
 import type { ScanDiagnostics } from './sync-diagnostics';
@@ -95,13 +96,60 @@ function selectCandidates(rootDir: string, candidates: string[], rootRules: stri
   return { candidates, selected };
 }
 
+function createCachedLegacyRealpath(detail?: ScanDiagnostics): (p: string) => string {
+  // Per-call parent-directory realpath cache: checking leaf symlink status via
+  // lstatSync + caching fs.realpathSync(parentDir) yields exact realpath parity
+  // (including Windows junctions and retargeted symlinks across runs) while
+  // cutting Windows syscall overhead ~7x on large repositories.
+  const dirRealpathCache = new Map<string, string | null>();
+  const resolveDir = (dir: string): string | null => {
+    const cached = dirRealpathCache.get(dir);
+    if (cached !== undefined) return cached;
+    try {
+      const real = fs.realpathSync(dir);
+      dirRealpathCache.set(dir, real);
+      return real;
+    } catch {
+      dirRealpathCache.set(dir, null);
+      return null;
+    }
+  };
+  const resolveOne = (p: string): string => {
+    const st = fs.lstatSync(p);
+    if (st.isSymbolicLink()) {
+      return fs.realpathSync(p);
+    }
+    const dir = path.dirname(p);
+    if (dir === p) {
+      return fs.realpathSync(p);
+    }
+    const realDir = resolveDir(dir);
+    if (realDir === null) {
+      return fs.realpathSync(p);
+    }
+    return path.join(realDir, path.basename(p));
+  };
+  if (!detail) return resolveOne;
+  return (p: string): string => {
+    const started = performance.now();
+    detail.gitRealpathCalls++;
+    try {
+      return resolveOne(p);
+    } catch (error) {
+      detail.gitRealpathErrors++;
+      throw error; // canonicalFilePath retains its existing logical fallback.
+    } finally {
+      detail.gitRealpathMs += performance.now() - started;
+    }
+  };
+}
+
 function realpathResolver(mode: GitRealpathMode, detail?: ScanDiagnostics): ((p: string) => string) | undefined {
-  if (mode === 'legacy' && !detail) return undefined;
+  if (mode === 'legacy') return createCachedLegacyRealpath(detail);
   return (p: string): string => {
     const started = detail ? performance.now() : 0;
     if (detail) detail.gitRealpathCalls++;
     try {
-      if (mode === 'legacy') return fs.realpathSync(p);
       // Verify never substitutes a native path for the legacy result, even
       // when only native succeeds. Compare exact strings (including case).
       if (mode === 'verify') {

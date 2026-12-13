@@ -2,9 +2,13 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Language } from '../types';
 import {
   getCppBodyValueRefMode,
+  getCppTemplateArgsMode,
   getSymbolScopeKey,
   isCallTargetGateEnabled,
+  isDedupEdgesEnabled,
+  isPruneLeafContainsEnabled,
   isPruneMacroCallsEnabled,
+  isRefTargetGateEnabled,
 } from './symbol-scope';
 
 export type LanguageScope = 'default' | 'all';
@@ -41,6 +45,10 @@ export function languageScopeWorkerEnv(): NodeJS.ProcessEnv {
     CODEGRAPH_PRUNE_MACRO_CALLS: isPruneMacroCallsEnabled() ? '1' : '0',
     CODEGRAPH_CALL_TARGET_GATE: isCallTargetGateEnabled() ? '1' : '0',
     CODEGRAPH_CPP_BODY_VALUE_REFS: getCppBodyValueRefMode(),
+    CODEGRAPH_PRUNE_LEAF_CONTAINS: isPruneLeafContainsEnabled() ? '1' : '0',
+    CODEGRAPH_DEDUP_EDGES: isDedupEdgesEnabled() ? '1' : '0',
+    CODEGRAPH_REF_TARGET_GATE: isRefTargetGateEnabled() ? '1' : '0',
+    CODEGRAPH_CPP_TEMPLATE_ARGS: getCppTemplateArgsMode(),
   };
 }
 

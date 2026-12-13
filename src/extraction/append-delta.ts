@@ -4,6 +4,7 @@ import type { ExtractionResult, FileRecord, Language, Node, UnresolvedReference 
 import { getParser, maskCStyleCommentsAndLiterals } from './grammars';
 import type { SyncRetryState } from './sync-retry-state';
 import { extractImportMappings } from '../resolution/import-resolver';
+import { filterPersistedExtractionEdges } from './symbol-scope';
 
 export const APPEND_DELTA_JOURNAL = 'sync-append-delta:pending:';
 const JOURNAL = APPEND_DELTA_JOURNAL;
@@ -184,7 +185,7 @@ export class AppendDeltaState {
       file: { path: filePath, contentHash, language, size: stats.size, modifiedAt: stats.mtimeMs,
         indexedAt: Date.now(), nodeCount: result.nodes.length },
       fileNode: plan.fileNode, added: plan.added,
-      edges: result.edges.filter(e => ids.has(e.source) && ids.has(e.target)),
+      edges: filterPersistedExtractionEdges(language, result.nodes, result.edges),
       refs: refs.filter(ref => ids.has(ref.fromNodeId) && !kept.has(refKey(ref))),
       retainedEdgeIds: [...kept.values()], journalKey: JOURNAL + filePath,
     });

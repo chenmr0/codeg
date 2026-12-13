@@ -8,6 +8,7 @@
 
 import { Worker } from 'worker_threads';
 import { estimateExtractionBytes } from './extraction-size';
+import { filterPersistedExtractionEdges } from './symbol-scope';
 import type { StoreDiagnosticsSnapshot } from './store-diagnostics';
 import type {
   Edge,
@@ -62,10 +63,7 @@ export function finalizeStoreBundle(
   validNodes.forEach((node, index) => lastPosition.set(node.id, index));
   const nodes = validNodes.filter((node, index) => lastPosition.get(node.id) === index);
   const insertedIds = new Set(nodes.map((node) => node.id));
-  const edges = result.edges.filter(
-    (edge) =>
-      insertedIds.has(edge.source) && insertedIds.has(edge.target)
-  );
+  const edges = filterPersistedExtractionEdges(language, nodes, result.edges);
   const refs = result.unresolvedReferences
     .filter((ref) => insertedIds.has(ref.fromNodeId))
     .map((ref) => ({

@@ -1,4 +1,4 @@
-import type { NodeKind } from '../types';
+import type { Edge, Language, Node, NodeKind } from '../types';
 
 export const OPTIONAL_SYMBOL_KINDS = [
   'macro',
@@ -118,7 +118,145 @@ export function getCppBodyValueRefMode(
   return 'off';
 }
 
+/**
+ * C/C++ leaf/non-structural node kinds whose `contains` edges are redundant
+ * with `nodes(file_path, start_line)` / `qualified_name` and dominate edge
+ * storage (300K–800K edges on OceanBase/MAME).
+ *
+ * Structural containment (`class/struct/interface -> method`, nested types,
+ * `file -> function/class/struct`) is always preserved.
+ */
+export const CPP_LEAF_CONTAINS_TARGET_KINDS: ReadonlySet<string> = new Set([
+  'import',
+  'macro',
+  'field',
+  'enum_member',
+  'constant',
+  'variable',
+  'type_alias',
+]);
+
+/**
+ * Batch 2.1: Skip persisting C/C++ leaf `contains` edges (for `import`,
+ * `macro`, `field`, `enum_member`, `constant`, `variable`, `type_alias`) into
+ * SQLite while keeping in-memory `extractFromSource()` untouched.
+ *
+ * Enabled by default; disable with `CODEGRAPH_PRUNE_LEAF_CONTAINS=0|false|off|none`.
+ */
+export function isPruneLeafContainsEnabled(
+  raw: string | undefined = process.env.CODEGRAPH_PRUNE_LEAF_CONTAINS,
+): boolean {
+  const normalized = raw?.trim().toLowerCase() ?? '';
+  if (normalized === '0' || normalized === 'false' || normalized === 'off' || normalized === 'none') {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Filter extracted edges for persistence: keep only edges whose endpoints
+ * exist in `nodes`, and when `CODEGRAPH_PRUNE_LEAF_CONTAINS` is enabled, omit
+ * C/C++ `contains` edges pointing at leaf/non-structural node kinds.
+ */
+export function filterPersistedExtractionEdges(
+  language: Language,
+  nodes: readonly Node[],
+  edges: readonly Edge[],
+): Edge[] {
+  if (edges.length === 0) return [];
+  const pruneLeaf =
+    (language === 'c' || language === 'cpp') && isPruneLeafContainsEnabled();
+  if (!pruneLeaf) {
+    const insertedIds = new Set(nodes.map((n) => n.id));
+    return edges.filter((e) => insertedIds.has(e.source) && insertedIds.has(e.target));
+  }
+  const kindById = new Map<string, NodeKind>();
+  for (const n of nodes) kindById.set(n.id, n.kind);
+  const out: Edge[] = [];
+  for (const edge of edges) {
+    if (!kindById.has(edge.source)) continue;
+    const targetKind = kindById.get(edge.target);
+    if (targetKind === undefined) continue;
+    if (edge.kind === 'contains' && CPP_LEAF_CONTAINS_TARGET_KINDS.has(targetKind)) {
+      continue;
+    }
+    out.push(edge);
+  }
+  return out;
+}
+
+/**
+ * Batch 2.2a: Deduplicate repeated C/C++ `(source, target, kind)` edges for
+ * `calls`, `references`, and `instantiates` (keeping the first call-site's
+ * `(line, column)` and metadata). Eliminates 14%–21% duplicate edge bloat.
+ *
+ * Enabled by default; disable with `CODEGRAPH_DEDUP_EDGES=0|false|off|none`.
+ */
+export function isDedupEdgesEnabled(
+  raw: string | undefined = process.env.CODEGRAPH_DEDUP_EDGES,
+): boolean {
+  const normalized = raw?.trim().toLowerCase() ?? '';
+  if (normalized === '0' || normalized === 'false' || normalized === 'off' || normalized === 'none') {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Batch 2.2c: Restrict C/C++ plain `references` edges away from noisy
+ * `macro`, `enum_member`, and `constant` targets (while keeping `function_ref`
+ * and type/callable/variable/field references intact).
+ *
+ * Enabled by default; disable with `CODEGRAPH_REF_TARGET_GATE=0|false|off|none`.
+ */
+export function isRefTargetGateEnabled(
+  raw: string | undefined = process.env.CODEGRAPH_REF_TARGET_GATE,
+): boolean {
+  const normalized = raw?.trim().toLowerCase() ?? '';
+  if (normalized === '0' || normalized === 'false' || normalized === 'off' || normalized === 'none') {
+    return false;
+  }
+  return true;
+}
+
+export type CppTemplateArgsMode = 'auto' | 'on' | 'off';
+
+/**
+ * Max C++ file count where `cppTemplateArgs` runs automatically under `'auto'`
+ * mode. Small/medium repos (and all unit tests) run it in milliseconds; huge
+ * repos (>2,000 C++ files such as OceanBase/MAME, where it spends 11–44s for
+ * ~0.1% heuristic edges) skip it unless opted in via `CODEGRAPH_CPP_TEMPLATE_ARGS=on`.
+ */
+export const CPP_TEMPLATE_ARGS_AUTO_MAX_FILES = 2_000;
+
+/**
+ * Batch 2.3: Control the `cppTemplateArgs` whole-graph synthesis pass.
+ * - Default (`auto`): enabled when C++ file count <= 2,000, skipped above.
+ * - `on` / `1` / `true`: always run.
+ * - `off` / `0` / `false` / `none`: always skip.
+ */
+export function getCppTemplateArgsMode(
+  raw: string | undefined = process.env.CODEGRAPH_CPP_TEMPLATE_ARGS,
+): CppTemplateArgsMode {
+  const normalized = raw?.trim().toLowerCase() ?? '';
+  if (normalized === 'on' || normalized === '1' || normalized === 'true' || normalized === 'all') {
+    return 'on';
+  }
+  if (normalized === 'off' || normalized === '0' || normalized === 'false' || normalized === 'none') {
+    return 'off';
+  }
+  return 'auto';
+}
+
 /** Stable fingerprint combining all extraction/resolution pruning switches. */
 export function getPruningScopeKey(): string {
-  return `pm=${isPruneMacroCallsEnabled() ? '1' : '0'};cg=${isCallTargetGateEnabled() ? '1' : '0'};bvr=${getCppBodyValueRefMode()}`;
+  return (
+    `pm=${isPruneMacroCallsEnabled() ? '1' : '0'}` +
+    `;cg=${isCallTargetGateEnabled() ? '1' : '0'}` +
+    `;bvr=${getCppBodyValueRefMode()}` +
+    `;lc=${isPruneLeafContainsEnabled() ? '1' : '0'}` +
+    `;de=${isDedupEdgesEnabled() ? '1' : '0'}` +
+    `;rg=${isRefTargetGateEnabled() ? '1' : '0'}` +
+    `;ta=${getCppTemplateArgsMode()}`
+  );
 }

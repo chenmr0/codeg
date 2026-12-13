@@ -51,6 +51,7 @@ import {
   hasDeclarationMacroRecoverySkipped,
   replaceWithDeclarationMacroRecoverySkipped,
 } from './diagnostics';
+import { filterPersistedExtractionEdges } from './symbol-scope';
 import { ReconcileDiagnostics, type ScanDiagnostics } from './sync-diagnostics';
 import { StoreDiagnostics, measureStore } from './store-diagnostics';
 import { filterGitPaths } from './git-paths';
@@ -2800,11 +2801,9 @@ export class ExtractionOrchestrator {
     }
 
     // Filter edges to only reference nodes that were actually inserted
+    // (and prune C/C++ leaf `contains` edges when enabled).
     if (result.edges.length > 0) {
-      const insertedIds = new Set(validNodes.map((n) => n.id));
-      const validEdges = result.edges.filter(
-        (e) => insertedIds.has(e.source) && insertedIds.has(e.target)
-      );
+      const validEdges = filterPersistedExtractionEdges(language, validNodes, result.edges);
       if (validEdges.length > 0) {
         measureStore(detail, 'edgesMs', () => this.queries.insertEdges(validEdges));
         if (detail) detail.edgeRows += validEdges.length;

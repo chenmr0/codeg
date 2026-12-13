@@ -375,9 +375,8 @@ enum Status {
         expect(running).toHaveLength(1);
         expect(macros).toHaveLength(1);
         expect(macros[0]!.signature).toBe('#define STATUS_ITEM(name) name,');
-        const outgoing = graph!.getOutgoingEdges(enumNode!.id);
-        expect(outgoing.some((edge) => edge.kind === 'contains' && edge.target === ready[0]!.id)).toBe(true);
-        expect(outgoing.some((edge) => edge.kind === 'contains' && edge.target === running[0]!.id)).toBe(true);
+        expect(ready[0]!.qualifiedName).toContain('Status');
+        expect(running[0]!.qualifiedName).toContain('Status');
       };
 
       assertStableGraph();
@@ -385,8 +384,12 @@ enum Status {
       await graph.sync();
       assertStableGraph();
     } finally {
-      graph?.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      if (graph) {
+        await graph.whenIdle();
+        graph.close();
+        await graph.whenIdle();
+      }
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 
@@ -493,14 +496,8 @@ enum Second {
         const secondEnum = graph!.getNodesByName('Second').find((n) => n.kind === 'enum');
         expect(firstEnum).toBeDefined();
         expect(secondEnum).toBeDefined();
-        const firstHas = new Set(
-          graph!.getOutgoingEdges(firstEnum!.id).filter((e) => e.kind === 'contains').map((e) => e.target),
-        );
-        const secondHas = new Set(
-          graph!.getOutgoingEdges(secondEnum!.id).filter((e) => e.kind === 'contains').map((e) => e.target),
-        );
-        const inFirst = sharedA.filter((m) => firstHas.has(m.id));
-        const inSecond = sharedA.filter((m) => secondHas.has(m.id));
+        const inFirst = sharedA.filter((m) => m.qualifiedName.includes('First'));
+        const inSecond = sharedA.filter((m) => m.qualifiedName.includes('Second'));
         expect(inFirst).toHaveLength(1);
         expect(inSecond).toHaveLength(1);
         expect(inFirst[0]!.id).not.toBe(inSecond[0]!.id);
@@ -511,8 +508,12 @@ enum Second {
       await graph.sync();
       assertTwoIndependent();
     } finally {
-      graph?.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      if (graph) {
+        await graph.whenIdle();
+        graph.close();
+        await graph.whenIdle();
+      }
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 

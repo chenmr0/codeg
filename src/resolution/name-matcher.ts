@@ -35,7 +35,11 @@ import { cppLiteralsBlanked, cppNonCodeLines } from './cpp-raw-strings';
 import { isCppMacroNode, isVisibleCppMacro } from './cpp-macro-visibility';
 import { cppIncluderChecker, cppTransitiveIncludes, isCppReachableViaInclude } from './cpp-includers';
 import { isTestFile } from '../search/query-utils';
-import { isCallTargetGateEnabled, isPruneMacroCallsEnabled } from '../extraction/symbol-scope';
+import {
+  isCallTargetGateEnabled,
+  isPruneMacroCallsEnabled,
+  isRefTargetGateEnabled,
+} from '../extraction/symbol-scope';
 import { timeStage } from './resolve-profile';
 import { LRUCache } from './lru-cache';
 
@@ -46,6 +50,12 @@ const CPP_CALLABLE_TARGET_KINDS: ReadonlySet<string> = new Set([
   'struct',
   'union',
   'type_alias',
+]);
+
+export const CPP_LOW_VALUE_REF_TARGET_KINDS: ReadonlySet<string> = new Set([
+  'macro',
+  'enum_member',
+  'constant',
 ]);
 
 interface MethodWordIndex {
@@ -504,28 +514,39 @@ function applyTargetKindGate(candidates: Node[], ref: UnresolvedRef): Node[] {
   }
   if (
     ref.referenceKind === 'references' &&
-    (ref.language === 'c' || ref.language === 'cpp') &&
-    !ref.referenceName.includes('::')
+    (ref.language === 'c' || ref.language === 'cpp')
   ) {
-    // Bare C/C++ value references inside function bodies must never bind to
-    // unrelated namespaces/imports/callables, and lowercase bare names must
-    // never bind to type_alias or cross-file lowercase enum_members (`other`,
-    // `expr`, `tenant_id`, `ret`, `session`).
-    const startsUpper = /^[A-Z]/.test(ref.referenceName);
-    return preferCppConcreteTypes(candidates.filter((n) => {
-      if (n.kind === 'namespace' || n.kind === 'import' || n.kind === 'function' || n.kind === 'method') {
-        return false;
-      }
-      if (!startsUpper) {
-        if (n.kind === 'type_alias' || n.kind === 'class' || n.kind === 'struct' || n.kind === 'enum') {
+    const dropLowValue = isRefTargetGateEnabled();
+    if (!ref.referenceName.includes('::')) {
+      // Bare C/C++ value references inside function bodies must never bind to
+      // unrelated namespaces/imports/callables, and lowercase bare names must
+      // never bind to type_alias or cross-file lowercase enum_members (`other`,
+      // `expr`, `tenant_id`, `ret`, `session`).
+      const startsUpper = /^[A-Z]/.test(ref.referenceName);
+      return preferCppConcreteTypes(candidates.filter((n) => {
+        if (dropLowValue && CPP_LOW_VALUE_REF_TARGET_KINDS.has(n.kind)) {
           return false;
         }
-        if (n.kind === 'enum_member' && n.filePath !== ref.filePath) {
+        if (n.kind === 'namespace' || n.kind === 'import' || n.kind === 'function' || n.kind === 'method') {
           return false;
         }
-      }
-      return true;
-    }), ref);
+        if (!startsUpper) {
+          if (n.kind === 'type_alias' || n.kind === 'class' || n.kind === 'struct' || n.kind === 'enum') {
+            return false;
+          }
+          if (n.kind === 'enum_member' && n.filePath !== ref.filePath) {
+            return false;
+          }
+        }
+        return true;
+      }), ref);
+    }
+    if (dropLowValue) {
+      return preferCppConcreteTypes(
+        candidates.filter((n) => !CPP_LOW_VALUE_REF_TARGET_KINDS.has(n.kind)),
+        ref,
+      );
+    }
   }
   if (ref.referenceKind !== 'instantiates') return preferCppConcreteTypes(candidates, ref);
   return preferCppConcreteTypes(candidates.filter((candidate) => isValidInstantiationTarget(candidate, ref)), ref);
@@ -806,7 +827,8 @@ export function matchByQualifiedName(
   const applyQualifiedGates =
     ref.referenceKind === 'instantiates' ||
     isCppInheritance(ref) ||
-    (ref.referenceKind === 'calls' && (ref.language === 'c' || ref.language === 'cpp') && isCallTargetGateEnabled());
+    (ref.referenceKind === 'calls' && (ref.language === 'c' || ref.language === 'cpp') && isCallTargetGateEnabled()) ||
+    (ref.referenceKind === 'references' && (ref.language === 'c' || ref.language === 'cpp') && isRefTargetGateEnabled());
   const qualifiedCandidates = context.getNodesByQualifiedName(lookupName);
   const gatedCandidates = applyCppVisibilityGate(
     applyQualifiedGates
@@ -925,9 +947,11 @@ function matchCppMacroNamespaced(
   if (!/^[A-Za-z_~]\w*$/.test(name)) return null;
 
   const matches: Node[] = [];
+  const dropLowValueRef = ref.referenceKind === 'references' && isRefTargetGateEnabled();
   for (const n of context.getNodesByName(name)) {
     if (n.language !== 'cpp' && n.language !== 'c') continue;
     if (!MACRO_NS_ALLOWED_KINDS.has(n.kind)) continue;
+    if (dropLowValueRef && CPP_LOW_VALUE_REF_TARGET_KINDS.has(n.kind)) continue;
     if (ref.referenceKind === 'instantiates' && !isValidInstantiationTarget(n, ref)) continue;
     if (alias && n.qualifiedName === target) {
       matches.push(n);

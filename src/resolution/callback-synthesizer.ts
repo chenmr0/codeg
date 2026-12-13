@@ -26,6 +26,7 @@ import type { QueryBuilder } from '../db/queries';
 import type { ResolutionContext, ResolutionDiagnostic } from './types';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { isLanguageEnabled } from '../extraction/language-scope';
+import { CPP_TEMPLATE_ARGS_AUTO_MAX_FILES, getCppTemplateArgsMode } from '../extraction/symbol-scope';
 import { memoryBudgetBytes } from './memory-budget';
 import { stripCommentsForRegex } from './strip-comments';
 import { cFnPointerDispatchEdges } from './c-fnptr-synthesizer';
@@ -2412,6 +2413,25 @@ export async function synthesizeCallbackEdges(
     enabled: boolean;
     run: () => Iterable<Edge> | Promise<Iterable<Edge>>;
   }
+  const cppTemplateArgsMode = getCppTemplateArgsMode();
+  let cppTemplateArgsEnabled = false;
+  if (has('cpp') && cppTemplateArgsMode !== 'off') {
+    if (cppTemplateArgsMode === 'on') {
+      cppTemplateArgsEnabled = true;
+    } else {
+      const cppFileCount =
+        typeof queries.getFilePathsByLanguage === 'function'
+          ? queries.getFilePathsByLanguage('cpp').length
+          : ctx.getAllFiles().length;
+      cppTemplateArgsEnabled = cppFileCount <= CPP_TEMPLATE_ARGS_AUTO_MAX_FILES;
+      if (!cppTemplateArgsEnabled && process.env.CODEGRAPH_SYNTH_TIMINGS) {
+        console.error(
+          `[synth-timing] cppTemplateArgs: skipped (mode=auto, cppFiles=${cppFileCount} > ${CPP_TEMPLATE_ARGS_AUTO_MAX_FILES})`
+        );
+      }
+    }
+  }
+
   const passes: SynthPass[] = [
     {
       name: 'fieldEdges',
@@ -2447,7 +2467,7 @@ export async function synthesizeCallbackEdges(
     { name: 'pascalEdges', enabled: isLanguageEnabled('pascal'), run: () => pascalFormEdges(ctx) },
     { name: 'flutterEdges', enabled: has('dart'), run: () => flutterBuildEdges(queries, ctx) },
     { name: 'cppEdges', enabled: has('cpp'), run: () => cppOverrideEdges(queries, undefined, ctx) },
-    { name: 'cppTemplateArgs', enabled: has('cpp'), run: () => cppTemplateArgumentEdges(queries, ctx, yieldToEventLoop) },
+    { name: 'cppTemplateArgs', enabled: cppTemplateArgsEnabled, run: () => cppTemplateArgumentEdges(queries, ctx, yieldToEventLoop) },
     { name: 'cppDeclDef', enabled: has('cpp'), run: () => cppDeclDefEdges(queries) },
     { name: 'cDeclDef', enabled: has('c'), run: () => cDeclDefEdges(queries) },
     { name: 'varDeclDef', enabled: has('c', 'cpp'), run: () => cCppVarDeclDefEdges(queries) },
