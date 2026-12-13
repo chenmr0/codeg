@@ -52,6 +52,22 @@ import { macroSemanticId, macroFinalIds, macroWrittenAnchor, preferMacroDefiniti
 import { CppEnumEvidence } from './cpp-enum-evidence';
 import { CppTypeBindings } from './cpp-type-bindings';
 import { cppIdentityTokens, isCppIdentityIdentifier } from './c-cpp-macro-types';
+import {
+  getCppBodyValueRefMode,
+  isPruneMacroCallsEnabled,
+  isSymbolKindEnabled,
+} from './symbol-scope';
+
+const CPP_NON_CALLABLE_KEYWORDS: ReadonlySet<string> = new Set([
+  'static_cast',
+  'dynamic_cast',
+  'reinterpret_cast',
+  'const_cast',
+  'sizeof',
+  'alignof',
+  'typeid',
+  'decltype',
+]);
 
 // Re-export for backward compatibility
 export { generateNodeId } from './tree-sitter-helpers';
@@ -3297,6 +3313,20 @@ export class TreeSitterExtractor {
       return null;
     }
 
+    if (!isSymbolKindEnabled(kind)) {
+      // Preserve in-memory C++ enum/type disambiguation evidence even when
+      // optional kinds (`enum_member`, `type_alias`) are not persisted.
+      if (this.language === 'cpp' && (kind === 'enum_member' || kind === 'type_alias')) {
+        const qualifiedName = extra?.qualifiedName ?? this.buildQualifiedName(name);
+        this.cppEnumEvidence.addSymbol(
+          kind,
+          qualifiedName,
+          kind === 'enum_member' ? this.cppConditionalPath(node) : [],
+        );
+      }
+      return null;
+    }
+
     if ((this.language === 'c' || this.language === 'cpp')
       && kind !== 'file' && kind !== 'macro' && kind !== 'import') {
       const scope = this.cppSourceScope();
@@ -3420,6 +3450,7 @@ export class TreeSitterExtractor {
     salt?: string,
   ): Node | null {
     if (!name) return null;
+    if (!isSymbolKindEnabled(kind)) return null;
     const id = generateNodeId(this.filePath, kind, name, startLine, salt);
     const newNode: Node = {
       id,
@@ -3446,7 +3477,7 @@ export class TreeSitterExtractor {
 
   /** Recreate X-macro definitions removed from the parser input by blanking. */
   private recoverXMacroMacros(): void {
-    if (this.xMacroConstructs.length === 0) return;
+    if (this.xMacroConstructs.length === 0 || !isSymbolKindEnabled('macro')) return;
 
     const lineStarts = [0];
     for (let i = 0; i < this.originalSource.length; i++) {
@@ -3560,7 +3591,7 @@ export class TreeSitterExtractor {
    * as the signature for searchability and display.
    */
   private extractMacro(node: SyntaxNode): void {
-    if (!this.extractor) return;
+    if (!this.extractor || !isSymbolKindEnabled('macro')) return;
 
     const nameNode = getChildByField(node, 'name');
     if (!nameNode) return;
@@ -4767,9 +4798,7 @@ export class TreeSitterExtractor {
   private extractField(node: SyntaxNode): void {
     if (!this.extractor) return;
 
-    const docstring = getPrecedingDocstring(node, this.source);
-    const visibility = this.extractor.getVisibility?.(node);
-    const isStatic = this.extractor.isStatic?.(node) ?? false;
+    const fieldEnabled = isSymbolKindEnabled('field');
 
     // C/C++: a field_declaration inside a class/struct body may wrap a type
     // definition (enum/struct/class) WITHOUT a trailing declarator — e.g.
@@ -4796,7 +4825,21 @@ export class TreeSitterExtractor {
           this.visitNode(child);
         }
       }
+      const fnDeclField = getChildByField(node, 'declarator');
+      let fnDecl = fnDeclField;
+      while (fnDecl && (fnDecl.type === 'pointer_declarator' || fnDecl.type === 'reference_declarator')) {
+        fnDecl = getChildByField(fnDecl, 'declarator') || fnDecl.namedChild(0) || null;
+      }
+      if (!fieldEnabled && !(fnDecl && fnDecl.type === 'function_declarator')) {
+        return;
+      }
+    } else if (!fieldEnabled) {
+      return;
     }
+
+    const docstring = getPrecedingDocstring(node, this.source);
+    const visibility = this.extractor.getVisibility?.(node);
+    const isStatic = this.extractor.isStatic?.(node) ?? false;
 
     // Java field_declaration: "private final String name = value;" → variable_declarator(s) are direct children
     // C# field_declaration: wraps in variable_declaration → variable_declarator(s)
@@ -4917,6 +4960,8 @@ export class TreeSitterExtractor {
           }
         }
       }
+
+      if (!isSymbolKindEnabled('field')) return;
 
       const fieldEntries: Array<{ name: string; posNode: SyntaxNode }> = [];
       for (let i = 0; i < node.namedChildCount; i++) {
@@ -7132,6 +7177,13 @@ export class TreeSitterExtractor {
     }
 
     if (calleeName) {
+      if (
+        (this.language === 'c' || this.language === 'cpp') &&
+        isPruneMacroCallsEnabled() &&
+        CPP_NON_CALLABLE_KEYWORDS.has(calleeName)
+      ) {
+        return;
+      }
       this.unresolvedReferences.push({
         fromNodeId: callerId,
         referenceName: calleeName,
@@ -7678,6 +7730,8 @@ export class TreeSitterExtractor {
     // Deduplicate C/C++ body `references` per function so repeated mentions of
     // constants/fields (`OB_SUCCESS`, `inited_`) emit one ref per callable.
     const seenBodyRefNames = (this.language === 'c' || this.language === 'cpp') ? new Set<string>() : null;
+    const cppBodyValueRefMode =
+      this.language === 'c' || this.language === 'cpp' ? getCppBodyValueRefMode() : 'all';
     // File-scope variables/constants already extracted in this TU, so genuine
     // lowercase C/C++ file-scope globals without `g_` prefix still emit refs.
     let fileScopeVarNames: Set<string> | null = null;
@@ -7979,6 +8033,8 @@ export class TreeSitterExtractor {
             parent.type === 'goto_statement')
         ) {
           // Inside call_expression / goto label — handled elsewhere or not a value ref
+        } else if (!isQualified && cppBodyValueRefMode === 'off') {
+          // Bare function-body value references disabled; qualified Scope::Name stays ON.
         } else {
           const identName = getNodeText(referenceNode, this.source);
           if (identName && this.nodeStack.length > 0) {
@@ -7991,7 +8047,7 @@ export class TreeSitterExtractor {
               if (isGlobalPrefix) {
                 allow = true;
               } else if (!isFieldReceiver && identName.length > 2) {
-                if (identName.endsWith('_') || /^[A-Z]/.test(identName)) {
+                if (cppBodyValueRefMode === 'all' && (identName.endsWith('_') || /^[A-Z]/.test(identName))) {
                   allow = true;
                 } else if (isKnownFileScopeVar(identName)) {
                   allow = true;
@@ -9662,6 +9718,9 @@ function extractMacrosByRegex(
     isExported: false,
     updatedAt: Date.now(),
   });
+  if (!isSymbolKindEnabled('macro')) {
+    return { nodes, edges };
+  }
   // `^` is line-anchored under the `m` flag, so m.index is the line start.
   // Blank classes are LINE-LOCAL (`[ \t]`, not `\s`): `\s` also matches the
   // newline, so a `#define` preceded by a blank line matched from the blank

@@ -30,6 +30,7 @@ import {
 import { resolveViaImport, resolveJvmImport, extractImportMappings, extractReExports, loadCppIncludeDirs, clearImportMappingCache, clearImportPathCache, isPhpIncludePathRef } from './import-resolver';
 import { detectFrameworks, isFrameworkEnabled } from './frameworks';
 import { getLanguageScopeKey, isLanguageEnabled } from '../extraction/language-scope';
+import { isPruneMacroCallsEnabled } from '../extraction/symbol-scope';
 import {
   synthesizeCallbackEdges,
   synthesizeIncrementalCCppEdges,
@@ -47,7 +48,7 @@ import { isCppSupertypeRef, matchCppSupertype, clearCppSupertypeMemos } from './
 import { isCppConstructorRef, matchCppConstructor } from './cpp-constructor';
 import { clearCppTemplateMemos } from './cpp-templates';
 import { clearCppRawStringMemos } from './cpp-raw-strings';
-import { clearCppMacroVisibility } from './cpp-macro-visibility';
+import { clearCppMacroVisibility, isVisibleCppMacro } from './cpp-macro-visibility';
 import { clearCppIncluderMemos } from './cpp-includers';
 import { clearCppTypeAliasMemos, cppFileMayHaveLocalAlias, hasCppTypeAliasName } from './cpp-type-aliases';
 import { clearCppNamespaceMemos } from './cpp-namespaces';
@@ -254,6 +255,7 @@ export class ReferenceResolver {
   private nodeByIdCache: LRUCache<string, Node | null>; // node id -> node cache
   private nodeKindCache = new Map<string, Node['kind']>(); // compact id -> kind cache for createEdges
   private cppMacroNames: Set<string> | null = null; // lazy superset of C/C++ macro names for O(1) gate
+  private cppPureMacroNames: Set<string> | null = null; // lazy C/C++ macro names with no callable collision
   private fileCache: LRUCache<string, string | null>; // per-file content cache
   private fileExistsMemo = new Map<string, boolean>(); // bounded negative/positive memo for fileExists
   private readonly textCache = new ResolutionTextCache();
@@ -450,6 +452,7 @@ export class ReferenceResolver {
     this.nodeByIdCache.clear();
     this.nodeKindCache.clear();
     this.cppMacroNames = null;
+    this.cppPureMacroNames = null;
     this.fileCache.clear();
     this.fileExistsMemo.clear();
     this.textCache.clear();
@@ -928,6 +931,7 @@ export class ReferenceResolver {
 
     const resolved: ResolvedRef[] = [];
     const unresolved: UnresolvedRef[] = [];
+    const discarded: UnresolvedRef[] = [];
     const byMethod: Record<string, number> = {};
 
     // Convert to our internal format, using denormalized fields when available
@@ -956,11 +960,13 @@ export class ReferenceResolver {
           finally { if (diagnostics) promotionMs += performance.now() - started; }
         }
         const ref = refs[i]!; // Array index is guaranteed to be in bounds
-        const result = this.resolveOne(ref);
+        const outcome = this.resolveOneDetailed(ref);
 
-        if (result) {
-          resolved.push(result);
-          byMethod[result.resolvedBy] = (byMethod[result.resolvedBy] || 0) + 1;
+        if (outcome.outcome === 'resolved') {
+          resolved.push(outcome.match);
+          byMethod[outcome.match.resolvedBy] = (byMethod[outcome.match.resolvedBy] || 0) + 1;
+        } else if (outcome.outcome === 'discarded') {
+          discarded.push(ref);
         } else {
           unresolved.push(ref);
         }
@@ -997,10 +1003,12 @@ export class ReferenceResolver {
     return {
       resolved,
       unresolved,
+      discarded,
       stats: {
         total: refs.length,
         resolved: resolved.length,
         unresolved: unresolved.length,
+        discarded: discarded.length,
         byMethod,
       },
     };
@@ -1012,9 +1020,20 @@ export class ReferenceResolver {
    */
   resolveListForAdmission(refs: UnresolvedReference[]): ResolverAdmissionResult {
     const result = this.resolveAll(refs);
+    const discardedRowIds: number[] = [];
+    const discardedLegacy: UnresolvedRef[] = [];
+    for (const ref of result.discarded ?? []) {
+      if (ref.rowId !== undefined) {
+        discardedRowIds.push(ref.rowId);
+      } else {
+        discardedLegacy.push(ref);
+      }
+    }
     return {
       resolved: result.resolved,
       unresolved: result.unresolved,
+      discardedRowIds,
+      ...(discardedLegacy.length > 0 ? { discardedLegacy } : {}),
       deferredChain: this.deferredChainRefs.splice(0),
       byMethod: result.stats.byMethod,
     };
@@ -1101,20 +1120,63 @@ export class ReferenceResolver {
     return false;
   }
 
+  private isPureCppMacroName(name: string): boolean {
+    if (this.cppPureMacroNames === null) {
+      this.cppPureMacroNames =
+        typeof this.queries.getCppPureMacroNames === 'function'
+          ? this.queries.getCppPureMacroNames()
+          : new Set();
+    }
+    return this.cppPureMacroNames.has(name);
+  }
+
   /**
    * Resolve a single reference
    */
   resolveOne(ref: UnresolvedRef): ResolvedRef | null {
+    const outcome = this.resolveOneDetailed(ref);
+    return outcome.outcome === 'resolved' ? outcome.match : null;
+  }
+
+  private resolveOneDetailed(
+    ref: UnresolvedRef,
+  ):
+    | { outcome: 'resolved'; match: ResolvedRef }
+    | { outcome: 'discarded' }
+    | { outcome: 'unresolved' } {
     this.ensureFrameworkScope();
+    const pruneMacros = isPruneMacroCallsEnabled();
     // Skip built-in/external references
     if (this.isBuiltInOrExternal(ref)) {
-      return null;
+      return pruneMacros ? { outcome: 'discarded' } : { outcome: 'unresolved' };
     }
+
+    // Part 1: Prune C/C++ macro expansion calls cleanly (0 edges, deleted from
+    // unresolved_refs so they do not bloat `status='failed'` rows).
+    if (
+      pruneMacros &&
+      ref.referenceKind === 'calls' &&
+      (ref.language === 'c' || ref.language === 'cpp') &&
+      /^\w+$/.test(ref.referenceName)
+    ) {
+      if (this.isPureCppMacroName(ref.referenceName)) {
+        return { outcome: 'discarded' };
+      }
+      if (
+        (!this.context.hasCppFunctionMacroName || this.context.hasCppFunctionMacroName(ref.referenceName)) &&
+        isVisibleCppMacro(ref, this.context)
+      ) {
+        return { outcome: 'discarded' };
+      }
+    }
+
+    const wrap = (match: ResolvedRef | null) =>
+      match ? ({ outcome: 'resolved', match } as const) : ({ outcome: 'unresolved' } as const);
 
     // C/C++ base-class lookup follows C++ lexical/using/alias/macro-namespace
     // scoping directly and never falls through to generic name heuristics.
     if (isCppSupertypeRef(ref)) {
-      return matchCppSupertype(ref, this.context);
+      return wrap(matchCppSupertype(ref, this.context));
     }
 
     // C++ stack construction (`ns::T::T/<arity>`) resolves directly to the
@@ -1130,17 +1192,17 @@ export class ReferenceResolver {
           !hasCppTypeAliasName(ctorName, this.context) &&
           !cppFileMayHaveLocalAlias(ref.filePath, this.context)
         ) {
-          return null;
+          return { outcome: 'unresolved' };
         }
       }
-      return matchCppConstructor(ref, this.context);
+      return wrap(matchCppConstructor(ref, this.context));
     }
 
     // Function-as-value references (`&fn`, `&Cls::method`, callback tables)
     // resolve strictly to callable targets via matchFunctionRef.
     if (ref.referenceKind === 'function_ref') {
-      if (!this.hasAnyPossibleMatch(ref.referenceName)) return null;
-      return this.gateLanguage(matchFunctionRef(ref, this.context), ref);
+      if (!this.hasAnyPossibleMatch(ref.referenceName)) return { outcome: 'unresolved' };
+      return wrap(this.gateLanguage(matchFunctionRef(ref, this.context), ref));
     }
 
     // Fast pre-filter: skip if no symbol with this name exists anywhere
@@ -1154,14 +1216,14 @@ export class ReferenceResolver {
       !this.matchesAnyImport(ref) &&
       !this.frameworks.some((f) => f.claimsReference?.(ref.referenceName))
     ) {
-      return null;
+      return { outcome: 'unresolved' };
     }
 
     // JVM FQN imports skip framework/name-matcher: `import com.example.Bar`
     // resolves directly through the qualifiedName index, which is unambiguous
     // even when several `Bar` classes exist in different packages.
     const jvmImport = resolveJvmImport(ref, this.context);
-    if (jvmImport) return jvmImport;
+    if (jvmImport) return { outcome: 'resolved', match: jvmImport };
 
     // Razor/Blazor: a markup or `@code` type ref resolves through the file's
     // `@using` namespaces (incl. folder `_Imports.razor`). This precisely
@@ -1170,7 +1232,7 @@ export class ReferenceResolver {
     // which the `.razor` `@using`s) rather than the same-named domain entity.
     if (ref.language === 'razor') {
       const razorResult = this.resolveRazorUsing(ref);
-      if (razorResult) return razorResult;
+      if (razorResult) return { outcome: 'resolved', match: razorResult };
     }
 
     const candidates: ResolvedRef[] = [];
@@ -1183,7 +1245,7 @@ export class ReferenceResolver {
     for (const framework of this.frameworks) {
       const result = this.gateFrameworkLanguage(framework.resolve(ref, this.context), ref);
       if (result) {
-        if (result.confidence >= 0.9) return result; // High confidence, return immediately
+        if (result.confidence >= 0.9) return { outcome: 'resolved', match: result }; // High confidence, return immediately
         candidates.push(result);
       }
     }
@@ -1191,7 +1253,7 @@ export class ReferenceResolver {
     // Strategy 2: Try import-based resolution
     const importResult = this.gateLanguage(resolveViaImport(ref, this.context), ref);
     if (importResult) {
-      if (importResult.confidence >= 0.9) return importResult;
+      if (importResult.confidence >= 0.9) return { outcome: 'resolved', match: importResult };
       candidates.push(importResult);
     }
 
@@ -1200,11 +1262,13 @@ export class ReferenceResolver {
     // name-matcher — it would mis-connect e.g. "inc/db.php" to an unrelated
     // db.php elsewhere in the tree (a wrong edge is worse than none, #660).
     if (isPhpIncludePathRef(ref)) {
-      return candidates.length > 0
-        ? candidates.reduce((best, curr) =>
-            curr.confidence > best.confidence ? curr : best
-          )
-        : null;
+      return wrap(
+        candidates.length > 0
+          ? candidates.reduce((best, curr) =>
+              curr.confidence > best.confidence ? curr : best
+            )
+          : null,
+      );
     }
 
     // Strategy 3: Try name matching
@@ -1224,13 +1288,16 @@ export class ReferenceResolver {
       ) {
         this.deferredChainRefs.push(ref);
       }
-      return null;
+      return { outcome: 'unresolved' };
     }
 
     // Return highest confidence candidate
-    return candidates.reduce((best, curr) =>
-      curr.confidence > best.confidence ? curr : best
-    );
+    return {
+      outcome: 'resolved',
+      match: candidates.reduce((best, curr) =>
+        curr.confidence > best.confidence ? curr : best
+      ),
+    };
   }
 
   /**
@@ -1420,12 +1487,13 @@ export class ReferenceResolver {
       measureResolution(diagnostics, 'edgeInsertMs', () => this.queries.insertEdges(edges));
     }
 
-    // Clean up resolved refs from unresolved_refs table so metrics are accurate
-    if (result.resolved.length > 0) {
+    // Clean up resolved and intentionally discarded refs from unresolved_refs table
+    if (result.resolved.length > 0 || (result.discarded && result.discarded.length > 0)) {
       measureResolution(diagnostics, 'resolvedCleanupMs', () => {
-        const cleanup = ReferenceResolver.partitionCleanup(
-          result.resolved.map((ref) => ref.original)
-        );
+        const toDelete = result.discarded?.length
+          ? [...result.resolved.map((ref) => ref.original), ...result.discarded]
+          : result.resolved.map((ref) => ref.original);
+        const cleanup = ReferenceResolver.partitionCleanup(toDelete);
         removedPending += this.queries.deleteReferencesByRowIds(cleanup.rowIds);
         this.queries.deleteSpecificResolvedReferences(cleanup.legacyKeys);
       });
@@ -1669,6 +1737,7 @@ export class ReferenceResolver {
       total: 0,
       resolved: 0,
       unresolved: 0,
+      discarded: 0,
       byMethod: {} as Record<string, number>,
     };
     const resolutionStartedAt = Date.now();
@@ -1786,6 +1855,8 @@ export class ReferenceResolver {
 
         const deferredStart = this.deferredChainRefs.length;
         let result: ResolutionResult;
+        let batchDiscardedRowIds: number[] = [];
+        let batchDiscardedLegacy: UnresolvedRef[] = [];
         let ranParallel = false;
         if (currentInFlight) {
           const waitT0 = Date.now();
@@ -1796,6 +1867,9 @@ export class ReferenceResolver {
             batchesSinceRecycle++;
             ranParallel = true;
             this.appendDeferredFromWorkers(settled.out.deferredChain);
+            batchDiscardedRowIds = settled.out.discardedRowIds ?? [];
+            batchDiscardedLegacy = settled.out.discardedLegacy ?? [];
+            const discardedCount = batchDiscardedRowIds.length + batchDiscardedLegacy.length;
             result = {
               resolved: settled.out.resolved,
               unresolved: settled.out.unresolved,
@@ -1803,6 +1877,7 @@ export class ReferenceResolver {
                 total: batch.length,
                 resolved: settled.out.resolved.length,
                 unresolved: settled.out.unresolved.length,
+                discarded: discardedCount,
                 byMethod: settled.out.byMethod,
               },
             };
@@ -1820,10 +1895,18 @@ export class ReferenceResolver {
             if (failedPool) await failedPool.destroy().catch(() => undefined);
             sequentialBatches++;
             result = this.resolveAll(batch);
+            for (const d of result.discarded ?? []) {
+              if (d.rowId !== undefined) batchDiscardedRowIds.push(d.rowId);
+              else batchDiscardedLegacy.push(d);
+            }
           }
         } else {
           sequentialBatches++;
           result = this.resolveAll(batch);
+          for (const d of result.discarded ?? []) {
+            if (d.rowId !== undefined) batchDiscardedRowIds.push(d.rowId);
+            else batchDiscardedLegacy.push(d);
+          }
         }
 
         // Prefetch and fan out batch k+1 BEFORE persisting batch k ONLY in WAL
@@ -1857,16 +1940,29 @@ export class ReferenceResolver {
         const resolvedCleanup = ReferenceResolver.partitionCleanup(
           result.resolved.map((ref) => ref.original)
         );
+        const deleteRowIds = batchDiscardedRowIds.length > 0
+          ? [...resolvedCleanup.rowIds, ...batchDiscardedRowIds]
+          : resolvedCleanup.rowIds;
+        const deleteLegacyKeys = batchDiscardedLegacy.length > 0
+          ? [
+              ...resolvedCleanup.legacyKeys,
+              ...batchDiscardedLegacy.map((ref) => ({
+                fromNodeId: ref.fromNodeId,
+                referenceName: ref.referenceName,
+                referenceKind: ref.referenceKind,
+              })),
+            ]
+          : resolvedCleanup.legacyKeys;
         const unresolvedCleanup = ReferenceResolver.partitionFailedCleanup(result.unresolved);
         let removedThisBatch = 0;
         if (typeof this.queries.commitResolutionBatch === 'function') {
           removedThisBatch += this.queries.commitResolutionBatch(
             edges,
-            resolvedCleanup.rowIds,
+            deleteRowIds,
             unresolvedCleanup.byRowId
           );
-          if (resolvedCleanup.legacyKeys.length > 0) {
-            this.queries.deleteSpecificResolvedReferences(resolvedCleanup.legacyKeys);
+          if (deleteLegacyKeys.length > 0) {
+            this.queries.deleteSpecificResolvedReferences(deleteLegacyKeys);
           }
           if (unresolvedCleanup.legacyKeys.length > 0) {
             removedThisBatch += this.queries.markReferencesFailed(unresolvedCleanup.legacyKeys);
@@ -1875,8 +1971,8 @@ export class ReferenceResolver {
           if (edges.length > 0) {
             this.queries.insertEdges(edges);
           }
-          removedThisBatch += this.queries.deleteReferencesByRowIds(resolvedCleanup.rowIds);
-          this.queries.deleteSpecificResolvedReferences(resolvedCleanup.legacyKeys);
+          removedThisBatch += this.queries.deleteReferencesByRowIds(deleteRowIds);
+          this.queries.deleteSpecificResolvedReferences(deleteLegacyKeys);
           removedThisBatch += this.queries.markReferencesFailedByRowIds(unresolvedCleanup.byRowId);
           removedThisBatch += this.queries.markReferencesFailed(unresolvedCleanup.legacyKeys);
         }
@@ -1886,6 +1982,7 @@ export class ReferenceResolver {
         aggregateStats.total += result.stats.total;
         aggregateStats.resolved += result.stats.resolved;
         aggregateStats.unresolved += result.stats.unresolved;
+        aggregateStats.discarded += result.stats.discarded ?? 0;
         for (const [method, count] of Object.entries(result.stats.byMethod)) {
           aggregateStats.byMethod[method] = (aggregateStats.byMethod[method] || 0) + count;
         }
@@ -1961,6 +2058,7 @@ export class ReferenceResolver {
       console.error(
         `[phase-timing] reference-batches=${Date.now() - resolutionStartedAt}ms ` +
           `(parallel=${parallelBatches}, sequential=${sequentialBatches}, walPipeline=${isWalMode}, ` +
+          `resolved=${aggregateStats.resolved}, discarded=${aggregateStats.discarded}, unresolved=${aggregateStats.unresolved}, ` +
           `workerWait=${workerWaitMs}ms, createEdges=${createEdgesMs}ms, commit=${commitMs}ms, ` +
           `recycle=${recycleMs}ms, walWait=${walWaitMs}ms, bulkEnd=${bulkEndMs}ms, rssMB=${Math.round(process.memoryUsage().rss / 1048576)})`
       );

@@ -35,6 +35,16 @@ import { cppLiteralsBlanked, cppNonCodeLines } from './cpp-raw-strings';
 import { isCppMacroNode, isVisibleCppMacro } from './cpp-macro-visibility';
 import { cppIncluderChecker, cppTransitiveIncludes, isCppReachableViaInclude } from './cpp-includers';
 import { isTestFile } from '../search/query-utils';
+import { isCallTargetGateEnabled, isPruneMacroCallsEnabled } from '../extraction/symbol-scope';
+
+const CPP_CALLABLE_TARGET_KINDS: ReadonlySet<string> = new Set([
+  'function',
+  'method',
+  'class',
+  'struct',
+  'union',
+  'type_alias',
+]);
 
 interface CppReceiverCandidate {
   lineIdx: number;
@@ -454,6 +464,16 @@ function applyTargetKindGate(candidates: Node[], ref: UnresolvedRef): Node[] {
     );
   }
   if (
+    ref.referenceKind === 'calls' &&
+    (ref.language === 'c' || ref.language === 'cpp') &&
+    isCallTargetGateEnabled()
+  ) {
+    return preferCppConcreteTypes(
+      candidates.filter((n) => CPP_CALLABLE_TARGET_KINDS.has(n.kind)),
+      ref,
+    );
+  }
+  if (
     ref.referenceKind === 'references' &&
     (ref.language === 'c' || ref.language === 'cpp') &&
     !ref.referenceName.includes('::')
@@ -596,7 +616,9 @@ export function matchByExactName(
     // O(1) skip when the project defines no C/C++ macro with this name.
     const maybeMacro = !context.hasCppFunctionMacroName || context.hasCppFunctionMacroName(ref.referenceName);
     if (maybeMacro && isVisibleCppMacro(ref, context)) {
-      rawCandidates = rawCandidates.filter(isCppMacroNode);
+      rawCandidates = isPruneMacroCallsEnabled()
+        ? []
+        : rawCandidates.filter(isCppMacroNode);
     } else if (rawCandidates.some(isCppMacroNode)) {
       rawCandidates = rawCandidates.filter((n) => !isCppMacroNode(n));
     }

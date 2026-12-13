@@ -5,6 +5,7 @@ import * as crypto from 'crypto';
 import { loadWorkspacePackages } from '../resolution/workspace-packages';
 import { validatePathWithinRoot } from '../utils';
 import { getLanguageScopeKey } from '../extraction/language-scope';
+import { getPruningScopeKey, getSymbolScopeKey } from '../extraction/symbol-scope';
 
 // The published 1765271 release has neither a semantic nor a broad fingerprint.
 // Establish this baseline only after a complete refresh. Keep the existing key:
@@ -79,8 +80,8 @@ function fingerprints(root: string, files: SourceFiles, broad: boolean, semantic
     }
   }
   const members = semantic ? [...(loadWorkspacePackages(root)?.byName ?? [])].sort(([a], [b]) => a.localeCompare(b)) : [];
-  return { configFingerprint: broad ? digest([getLanguageScopeKey(), inventory.sort(byPath)]) : '',
-    semanticConfigFingerprint: semantic ? digest([policy.sort(byPath), members]) : '' };
+  return { configFingerprint: broad ? digest([getLanguageScopeKey(), getSymbolScopeKey(), getPruningScopeKey(), inventory.sort(byPath)]) : '',
+    semanticConfigFingerprint: semantic ? digest([getSymbolScopeKey(), getPruningScopeKey(), policy.sort(byPath), members]) : '' };
 }
 
 export function indexConfigFingerprints(root: string, files: SourceFiles) {

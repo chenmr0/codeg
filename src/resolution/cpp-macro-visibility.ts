@@ -50,6 +50,13 @@ type Cache = {
   byBasename: Map<string, string[]> | null;
   /** Memoized transitive `#undef` sets per file (post-order DFS over `cppDirectIncludedFiles`). */
   transitiveUndefs: LRUCache<string, ReadonlySet<string>>;
+  /**
+   * Fast per-`(filePath, macroName)` visibility threshold:
+   * - `-2`: macro is unreachable or not a function-like macro in this file (always false)
+   * - `>= 0`: unconditionally active for any `ref.line > threshold` (`firstIncludeLine`)
+   * - `-1`: requires full translation-unit timeline lookup (`cache.roots`)
+   */
+  fileMacroFast: LRUCache<string, number>;
   roots: Map<string, Timeline>;
 };
 
@@ -100,49 +107,71 @@ export function isVisibleCppMacro(ref: UnresolvedRef, context: ResolutionContext
     return false;
   }
 
-  const sameName = context.getNodesByName(ref.referenceName);
-  const fnMacros = sameName.filter(isFunctionLikeMacroNode);
-  if (fnMacros.length === 0) return false;
-  if (!sameName.some((n) => !isCppMacroNode(n))) return true;
-  // Fast skip: if none of the files declaring this function-like macro are
-  // `ref.filePath` itself or transitively `#include`d by `ref.filePath`, the
-  // macro cannot be visible here — skip the expensive preprocessor TU walk.
-  const callerIncludes = cppTransitiveIncludes(ref.filePath, context);
-  let reachable = false;
-  for (const m of fnMacros) {
-    if (m.filePath === ref.filePath || callerIncludes.has(m.filePath)) {
-      reachable = true;
-      break;
-    }
-  }
-  if (!reachable) return false;
-
   const cache = cacheFor(context);
-
-  // Fast path: if `ref.filePath` itself does not `#define`/`#undef` this macro,
-  // no transitively included header `#undef`s it, and at least one transitively
-  // included header defines it unconditionally (not self-wrapping) before
-  // `ref.line` (via top-of-file includes), it is definitely visible — skip
-  // walking the full preprocessor timeline of all 500+ headers.
-  const rootSummary = summarize(ref.filePath, context, cache);
-  if (
-    !rootSummary.touchedMacros.has(ref.referenceName) &&
-    rootSummary.firstIncludeLine < ref.line
-  ) {
-    let unconditionallyDefined = false;
+  const fastKey = `${ref.filePath}\0${ref.referenceName}`;
+  const cachedFast = cache.fileMacroFast.get(fastKey);
+  if (cachedFast !== undefined) {
+    if (cachedFast === -2) return false;
+    if (cachedFast >= 0 && ref.line > cachedFast) return true;
+  } else {
+    const sameName = context.getNodesByName(ref.referenceName);
+    const fnMacros = sameName.filter(isFunctionLikeMacroNode);
+    if (fnMacros.length === 0) {
+      cache.fileMacroFast.set(fastKey, -2);
+      return false;
+    }
+    if (!sameName.some((n) => !isCppMacroNode(n))) {
+      cache.fileMacroFast.set(fastKey, 0);
+      return true;
+    }
+    // Fast skip: if none of the files declaring this function-like macro are
+    // `ref.filePath` itself or transitively `#include`d by `ref.filePath`, the
+    // macro cannot be visible here — skip the expensive preprocessor TU walk.
+    const callerIncludes = cppTransitiveIncludes(ref.filePath, context);
+    let reachable = false;
     for (const m of fnMacros) {
-      if (m.filePath === ref.filePath) continue;
-      if (!callerIncludes.has(m.filePath)) continue;
-      if (summarize(m.filePath, context, cache).unconditionalFnMacros.has(ref.referenceName)) {
-        unconditionallyDefined = true;
+      if (m.filePath === ref.filePath || callerIncludes.has(m.filePath)) {
+        reachable = true;
         break;
       }
     }
-    if (
-      unconditionallyDefined &&
-      !transitiveUndefsOf(ref.filePath, context, cache).has(ref.referenceName)
-    ) {
-      return true;
+    if (!reachable) {
+      cache.fileMacroFast.set(fastKey, -2);
+      return false;
+    }
+
+    // Fast path: if `ref.filePath` itself does not `#define`/`#undef` this macro,
+    // no transitively included header `#undef`s it, and at least one transitively
+    // included header defines it unconditionally (not self-wrapping) before
+    // `ref.line` (via top-of-file includes), it is definitely visible — skip
+    // walking the full preprocessor timeline of all 500+ headers.
+    const rootSummary = summarize(ref.filePath, context, cache);
+    if (!rootSummary.touchedMacros.has(ref.referenceName)) {
+      let unconditionallyDefined = false;
+      for (const m of fnMacros) {
+        if (m.filePath === ref.filePath) continue;
+        if (!callerIncludes.has(m.filePath)) continue;
+        if (summarize(m.filePath, context, cache).unconditionalFnMacros.has(ref.referenceName)) {
+          unconditionallyDefined = true;
+          break;
+        }
+      }
+      if (
+        unconditionallyDefined &&
+        !transitiveUndefsOf(ref.filePath, context, cache).has(ref.referenceName)
+      ) {
+        const threshold = Number.isFinite(rootSummary.firstIncludeLine)
+          ? rootSummary.firstIncludeLine
+          : -1;
+        cache.fileMacroFast.set(fastKey, threshold);
+        if (threshold >= 0 && ref.line > threshold) {
+          return true;
+        }
+      } else {
+        cache.fileMacroFast.set(fastKey, -1);
+      }
+    } else {
+      cache.fileMacroFast.set(fastKey, -1);
     }
   }
 
@@ -171,6 +200,7 @@ function cacheFor(context: ResolutionContext): Cache {
       indexedFiles: null,
       byBasename: null,
       transitiveUndefs: new LRUCache<string, ReadonlySet<string>>(16_384),
+      fileMacroFast: new LRUCache<string, number>(65_536),
       roots: new Map(),
     };
     memo.set(context, cache);

@@ -55,11 +55,14 @@ export interface ResolutionResult {
   resolved: ResolvedRef[];
   /** References that couldn't be resolved */
   unresolved: UnresolvedRef[];
+  /** Intentionally pruned references (e.g. macro expansions / built-ins) to delete without creating edges */
+  discarded?: UnresolvedRef[];
   /** Statistics */
   stats: {
     total: number;
     resolved: number;
     unresolved: number;
+    discarded?: number;
     byMethod: Record<string, number>;
   };
   /** Non-file diagnostics from resolution/synthesis that callers must surface. */

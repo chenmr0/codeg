@@ -19,6 +19,8 @@ import { languageScopeWorkerEnv } from '../extraction/language-scope';
 export interface ResolverAdmissionResult {
   resolved: ResolvedRef[];
   unresolved: UnresolvedRef[];
+  discardedRowIds: number[];
+  discardedLegacy?: UnresolvedRef[];
   deferredChain: UnresolvedRef[];
   byMethod: Record<string, number>;
 }
@@ -302,12 +304,20 @@ export class ResolverPool {
     const combined: ResolverAdmissionResult = {
       resolved: [],
       unresolved: [],
+      discardedRowIds: [],
+      discardedLegacy: [],
       deferredChain: [],
       byMethod: {},
     };
     for (const result of settled) {
       combined.resolved.push(...result.resolved);
       combined.unresolved.push(...result.unresolved);
+      if (result.discardedRowIds?.length) {
+        combined.discardedRowIds.push(...result.discardedRowIds);
+      }
+      if (result.discardedLegacy?.length) {
+        combined.discardedLegacy!.push(...result.discardedLegacy);
+      }
       combined.deferredChain.push(...result.deferredChain);
       for (const [method, count] of Object.entries(result.byMethod)) {
         combined.byMethod[method] = (combined.byMethod[method] || 0) + count;

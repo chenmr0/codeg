@@ -3400,6 +3400,33 @@ WHERE e.kind = 'imports'
     return out;
   }
 
+  /**
+   * C/C++ macro names that do NOT collide with any C/C++/ObjC callable or
+   * constructible symbol (`function`, `method`, `class`, `struct`, `union`,
+   * `type_alias`). Bare C/C++ `calls` refs to these names can be discarded in
+   * O(1) without querying SQLite or walking preprocessor timelines.
+   */
+  getCppPureMacroNames(): Set<string> {
+    const out = new Set<string>();
+    const rows = this.db
+      .prepare(
+        `SELECT m.name FROM (
+           SELECT DISTINCT name FROM nodes WHERE kind = 'macro' AND language IN ('c', 'cpp')
+           UNION
+           SELECT DISTINCT name FROM nodes WHERE kind = 'constant' AND language IN ('c', 'cpp') AND signature LIKE '%define%'
+         ) m
+         WHERE NOT EXISTS (
+           SELECT 1 FROM nodes n
+           WHERE n.name = m.name
+             AND n.language IN ('c', 'cpp', 'objc')
+             AND n.kind IN ('function', 'method', 'class', 'struct', 'union', 'type_alias')
+         )`
+      )
+      .all() as Array<{ name: string }>;
+    for (const row of rows) out.add(row.name);
+    return out;
+  }
+
   /** Tuple-key fallback for references constructed outside the database. */
   markReferencesFailed(
     refs: Array<{ fromNodeId: string; referenceName: string; referenceKind: string }>

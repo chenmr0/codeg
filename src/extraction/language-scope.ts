@@ -1,5 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Language } from '../types';
+import {
+  getCppBodyValueRefMode,
+  getSymbolScopeKey,
+  isCallTargetGateEnabled,
+  isPruneMacroCallsEnabled,
+} from './symbol-scope';
 
 export type LanguageScope = 'default' | 'all';
 
@@ -28,7 +34,14 @@ export function withLanguageScope<T>(callback: () => T): T {
 
 /** AsyncLocalStorage does not cross worker boundaries; propagate the snapshot. */
 export function languageScopeWorkerEnv(): NodeJS.ProcessEnv {
-  return { ...process.env, CODEGRAPH_ALL_LANGUAGES: getLanguageScope() === 'all' ? '1' : '0' };
+  return {
+    ...process.env,
+    CODEGRAPH_ALL_LANGUAGES: getLanguageScope() === 'all' ? '1' : '0',
+    CODEGRAPH_INDEX_OPTIONAL_SYMBOLS: getSymbolScopeKey(),
+    CODEGRAPH_PRUNE_MACRO_CALLS: isPruneMacroCallsEnabled() ? '1' : '0',
+    CODEGRAPH_CALL_TARGET_GATE: isCallTargetGateEnabled() ? '1' : '0',
+    CODEGRAPH_CPP_BODY_VALUE_REFS: getCppBodyValueRefMode(),
+  };
 }
 
 /** Long-lived event sources must start operations outside a prior snapshot. */
