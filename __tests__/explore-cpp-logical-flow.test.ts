@@ -164,4 +164,63 @@ describe('proven C/C++ prototype identities in named Flow', () => {
     expect(unchanged.chains.some(c=>c.steps[0]?.node.id==='start' && c.steps.some(s=>s.node.id==='end1'))).toBe(false);
     expect(cppLogicalCallTarget(graph)(nodes[1]!)).toBe(nodes[1]);
   });
+
+  it('keeps 2 concrete C/C++ implementations specific when header prototypes double raw hits to 4+, while staying closed on unrelated declaration-only owners', () => {
+    const mk = (
+      id: string,
+      name: string,
+      qualifiedName: string,
+      isDeclaration: boolean,
+      language: 'c' | 'cpp' = 'cpp',
+    ): Node => ({
+      id,
+      name,
+      qualifiedName,
+      kind: language === 'cpp' ? 'method' : 'function',
+      language,
+      filePath: isDeclaration ? `${id}.h` : `${id}.cpp`,
+      startLine: 1,
+      endLine: 4,
+      signature: `int ${name}()`,
+      isDeclaration,
+    } as Node);
+
+    // 2 concrete methods (Parser::readData, Reader::readData) + 2 prototypes = 4 raw nodes (> 3)
+    const nodes: Node[] = [
+      mk('entry', 'parseEvent', 'parseEvent', false, 'cpp'),
+      mk('mid', 'parseField', 'Parser::parseField', false, 'cpp'),
+      mk('p_decl', 'readData', 'Parser::readData', true, 'cpp'),
+      mk('p_def', 'readData', 'Parser::readData', false, 'cpp'),
+      mk('r_decl', 'readData', 'Reader::readData', true, 'cpp'),
+      mk('r_def', 'readData', 'Reader::readData', false, 'cpp'),
+    ];
+    const edges: Edge[] = [
+      { source: 'entry', target: 'mid', kind: 'calls', line: 2 },
+      { source: 'mid', target: 'p_def', kind: 'calls', line: 3 },
+      { source: 'r_def', target: 'r_decl', kind: 'defines', provenance: 'heuristic', metadata: { synthesizedBy: 'cpp-decl-def' } },
+      // Deliberately omit cpp-decl-def on p_decl to mirror real header/cpp signature drift (e.g. `static` mismatch)
+    ];
+    const makeGraph = (ns: Node[]): ExploreGraph =>
+      ({
+        getNode: (id: string) => ns.find((n) => n.id === id),
+        getNodesByName: (name: string) => ns.filter((n) => n.name === name),
+        generatedFilePredicate: () => () => false,
+        getIncomingEdges: (id: string) => edges.filter((e) => e.target === id),
+        getOutgoingEdges: (id: string) => edges.filter((e) => e.source === id),
+        getCallees: (id: string) =>
+          edges
+            .filter((e) => e.source === id && e.kind === 'calls')
+            .map((edge) => ({ edge, node: ns.find((n) => n.id === edge.target)! })),
+      }) as unknown as ExploreGraph;
+
+    // 1. 2 concrete + 2 matching prototypes -> rescued as specific, concrete defs sorted first, 3-node Flow found!
+    const flow = resolveNamedSymbolFlow(makeGraph(nodes), 'parseEvent parseField readData');
+    expect(flow.tokenNodes.get('readData')?.slice(0, 2)).toEqual(['p_def', 'r_def']);
+    expect(flow.chains[0]?.steps.map((s) => s.node.id)).toEqual(['entry', 'mid', 'p_def']);
+
+    // 2. Adding an unrelated declaration-only owner pushes logical family to 3 (> 2) -> fails closed without co-naming!
+    const withUnrelatedDecl = [...nodes, mk('x_decl', 'readData', 'Unrelated::readData', true, 'cpp')];
+    const closed = resolveNamedSymbolFlow(makeGraph(withUnrelatedDecl), 'parseEvent parseField readData');
+    expect(closed.tokenNodes.get('readData')).toEqual([]);
+  });
 });

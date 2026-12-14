@@ -317,7 +317,29 @@ export function resolveNamedTokens(
     const cands = hits.filter((n) => FLOW_CALLABLE_KINDS.has(n.kind));
     out.tokenFamily.set(t, cands);
     // A qualified or otherwise-specific name (<=3 hits) keeps all of them.
-    const specific = cands.length <= 3;
+    // C/C++ indexes header prototypes (`isDeclaration: true`) alongside `.c`/`.cpp`
+    // definitions, doubling 2 real implementations into 4 raw rows and tripping
+    // the raw `<= 3` guard. When `cands.length > 3` solely because prototypes
+    // shadow <=2 concrete definitions (and no unrelated declaration-only owners
+    // push the logical family past 2), keep the symbol as specific without
+    // weakening the >=3-overload owner guard.
+    let cppDeclShadowedSpecific = false;
+    if (cands.length > 3 && cands.some((n) => (n.language === 'c' || n.language === 'cpp') && n.isDeclaration)) {
+      const concreteDefs = cands.filter((n) => !n.isDeclaration);
+      if (concreteDefs.length > 0 && concreteDefs.length <= 2) {
+        const concreteQNames = new Set(concreteDefs.map((n) => n.qualifiedName || n.name));
+        let unmatchedDecls = 0;
+        for (const n of cands) {
+          if (!n.isDeclaration) continue;
+          const folded = logicalTarget(n);
+          if (folded.id === n.id && !concreteQNames.has(n.qualifiedName || n.name)) {
+            unmatchedDecls++;
+          }
+        }
+        cppDeclShadowedSpecific = concreteDefs.length + unmatchedDecls <= 2;
+      }
+    }
+    const specific = cands.length <= 3 || cppDeclShadowedSpecific;
     // In directed mode every candidate is kept and the search decides: the pair
     // of overloads that actually connects IS the disambiguation, and co-naming
     // has nothing to work with when the whole query is two words.
@@ -330,12 +352,18 @@ export function resolveNamedTokens(
             return !!container && segPool.has(container);
           });
     // Identity is a traversal view, not permission to admit more namesakes.
-    // Preserve raw-family ambiguity/co-naming first: collapsing two owners'
-    // decl/def pairs from four hits to two must not bypass the owner guard.
+    // Preserve raw-family ambiguity/co-naming first: collapsing 3+ real overload
+    // pairs must not bypass the owner guard.
     const logicalPicks = [...new Map(pick.map(node => {
       const target = logicalTarget(node);
       return [target.id, target] as const;
     })).values()];
+    // When rescued by C/C++ decl/def deduplication, place concrete definitions
+    // before uncollapsed prototypes so MAX_CANDIDATES_PER_TOKEN / MAX_SEEDS
+    // never evict the real bodies in favor of repeated header declarations.
+    if (cppDeclShadowedSpecific) {
+      logicalPicks.sort((a, b) => (a.isDeclaration ? 1 : 0) - (b.isDeclaration ? 1 : 0));
+    }
     const kept = directed
       ? rankForDirected(logicalPicks).slice(0, MAX_CANDIDATES_DIRECTED)
       : logicalPicks.slice(0, MAX_CANDIDATES_PER_TOKEN);
