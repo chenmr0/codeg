@@ -137,9 +137,23 @@ export const CPP_LEAF_CONTAINS_TARGET_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Batch 2.1: Skip persisting C/C++ leaf `contains` edges (for `import`,
- * `macro`, `field`, `enum_member`, `constant`, `variable`, `type_alias`) into
- * SQLite while keeping in-memory `extractFromSource()` untouched.
+ * C/C++ container source kinds whose outgoing `contains` edges are redundant
+ * with `nodes.file_path` (`idx_nodes_file_path`) and `nodes.qualified_name` /
+ * line ranges. Keeping only `class`/`struct`/`interface`/`union` containment
+ * (methods & nested types) eliminates `file -> X` and `namespace -> X` edge
+ * bloat while preserving `cppOverrideEdges`, `getClassesContainingMethod`,
+ * and `getImpactRadius`.
+ */
+export const CPP_REDUNDANT_CONTAINS_SOURCE_KINDS: ReadonlySet<string> = new Set([
+  'file',
+  'namespace',
+]);
+
+/**
+ * Batch 2.1 + 3.2: Skip persisting C/C++ redundant `contains` edges (targets in
+ * `import`/`macro`/`field`/`enum_member`/`constant`/`variable`/`type_alias`,
+ * plus `file -> *` and `namespace -> *` sources) into SQLite while keeping
+ * in-memory `extractFromSource()` and `class/struct -> method` intact.
  *
  * Enabled by default; disable with `CODEGRAPH_PRUNE_LEAF_CONTAINS=0|false|off|none`.
  */
@@ -154,9 +168,44 @@ export function isPruneLeafContainsEnabled(
 }
 
 /**
+ * Batch 3.3: Skip persisting C/C++ `kind = 'import'` pseudo-nodes into SQLite
+ * (file-to-file `#include` dependencies are represented by `imports` edges and
+ * pending `unresolved_refs`, avoiding ~7% node/FTS/vocab bloat). In-memory
+ * `extractFromSource()` remains untouched.
+ *
+ * Enabled by default; disable with `CODEGRAPH_PRUNE_IMPORT_NODES=0|false|off|none`.
+ */
+export function isPruneImportNodesEnabled(
+  raw: string | undefined = process.env.CODEGRAPH_PRUNE_IMPORT_NODES,
+): boolean {
+  const normalized = raw?.trim().toLowerCase() ?? '';
+  if (normalized === '0' || normalized === 'false' || normalized === 'off' || normalized === 'none') {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Filter extracted nodes for persistence: when `CODEGRAPH_PRUNE_IMPORT_NODES`
+ * is enabled, omit C/C++ `kind = 'import'` pseudo-nodes (`#include` edges still
+ * attach directly to the enclosing `file` node).
+ */
+export function filterPersistedExtractionNodes(
+  language: Language,
+  nodes: readonly Node[],
+): Node[] {
+  if (nodes.length === 0) return [];
+  if ((language === 'c' || language === 'cpp') && isPruneImportNodesEnabled()) {
+    return nodes.filter((n) => n.kind !== 'import');
+  }
+  return nodes as Node[];
+}
+
+/**
  * Filter extracted edges for persistence: keep only edges whose endpoints
  * exist in `nodes`, and when `CODEGRAPH_PRUNE_LEAF_CONTAINS` is enabled, omit
- * C/C++ `contains` edges pointing at leaf/non-structural node kinds.
+ * C/C++ `contains` edges pointing at leaf/non-structural node kinds or coming
+ * from `file`/`namespace` containers (derivable via `idx_nodes_file_path`).
  */
 export function filterPersistedExtractionEdges(
   language: Language,
@@ -174,10 +223,15 @@ export function filterPersistedExtractionEdges(
   for (const n of nodes) kindById.set(n.id, n.kind);
   const out: Edge[] = [];
   for (const edge of edges) {
-    if (!kindById.has(edge.source)) continue;
+    const sourceKind = kindById.get(edge.source);
+    if (sourceKind === undefined) continue;
     const targetKind = kindById.get(edge.target);
     if (targetKind === undefined) continue;
-    if (edge.kind === 'contains' && CPP_LEAF_CONTAINS_TARGET_KINDS.has(targetKind)) {
+    if (
+      edge.kind === 'contains' &&
+      (CPP_LEAF_CONTAINS_TARGET_KINDS.has(targetKind) ||
+        CPP_REDUNDANT_CONTAINS_SOURCE_KINDS.has(sourceKind))
+    ) {
       continue;
     }
     out.push(edge);
@@ -255,6 +309,7 @@ export function getPruningScopeKey(): string {
     `;cg=${isCallTargetGateEnabled() ? '1' : '0'}` +
     `;bvr=${getCppBodyValueRefMode()}` +
     `;lc=${isPruneLeafContainsEnabled() ? '1' : '0'}` +
+    `;pi=${isPruneImportNodesEnabled() ? '1' : '0'}` +
     `;de=${isDedupEdgesEnabled() ? '1' : '0'}` +
     `;rg=${isRefTargetGateEnabled() ? '1' : '0'}` +
     `;ta=${getCppTemplateArgsMode()}`

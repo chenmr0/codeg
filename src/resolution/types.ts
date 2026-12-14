@@ -118,6 +118,17 @@ export interface ResolutionContext {
     startLine: number;
     startColumn: number;
   }>;
+  /** Already-resolved C/C++ file-to-file `#include` edges. */
+  getCppIncludeEdges?(): Array<{ source: string; target: string }>;
+  /** Pending C/C++ `#include` directives from `unresolved_refs`. */
+  iterateCppUnresolvedIncludes?(): IterableIterator<{
+    id: string;
+    name: string;
+    filePath: string;
+    language: Language;
+    startLine: number;
+    startColumn: number;
+  }>;
   /** Resolve an import / #include reference to its target file node */
   resolveImport?(ref: UnresolvedRef): ResolvedRef | null;
   /** Check if a file exists */

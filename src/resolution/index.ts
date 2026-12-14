@@ -712,6 +712,14 @@ export class ReferenceResolver {
       iterateNodesByKind: (kind: Node['kind']) => this.queries.iterateNodesByKind(kind),
       getCppIncludeNodes: () => this.queries.getCppIncludeNodes(),
       iterateCppIncludeNodes: () => this.queries.iterateCppIncludeNodes(),
+      getCppIncludeEdges: () =>
+        typeof this.queries.getCppIncludeEdges === 'function'
+          ? this.queries.getCppIncludeEdges()
+          : [],
+      iterateCppUnresolvedIncludes: () =>
+        typeof this.queries.iterateCppUnresolvedIncludes === 'function'
+          ? this.queries.iterateCppUnresolvedIncludes()
+          : [][Symbol.iterator](),
 
       resolveImport: (ref: UnresolvedRef) =>
         resolveViaImport(ref, this.context) ??

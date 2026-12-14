@@ -9,7 +9,7 @@ import { SqliteDatabase } from './sqlite-adapter';
 /**
  * Current schema version
  */
-export const CURRENT_SCHEMA_VERSION = 11;
+export const CURRENT_SCHEMA_VERSION = 12;
 
 /**
  * Migration definition
@@ -170,6 +170,25 @@ const migrations: Migration[] = [
         db.exec('ALTER TABLE files ADD COLUMN generated INTEGER DEFAULT NULL');
       }
       db.exec('CREATE INDEX IF NOT EXISTS idx_files_generated ON files(path) WHERE generated = 1');
+    },
+  },
+  {
+    version: 12,
+    description:
+      'Fold idx_edges_source_kind into idx_edges_identity(source, kind, target, ...), make idx_edges_provenance partial, and add covering partial index for pending includes',
+    up: (db) => {
+      db.exec(`
+        DROP INDEX IF EXISTS idx_edges_source_kind;
+        DROP INDEX IF EXISTS idx_edges_identity;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_identity
+          ON edges(source, kind, target, IFNULL(line, -1), IFNULL(col, -1));
+        DROP INDEX IF EXISTS idx_edges_provenance;
+        CREATE INDEX IF NOT EXISTS idx_edges_provenance
+          ON edges(provenance) WHERE provenance IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_unresolved_pending_imports
+          ON unresolved_refs(status, reference_kind, language, from_node_id, reference_name, file_path, line, col)
+          WHERE status = 'pending' AND reference_kind = 'imports';
+      `);
     },
   },
 ];

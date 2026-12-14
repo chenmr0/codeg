@@ -51,7 +51,10 @@ import {
   hasDeclarationMacroRecoverySkipped,
   replaceWithDeclarationMacroRecoverySkipped,
 } from './diagnostics';
-import { filterPersistedExtractionEdges } from './symbol-scope';
+import {
+  filterPersistedExtractionEdges,
+  filterPersistedExtractionNodes,
+} from './symbol-scope';
 import { ReconcileDiagnostics, type ScanDiagnostics } from './sync-diagnostics';
 import { StoreDiagnostics, measureStore } from './store-diagnostics';
 import { filterGitPaths } from './git-paths';
@@ -2773,8 +2776,9 @@ export class ExtractionOrchestrator {
       this.syncRetryState?.beforeStore(filePath, contentHash, content, language, result, existingFile));
 
     // Missing required fields must keep the original filtered-insertion path.
-    const validNodes = result.nodes.filter((n) => n.id && n.kind && n.name && n.filePath && n.language);
-    const retained = !!existingFile && validNodes.length === result.nodes.length &&
+    const rawValidNodes = result.nodes.filter((n) => n.id && n.kind && n.name && n.filePath && n.language);
+    const validNodes = filterPersistedExtractionNodes(language, rawValidNodes);
+    const retained = !!existingFile && rawValidNodes.length === result.nodes.length &&
       measureStore(detail, 'retainMs', () => this.tryRetainFileNodes(filePath, language, validNodes));
     if (retained && detail) detail.retainedFiles++;
 
@@ -2839,7 +2843,7 @@ export class ExtractionOrchestrator {
       size: stats.size,
       modifiedAt: stats.mtimeMs,
       indexedAt: Date.now(),
-      nodeCount: result.nodes.length,
+      nodeCount: validNodes.length,
       errors: result.errors.length > 0 ? result.errors : undefined,
       generated: detectGeneratedFile(filePath, content),
     };

@@ -293,6 +293,7 @@ export class DatabaseConnection {
     'idx_nodes_lower_name',
     'idx_unresolved_from_node',
     'idx_unresolved_status',
+    'idx_unresolved_pending_imports',
     'idx_files_language',
     'idx_files_modified_at',
   ] as const;
@@ -309,7 +310,6 @@ export class DatabaseConnection {
     'idx_unresolved_from_name',
     'idx_unresolved_failed_tail',
     'idx_edges_kind',
-    'idx_edges_source_kind',
     'idx_edges_target_kind',
     'idx_edges_provenance',
   ] as const;
@@ -349,7 +349,6 @@ export class DatabaseConnection {
    */
   private static readonly BULK_RESOLUTION_EDGE_INDEX_NAMES = [
     'idx_edges_kind',
-    'idx_edges_source_kind',
     'idx_edges_target_kind',
     'idx_edges_provenance',
   ] as const;

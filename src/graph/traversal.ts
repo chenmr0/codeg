@@ -697,6 +697,19 @@ export class GraphTraverser {
       }
     }
 
+    // When `file -> X` contains edges are pruned (C/C++), derive the enclosing
+    // file node via `idx_nodes_file_path` so ancestor chains and `getContext()`
+    // file-import lookup remain lossless.
+    const topNode = ancestors.length > 0 ? ancestors[ancestors.length - 1] : this.queries.getNodeById(nodeId);
+    if (topNode && topNode.kind !== 'file' && topNode.filePath) {
+      const fileNode = this.queries
+        .getNodesByFile(topNode.filePath)
+        .find((n) => n.kind === 'file');
+      if (fileNode && !visited.has(fileNode.id)) {
+        ancestors.push(fileNode);
+      }
+    }
+
     return ancestors;
   }
 
@@ -708,7 +721,28 @@ export class GraphTraverser {
    */
   getChildren(nodeId: string): Node[] {
     const containsEdges = this.queries.getOutgoingEdges(nodeId, ['contains']);
-    if (containsEdges.length === 0) return [];
+    if (containsEdges.length === 0) {
+      // Fallback when `file -> X` or `namespace -> X` contains edges are omitted:
+      // derive contained symbols via `idx_nodes_file_path`.
+      const node = this.queries.getNodeById(nodeId);
+      if (node?.kind === 'file') {
+        return this.queries
+          .getNodesByFile(node.filePath)
+          .filter((n) => n.id !== node.id && n.kind !== 'file');
+      }
+      if (node?.kind === 'namespace') {
+        return this.queries
+          .getNodesByFile(node.filePath)
+          .filter(
+            (n) =>
+              n.id !== node.id &&
+              n.kind !== 'file' &&
+              n.startLine >= node.startLine &&
+              n.endLine <= node.endLine
+          );
+      }
+      return [];
+    }
 
     // Batch-fetch (was N+1).
     const childNodes = this.queries.getNodesByIds(containsEdges.map((e) => e.target));

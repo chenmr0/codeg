@@ -282,7 +282,7 @@ export class GraphQueryManager {
 
     const callEdges = outgoingEdges.filter((e) => e.kind === 'calls');
     const callerEdges = incomingEdges.filter((e) => e.kind === 'calls');
-    const containsEdges = outgoingEdges.filter((e) => e.kind === 'contains');
+    const children = this.traverser.getChildren(nodeId);
 
     const ancestors = this.traverser.getAncestors(nodeId);
 
@@ -291,7 +291,7 @@ export class GraphQueryManager {
       outgoingEdgeCount: outgoingEdges.length,
       callCount: callEdges.length,
       callerCount: callerEdges.length,
-      childCount: containsEdges.length,
+      childCount: children.length,
       depth: ancestors.length,
     };
   }

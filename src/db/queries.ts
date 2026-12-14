@@ -1267,6 +1267,40 @@ export class QueryBuilder {
   }
 
   /**
+   * Stream pending C/C++ `#include` rows from `unresolved_refs` so include-graph
+   * visibility works without persisting `kind = 'import'` pseudo-nodes.
+   */
+  *iterateCppUnresolvedIncludes(): IterableIterator<{
+    id: string;
+    name: string;
+    filePath: string;
+    language: Language;
+    startLine: number;
+    startColumn: number;
+  }> {
+    const stmt = this.db.prepare(
+      "SELECT from_node_id AS id, reference_name AS name, file_path, language, line AS start_line, col AS start_column FROM unresolved_refs WHERE status = 'pending' AND reference_kind = 'imports' AND language IN ('c', 'cpp')"
+    );
+    for (const r of stmt.iterate() as IterableIterator<{
+      id: string;
+      name: string;
+      file_path: string;
+      language: Language;
+      start_line: number;
+      start_column: number;
+    }>) {
+      yield {
+        id: r.id,
+        name: r.name,
+        filePath: r.file_path,
+        language: r.language,
+        startLine: r.start_line,
+        startColumn: r.start_column,
+      };
+    }
+  }
+
+  /**
    * Stream every node of a kind one at a time (lazy) instead of materializing
    * them all like {@link getNodesByKind}. For unbounded kinds (`function`,
    * `method`) on a symbol-dense project the full array is gigabytes; the

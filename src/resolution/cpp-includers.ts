@@ -305,6 +305,37 @@ function ensureIncludeGraph(context: ResolutionContext, memo: Memo): {
   }
   const directIncluded = new Map<string, string[]>();
   const targetsByDirStem = new Map<string, string[]>();
+  const addLink = (includer: string, target: string, specName?: string): void => {
+    const dirStemKey = `${dirOf(target)}\0${stemOf(fileName(specName ?? target))}`;
+    let besideList = targetsByDirStem.get(dirStemKey);
+    if (!besideList) targetsByDirStem.set(dirStemKey, (besideList = [target]));
+    else if (!besideList.includes(target)) besideList.push(target);
+
+    if (target === includer) return;
+    let fwd = directIncluded.get(includer);
+    if (!fwd) directIncluded.set(includer, [target]);
+    else if (!fwd.includes(target)) fwd.push(target);
+  };
+
+  // 1. Already-resolved file->file `imports` edges (zero re-resolution overhead)
+  if (context.getCppIncludeEdges) {
+    for (const edge of context.getCppIncludeEdges()) {
+      if (edge.source && edge.target) addLink(edge.source, edge.target);
+    }
+  }
+
+  // 2. Pending C/C++ `#include` rows in `unresolved_refs` (present during indexAll/sync
+  //    before `imports` edges are created, without needing persisted `import` pseudo-nodes)
+  if (context.iterateCppUnresolvedIncludes) {
+    for (const n of context.iterateCppUnresolvedIncludes()) {
+      if (!isCFamily(n.language)) continue;
+      const inc = toInclude(n);
+      const target = includedFile(inc, context, memo);
+      if (target) addLink(inc.file, target, inc.spec);
+    }
+  }
+
+  // 3. Legacy / opt-out (`CODEGRAPH_PRUNE_IMPORT_NODES=0`) / mock `import` nodes
   const nodes =
     context.iterateCppIncludeNodes?.() ??
     context.getCppIncludeNodes?.() ??
@@ -314,16 +345,7 @@ function ensureIncludeGraph(context: ResolutionContext, memo: Memo): {
     if (!isCFamily(n.language)) continue;
     const inc = toInclude(n);
     const target = includedFile(inc, context, memo);
-    if (!target) continue;
-    const dirStemKey = `${dirOf(target)}\0${stemOf(fileName(inc.spec))}`;
-    let besideList = targetsByDirStem.get(dirStemKey);
-    if (!besideList) targetsByDirStem.set(dirStemKey, (besideList = [target]));
-    else if (!besideList.includes(target)) besideList.push(target);
-
-    if (target === inc.file) continue;
-    let fwd = directIncluded.get(inc.file);
-    if (!fwd) directIncluded.set(inc.file, [target]);
-    else if (!fwd.includes(target)) fwd.push(target);
+    if (target) addLink(inc.file, target, inc.spec);
   }
   memo.directIncluded = directIncluded;
   memo.targetsByDirStem = targetsByDirStem;

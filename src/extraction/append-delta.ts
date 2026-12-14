@@ -4,7 +4,10 @@ import type { ExtractionResult, FileRecord, Language, Node, UnresolvedReference 
 import { getParser, maskCStyleCommentsAndLiterals } from './grammars';
 import type { SyncRetryState } from './sync-retry-state';
 import { extractImportMappings } from '../resolution/import-resolver';
-import { filterPersistedExtractionEdges } from './symbol-scope';
+import {
+  filterPersistedExtractionEdges,
+  filterPersistedExtractionNodes,
+} from './symbol-scope';
 
 export const APPEND_DELTA_JOURNAL = 'sync-append-delta:pending:';
 const JOURNAL = APPEND_DELTA_JOURNAL;
@@ -138,15 +141,17 @@ export class AppendDeltaState {
     if (!this.safe) return false;
     const existing = this.queries.getFileByPath(filePath);
     const previous = existing ? this.queries.getNodesByFile(filePath) : [];
-    const plan = planAppendDelta(content, language, existing, previous, result);
+    const persistedNodes = filterPersistedExtractionNodes(language, result.nodes);
+    const persistedResult = persistedNodes === result.nodes ? result : { ...result, nodes: persistedNodes };
+    const plan = planAppendDelta(content, language, existing, previous, persistedResult);
     if (!plan) {
       this.counts.fallbackFile ||= filePath;
       // A pure append can expose old parser-recovery differences. Rebuild that
       // file and invalidate its candidate names; other exact bare references
       // may still be retained if their entire candidate set is proven stable.
       if (appendedDefinitions(content, language, existing) === null || result.errors.length ||
-          result.nodes.some(n => n.filePath !== filePath)) this.invalidate();
-      for (const node of [...previous, ...result.nodes]) this.dirtyNames.add(node.name.toLowerCase());
+          persistedNodes.some(n => n.filePath !== filePath)) this.invalidate();
+      for (const node of [...previous, ...persistedNodes]) this.dirtyNames.add(node.name.toLowerCase());
       return false;
     }
     for (const node of [plan.fileNode, ...plan.added]) this.dirtyNames.add(node.name.toLowerCase());
@@ -180,12 +185,12 @@ export class AppendDeltaState {
     // The owning sync's existing journal remains responsible for resolution
     // and historical retries; the delta marker is committed with graph writes.
     this.retry.beforeStore(filePath, contentHash, content, language, result, existing);
-    const ids = new Set(result.nodes.map(n => n.id));
+    const ids = new Set(persistedNodes.map(n => n.id));
     this.queries.storeAppendDelta({
       file: { path: filePath, contentHash, language, size: stats.size, modifiedAt: stats.mtimeMs,
-        indexedAt: Date.now(), nodeCount: result.nodes.length },
+        indexedAt: Date.now(), nodeCount: persistedNodes.length },
       fileNode: plan.fileNode, added: plan.added,
-      edges: filterPersistedExtractionEdges(language, result.nodes, result.edges),
+      edges: filterPersistedExtractionEdges(language, persistedNodes, result.edges),
       refs: refs.filter(ref => ids.has(ref.fromNodeId) && !kept.has(refKey(ref))),
       retainedEdgeIds: [...kept.values()], journalKey: JOURNAL + filePath,
     });

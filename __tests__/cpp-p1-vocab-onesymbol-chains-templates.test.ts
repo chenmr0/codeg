@@ -383,18 +383,18 @@ public:
     const rawCg = CodeGraph.openPortableRaw(root, dbFile, false);
     try {
       const rawDb = rawCg.getExploreQueryConnection();
-      rawDb.exec('UPDATE schema_versions SET version = 10 WHERE version = 11');
+      rawDb.exec('UPDATE schema_versions SET version = 10 WHERE version >= 11');
       rawDb.exec('UPDATE files SET generated = NULL');
       rawDb.exec("DELETE FROM project_metadata WHERE key LIKE 'explore:%'");
     } finally {
       rawCg.close();
     }
 
-    // Writable CodeGraph.open() must auto-migrate the portable DB to v11 instead of failing openReadOnly.
+    // Writable CodeGraph.open() must auto-migrate the portable DB to the current schema version instead of failing openReadOnly.
     cg = await CodeGraph.open(root);
     const upgradedDb = cg.getExploreQueryConnection();
     const ver = upgradedDb.prepare('SELECT MAX(version) AS v FROM schema_versions').get() as { v: number };
-    expect(ver.v).toBe(11);
+    expect(ver.v).toBe(12);
 
     // Substring search + fuzzy search on the same QueryBuilder share a single getAllNodeNames() scan.
     const { QueryBuilder } = await import('../src/upstream-explore/db/queries');

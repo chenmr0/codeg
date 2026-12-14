@@ -8,7 +8,10 @@
 
 import { Worker } from 'worker_threads';
 import { estimateExtractionBytes } from './extraction-size';
-import { filterPersistedExtractionEdges } from './symbol-scope';
+import {
+  filterPersistedExtractionEdges,
+  filterPersistedExtractionNodes,
+} from './symbol-scope';
 import type { StoreDiagnosticsSnapshot } from './store-diagnostics';
 import type {
   Edge,
@@ -52,9 +55,12 @@ export function finalizeStoreBundle(
   language: Language,
   file: FileRecord
 ): StoreBundle {
-  const validNodes = result.nodes.filter(
-    (node) =>
-      node.id && node.kind && node.name && node.filePath && node.language
+  const validNodes = filterPersistedExtractionNodes(
+    language,
+    result.nodes.filter(
+      (node) =>
+        node.id && node.kind && node.name && node.filePath && node.language
+    ),
   );
   // INSERT OR REPLACE keeps the last valid value and moves that row to the
   // end. Preserve both semantics without replacing same-file IDs: with bulk
@@ -71,7 +77,7 @@ export function finalizeStoreBundle(
       filePath: ref.filePath ?? filePath,
       language: ref.language ?? language,
     }));
-  return { nodes, edges, refs, file };
+  return { nodes, edges, refs, file: { ...file, nodeCount: nodes.length } };
 }
 
 export class StoreWriter {

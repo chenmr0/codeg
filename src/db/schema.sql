@@ -128,19 +128,17 @@ CREATE TRIGGER IF NOT EXISTS nodes_au AFTER UPDATE ON nodes BEGIN
 END;
 
 -- Edge indexes.
--- idx_edges_source / idx_edges_target are intentionally omitted —
--- the (source, kind) and (target, kind) composites below cover the
--- corresponding source-only / target-only lookups via SQLite's
--- left-prefix scan, so the narrow indexes are dead weight on writes.
--- Migration v4 drops them on existing databases.
+-- idx_edges_source / idx_edges_target were dropped in v4; idx_edges_source_kind
+-- was folded into idx_edges_identity(source, kind, target, ...) in v12 so its
+-- leading (source, kind) prefix serves both source-only and (source, kind)
+-- lookups without maintaining a redundant B-tree.
 CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind);
-CREATE INDEX IF NOT EXISTS idx_edges_source_kind ON edges(source, kind);
 CREATE INDEX IF NOT EXISTS idx_edges_target_kind ON edges(target, kind);
 -- Exact graph-edge identity. INSERT OR IGNORE only deduplicates when a UNIQUE
 -- constraint exists; IFNULL makes coordinate-less synthesized edges conflict.
--- Migration v7 deduplicates and adds this index to existing fork databases.
+-- Leading (source, kind) prefix also replaces idx_edges_source_kind (v12).
 CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_identity
-  ON edges(source, target, kind, IFNULL(line, -1), IFNULL(col, -1));
+  ON edges(source, kind, target, IFNULL(line, -1), IFNULL(col, -1));
 
 -- File indexes
 CREATE INDEX IF NOT EXISTS idx_files_language ON files(language);
@@ -153,8 +151,11 @@ CREATE INDEX IF NOT EXISTS idx_unresolved_name ON unresolved_refs(reference_name
 CREATE INDEX IF NOT EXISTS idx_unresolved_file_path ON unresolved_refs(file_path);
 CREATE INDEX IF NOT EXISTS idx_unresolved_from_name ON unresolved_refs(from_node_id, reference_name);
 CREATE INDEX IF NOT EXISTS idx_unresolved_status ON unresolved_refs(status);
+CREATE INDEX IF NOT EXISTS idx_unresolved_pending_imports
+  ON unresolved_refs(status, reference_kind, language, from_node_id, reference_name, file_path, line, col)
+  WHERE status = 'pending' AND reference_kind = 'imports';
 CREATE INDEX IF NOT EXISTS idx_unresolved_failed_tail ON unresolved_refs(name_tail) WHERE status = 'failed';
-CREATE INDEX IF NOT EXISTS idx_edges_provenance ON edges(provenance);
+CREATE INDEX IF NOT EXISTS idx_edges_provenance ON edges(provenance) WHERE provenance IS NOT NULL;
 
 -- Project metadata for version/provenance tracking
 CREATE TABLE IF NOT EXISTS project_metadata (
