@@ -29,6 +29,80 @@ interface Proof {
 interface Pending extends Proof {
   names: string[];
   historical: boolean;
+  /** True when `names` already holds the exact added/changed C/C++ declaration diff. */
+  diffScoped?: boolean;
+}
+
+/**
+ * Stage 3 retry optimization: for modified C/C++ files without parse errors or
+ * prior pending recovery, only retry historical failed references whose name
+ * had a declaration fact added/changed (or a macro removed/changed), instead of
+ * retrying every unchanged symbol in the modified file.
+ *
+ * Enabled by default; disable with `CODEGRAPH_SYNC_RETRY_SYMBOL_DIFF=0` or
+ * `CODEGRAPH_NO_SYNC_RETRY_FILTER=1`.
+ */
+export function isSyncRetrySymbolDiffEnabled(
+  raw: string | undefined = process.env.CODEGRAPH_SYNC_RETRY_SYMBOL_DIFF,
+): boolean {
+  if (process.env.CODEGRAPH_NO_SYNC_RETRY_FILTER === '1') return false;
+  const normalized = raw?.trim().toLowerCase() ?? '';
+  if (normalized === '0' || normalized === 'false' || normalized === 'off' || normalized === 'none') {
+    return false;
+  }
+  return true;
+}
+
+function symbolDeclFactKey(node: Pick<import('../types').Node,
+  'kind' | 'qualifiedName' | 'signature' | 'returnType' | 'isDeclaration' | 'isStatic' | 'isExported'
+>): string {
+  return `${node.kind}\0${node.qualifiedName ?? ''}\0${node.signature ?? ''}\0${node.returnType ?? ''}\0` +
+    `${node.isDeclaration ? '1' : '0'}\0${node.isStatic ? '1' : '0'}\0${node.isExported ? '1' : '0'}`;
+}
+
+function computeChangedCCppRetryNames(
+  oldNodes: readonly import('../types').Node[],
+  newNodes: readonly import('../types').Node[],
+): string[] {
+  const index = (nodes: readonly import('../types').Node[]): Map<string, Map<string, number>> => {
+    const map = new Map<string, Map<string, number>>();
+    for (const node of nodes) {
+      if (node.kind === 'import' || typeof node.name !== 'string' || node.name.length === 0) continue;
+      const fact = symbolDeclFactKey(node);
+      let facts = map.get(node.name);
+      if (!facts) map.set(node.name, (facts = new Map()));
+      facts.set(fact, (facts.get(fact) ?? 0) + 1);
+    }
+    return map;
+  };
+  const before = index(oldNodes);
+  const after = index(newNodes);
+  const changed = new Set<string>();
+  for (const [name, afterFacts] of after) {
+    const beforeFacts = before.get(name);
+    if (!beforeFacts) {
+      changed.add(name);
+      continue;
+    }
+    for (const [fact, count] of afterFacts) {
+      if (count > (beforeFacts.get(fact) ?? 0)) {
+        changed.add(name);
+        break;
+      }
+    }
+  }
+  // Removing or altering a macro can unblock previously failed calls to that name.
+  for (const [name, beforeFacts] of before) {
+    if (changed.has(name)) continue;
+    const afterFacts = after.get(name);
+    for (const [fact, count] of beforeFacts) {
+      if (fact.startsWith('macro\0') && (afterFacts?.get(fact) ?? 0) < count) {
+        changed.add(name);
+        break;
+      }
+    }
+  }
+  return [...changed];
 }
 
 /**
@@ -142,7 +216,9 @@ function readPending(text: string): Pending | null {
   const proof = readProof(text);
   if (!proof) return null;
   const value = JSON.parse(text);
-  return typeof value.historical === 'boolean' && Array.isArray(value.names) && value.names.every((name: unknown) => typeof name === 'string')
+  return typeof value.historical === 'boolean' &&
+    (value.diffScoped === undefined || typeof value.diffScoped === 'boolean') &&
+    Array.isArray(value.names) && value.names.every((name: unknown) => typeof name === 'string')
     ? value : null;
 }
 
@@ -158,6 +234,7 @@ export class SyncRetryState {
   private readonly recoveredRewires = new Map<string, string>();
   private readonly safeFiles = new Set<string>();
   private readonly disabled = process.env.CODEGRAPH_NO_SYNC_RETRY_FILTER === '1';
+  private readonly symbolDiffEnabled = isSyncRetrySymbolDiffEnabled();
   private primaryExtraction = true;
 
   constructor(private readonly queries: QueryBuilder) {
@@ -202,17 +279,41 @@ export class SyncRetryState {
       done?.contentHash === existing.contentHash && fingerprint !== null &&
       done.fingerprint === fingerprint;
     const names = new Set(old?.names ?? []);
+    let diffScoped = false;
     if (this.primaryExtraction) {
-      for (const node of result.nodes) {
-        if (typeof node.name === 'string' && node.name.length > 0) names.add(node.name);
+      const canUseSymbolDiff =
+        this.symbolDiffEnabled &&
+        !hadPending &&
+        !!existing &&
+        !existing.errors?.length &&
+        result.errors.length === 0 &&
+        (language === 'c' || language === 'cpp') &&
+        typeof this.queries.getNodesByFile === 'function';
+      if (canUseSymbolDiff) {
+        const oldNodes = this.queries.getNodesByFile(filePath);
+        for (const name of computeChangedCCppRetryNames(oldNodes, result.nodes)) {
+          names.add(name);
+        }
+        diffScoped = true;
+      } else {
+        for (const node of result.nodes) {
+          if (node.kind === 'import') continue;
+          if (typeof node.name === 'string' && node.name.length > 0) names.add(node.name);
+        }
       }
     }
     if (hadPending && !old) {
       for (const name of this.queries.getNodeNamesByFiles([filePath])) names.add(name);
       for (const name of this.queries.getFailedReferenceNames()) names.add(name);
     }
-    const pending: Pending = { version: VERSION, contentHash, fingerprint, names: [...names],
-      historical: this.primaryExtraction || old?.historical === true || (hadPending && !old) };
+    const pending: Pending = {
+      version: VERSION,
+      contentHash,
+      fingerprint,
+      names: [...names],
+      historical: this.primaryExtraction || old?.historical === true || (hadPending && !old),
+      ...(diffScoped ? { diffScoped: true } : {}),
+    };
     this.queries.setMetadata(PENDING + filePath, JSON.stringify(pending));
     this.entries.set(filePath, pending);
     if (safe) this.safeFiles.add(filePath);
@@ -231,7 +332,10 @@ export class SyncRetryState {
     filtered: boolean; proofFiles: number; safeFiles: number;
   } {
     const paths = this.filePaths;
-    const historicalPaths = paths.filter(file => this.entries.get(file)?.historical !== false);
+    const historicalPaths = paths.filter(file => {
+      const entry = this.entries.get(file);
+      return entry?.historical !== false && entry?.diffScoped !== true;
+    });
     const names = new Set(this.queries.getNodeNamesByFiles(historicalPaths));
     for (const pending of this.entries.values()) {
       for (const name of pending?.names ?? []) names.add(name);

@@ -237,14 +237,23 @@ export function hashContent(content: string): string {
 }
 
 /**
- * Rebuild the exact extracted reference stamped on a resolution edge. Edges
- * without a stamp predate this feature or were synthesized; recreating those
- * from the target's plain name could lose C++ namespace/receiver context and
- * bind incorrectly, so they are deliberately skipped.
+ * Classify an incoming cross-file edge whose target node could not be rewired:
+ * - `'resurrect'`: resolver-stamped static edge (`metadata.refName`) → queue as a
+ *   pending `unresolved_refs` row so scoped reference resolution re-binds it.
+ * - `'synthesized'`: heuristic/synthesized edge (`metadata.synthesizedBy`, e.g.
+ *   `cpp-decl-def`, `cpp-override`, `c-decl-def`, `fn-pointer-dispatch`) → drop
+ *   without forcing a full single-threaded source re-parse in `coImporterMs`,
+ *   since re-extracting the caller cannot recreate synthesized edges and
+ *   incremental C/C++ synthesis rebuilds affected decl-def/override links.
+ * - `'fallback'`: legacy unstamped static edge → queue the caller file for
+ *   source re-extraction (`failedSourceFiles` / `rewireRecoveryMetadata`).
  */
-function resurrectReferenceFromEdge(
+function classifyUnmatchedCrossFileEdge(
   edge: SavedCrossFileEdge
-): UnresolvedReference | null {
+):
+  | { action: 'resurrect'; reference: UnresolvedReference }
+  | { action: 'synthesized' }
+  | { action: 'fallback' } {
   let metadata: Record<string, unknown> | undefined;
   if (edge.metadata) {
     try {
@@ -253,25 +262,36 @@ function resurrectReferenceFromEdge(
         metadata = parsed as Record<string, unknown>;
       }
     } catch {
-      return null;
+      return { action: 'fallback' };
     }
   }
 
   const referenceName = metadata?.refName;
-  if (typeof referenceName !== 'string' || referenceName.length === 0) return null;
-  const referenceKind =
-    typeof metadata?.refKind === 'string'
-      ? (metadata.refKind as EdgeKind)
-      : (edge.edgeKind as EdgeKind);
-  return {
-    fromNodeId: edge.sourceId,
-    referenceName,
-    referenceKind,
-    line: edge.line ?? 0,
-    column: edge.col ?? 0,
-    filePath: edge.sourceFilePath,
-    language: edge.sourceLanguage,
-  };
+  if (typeof referenceName === 'string' && referenceName.length > 0) {
+    const referenceKind =
+      typeof metadata?.refKind === 'string'
+        ? (metadata.refKind as EdgeKind)
+        : (edge.edgeKind as EdgeKind);
+    return {
+      action: 'resurrect',
+      reference: {
+        fromNodeId: edge.sourceId,
+        referenceName,
+        referenceKind,
+        line: edge.line ?? 0,
+        column: edge.col ?? 0,
+        filePath: edge.sourceFilePath,
+        language: edge.sourceLanguage,
+      },
+    };
+  }
+
+  const synthesizedBy = metadata?.synthesizedBy;
+  if (typeof synthesizedBy === 'string' && synthesizedBy.length > 0) {
+    return { action: 'synthesized' };
+  }
+
+  return { action: 'fallback' };
 }
 
 /**
@@ -1466,6 +1486,21 @@ export class ExtractionOrchestrator {
    * and cleared by sync().
    */
   private syncRewireFailures: string[] = [];
+  /**
+   * Accumulates caller file paths whose incoming cross-file edges were
+   * resurrected into pending `unresolved_refs` during modified-file replacement.
+   * Consumed and cleared by sync() / drainResurrectedSourceFiles() so scoped
+   * resolution resolves them without leaking orphans into full-graph synthesis.
+   */
+  private syncResurrectedSourceFiles: string[] = [];
+
+  /** Drain resurrected caller file paths collected during single-file indexFile() fallbacks. */
+  drainResurrectedSourceFiles(): string[] {
+    if (this.syncResurrectedSourceFiles.length === 0) return [];
+    const files = [...new Set(this.syncResurrectedSourceFiles)];
+    this.syncResurrectedSourceFiles = [];
+    return files;
+  }
 
   constructor(rootDir: string, queries: QueryBuilder) {
     this.rootDir = rootDir;
@@ -2699,16 +2734,26 @@ export class ExtractionOrchestrator {
       return { failedSourceFiles: [], resurrectedSourceFiles: this.removeStoredFile(request.filePath) };
     }
     this.syncRewireFailures = [];
+    this.syncResurrectedSourceFiles = [];
     const diagnostics = request.diagnostics ? new StoreDiagnostics() : undefined;
     this.storeExtractionResult(request.filePath, request.content, request.language,
       request.stats, request.result, { diagnostics, force: request.force });
-    return { failedSourceFiles: this.syncRewireFailures, diagnostics };
+    const resurrectedSourceFiles = this.syncResurrectedSourceFiles.length > 0
+      ? [...new Set(this.syncResurrectedSourceFiles)]
+      : undefined;
+    this.syncResurrectedSourceFiles = [];
+    return { failedSourceFiles: this.syncRewireFailures, resurrectedSourceFiles, diagnostics };
   }
 
   private removeStoredFile(filePath: string): string[] {
     const { resurrected, failedSourceFiles } = this.planRewiredEdges(
       this.queries.getIncomingCrossFileEdges(filePath), []);
-    if (resurrected.length > 0) this.queries.insertUnresolvedRefsBatch(resurrected);
+    if (resurrected.length > 0) {
+      this.queries.insertUnresolvedRefsBatch(resurrected);
+      for (const ref of resurrected) {
+        if (ref.filePath) this.syncResurrectedSourceFiles.push(ref.filePath);
+      }
+    }
     this.queries.deleteFile(filePath, rewireRecoveryMetadata(failedSourceFiles));
     this.syncRewireFailures.push(...failedSourceFiles);
     return [...new Set(resurrected.map(ref => ref.filePath).filter((file): file is string => !!file))];
@@ -2848,6 +2893,7 @@ export class ExtractionOrchestrator {
       generated: detectGeneratedFile(filePath, content),
     };
     measureStore(detail, 'fileMs', () => this.queries.upsertFile(fileRecord));
+    this.syncRetryState?.acknowledgeRewireRecovery(filePath);
     if (detail) detail.files++;
   }
 
@@ -2908,9 +2954,9 @@ export class ExtractionOrchestrator {
           provenance: (saved.provenance as 'tree-sitter' | 'scip' | 'heuristic') ?? undefined,
         });
       } else {
-        const reference = resurrectReferenceFromEdge(saved);
-        if (reference) resurrected.push(reference);
-        else failedSourceFiles.add(saved.sourceFilePath);
+        const classified = classifyUnmatchedCrossFileEdge(saved);
+        if (classified.action === 'resurrect') resurrected.push(classified.reference);
+        else if (classified.action === 'fallback') failedSourceFiles.add(saved.sourceFilePath);
       }
     }
 
@@ -2922,7 +2968,12 @@ export class ExtractionOrchestrator {
     if (rewired.length > 0) {
       this.queries.insertEdges(rewired as import('../types').Edge[]);
     }
-    if (resurrected.length > 0) this.queries.insertUnresolvedRefsBatch(resurrected);
+    if (resurrected.length > 0) {
+      this.queries.insertUnresolvedRefsBatch(resurrected);
+      for (const ref of resurrected) {
+        if (ref.filePath) this.syncResurrectedSourceFiles.push(ref.filePath);
+      }
+    }
 
     if (failedSourceFiles.length > 0) {
       this.syncRewireFailures.push(...failedSourceFiles);
@@ -2996,6 +3047,7 @@ export class ExtractionOrchestrator {
     const changedFilePaths: string[] = [];
     const resurrectedReferenceSourceFiles = new Set<string>();
     this.syncRewireFailures = [];
+    this.syncResurrectedSourceFiles = [];
     const log = verbose
       ? (message: string) => console.log(`[sync] ${message}`)
       : (_message: string) => {};
@@ -3009,6 +3061,7 @@ export class ExtractionOrchestrator {
     });
 
     const filesToIndex: string[] = [];
+    const fileSizes = new Map<string, number>();
     // === Filesystem reconcile (git-independent) ===
     // The source of truth for "what changed" is the filesystem vs the indexed
     // state — never git. We enumerate the current source files and reconcile
@@ -3344,6 +3397,7 @@ export class ExtractionOrchestrator {
           case 'retry':
             this.invalidateMacroContext(filePath, observation.definesMacro);
             filesToIndex.push(filePath);
+            fileSizes.set(filePath, observation.size ?? tracked?.size ?? 0);
             if (observation.kind === 'added') filesAdded++;
             else filesModified++;
             break;
@@ -3514,167 +3568,279 @@ export class ExtractionOrchestrator {
       workerSetupMs = performance.now() - setupStarted;
 
       let processed = 0;
+      // Largest-file-first (LPT) scheduling avoids straggling giant macro-heavy
+      // C++ files in late batches where the rest of the parse pool sits idle.
+      if (filesToIndex.length > 1 && fileSizes.size > 0) {
+        filesToIndex.sort((a, b) => (fileSizes.get(b) ?? 0) - (fileSizes.get(a) ?? 0));
+      }
       onProgress?.({ phase: 'parsing', current: 0, total });
-      try {
-        for (let offset = 0; offset < filesToIndex.length; offset += FILE_IO_BATCH_SIZE) {
-          const batch = filesToIndex.slice(offset, offset + FILE_IO_BATCH_SIZE);
-          const readStarted = performance.now();
-          const items = await Promise.all(batch.map(async (filePath) => {
-            const fullPath = validatePathWithinRoot(this.rootDir, filePath);
-            if (!fullPath) {
-              return { filePath, content: null, stats: null, error: new Error('Path traversal blocked') };
-            }
-            try {
-              const [content, stats] = await Promise.all([
-                fsp.readFile(fullPath, 'utf-8'),
-                fsp.stat(fullPath),
-              ]);
-              return { filePath, content, stats, error: null };
-            } catch (error) {
-              return { filePath, content: null, stats: null, error };
-            }
-          }));
-          readMs += performance.now() - readStarted;
 
-          const parseStarted = performance.now();
-          const parsed = await Promise.all(items.map(async (item) => {
-            if (item.error || item.content === null || item.stats === null) {
-              return {
-                ...item,
-                result: null as ExtractionResult | null,
-                parseError: null as unknown,
-              };
-            }
-            if (item.stats.size > FILE_SIZE_WARN_THRESHOLD) {
-              logWarn(
-                `Large file may take longer to parse: ${item.filePath} ` +
-                `(${(item.stats.size / 1024 / 1024).toFixed(1)}MB)`,
+      interface ParsedSyncItem {
+        filePath: string;
+        content: string | null;
+        stats: fs.Stats | null;
+        error: unknown;
+        language?: Language;
+        result: ExtractionResult | null;
+        parseError: unknown;
+        estBytes: number;
+      }
+
+      const readOne = async (filePath: string) => {
+        const fullPath = validatePathWithinRoot(this.rootDir, filePath);
+        if (!fullPath) {
+          return { filePath, content: null, stats: null, error: new Error('Path traversal blocked') };
+        }
+        try {
+          const [content, stats] = await Promise.all([
+            fsp.readFile(fullPath, 'utf-8'),
+            fsp.stat(fullPath),
+          ]);
+          return { filePath, content, stats, error: null };
+        } catch (error) {
+          return { filePath, content: null, stats: null, error };
+        }
+      };
+
+      const parseOne = async (
+        item: { filePath: string; content: string | null; stats: fs.Stats | null; error: unknown },
+      ): Promise<ParsedSyncItem> => {
+        if (item.error || item.content === null || item.stats === null) {
+          return {
+            ...item,
+            result: null,
+            parseError: null,
+            estBytes: 0,
+          };
+        }
+        if (item.stats.size > FILE_SIZE_WARN_THRESHOLD) {
+          logWarn(
+            `Large file may take longer to parse: ${item.filePath} ` +
+            `(${(item.stats.size / 1024 / 1024).toFixed(1)}MB)`,
+          );
+        }
+        const language = detectLanguage(item.filePath, item.content);
+        const estBytes = Math.max(4096, item.content.length * 2);
+        try {
+          const result = parsePool
+            ? await parsePool.requestParse({
+                filePath: item.filePath,
+                content: item.content,
+                language,
+                frameworkNames,
+              })
+            : extractFromSource(
+                item.filePath,
+                item.content,
+                language,
+                frameworkNames,
+                globalMacroNames,
+                globalBodylessMacroNames,
+                globalMacroDefinitions,
               );
-            }
-            const language = detectLanguage(item.filePath, item.content);
-            try {
-              const result = parsePool
-                ? await parsePool.requestParse({
-                    filePath: item.filePath,
-                    content: item.content,
-                    language,
-                    frameworkNames,
-                  })
-                : extractFromSource(
-                    item.filePath,
-                    item.content,
-                    language,
-                    frameworkNames,
-                    globalMacroNames,
-                    globalBodylessMacroNames,
-                    globalMacroDefinitions,
-                  );
-              return { ...item, language, result, parseError: null as unknown };
-            } catch (parseError) {
-              return { ...item, language, result: null as ExtractionResult | null, parseError };
-            }
-          }));
-          parseWallMs += performance.now() - parseStarted;
+          return { ...item, language, result, parseError: null, estBytes };
+        } catch (parseError) {
+          return { ...item, language, result: null, parseError, estBytes };
+        }
+      };
 
-          const storeStarted = performance.now();
-          for (const item of parsed) {
-            processed++;
-            onProgress?.({
-              phase: 'parsing',
-              current: processed,
-              total,
-              currentFile: item.filePath,
-            });
-            if (item.error || item.content === null || item.stats === null) {
-              const error: ExtractionError = {
-                message: `Failed to read file: ${item.error instanceof Error ? item.error.message : String(item.error)}`,
-                filePath: item.filePath,
-                severity: 'error',
-                code: 'read_error',
-              };
-              syncErrors.push(error);
-              failedFilePaths.add(item.filePath);
-              filesErrored++;
-              log(`skipped ${item.filePath}: ${error.message}`);
-              continue;
-            }
-            if (item.parseError || !item.result) {
-              const error: ExtractionError = {
-                message: item.parseError instanceof Error
-                  ? item.parseError.message
-                  : String(item.parseError ?? 'parse failed'),
-                filePath: item.filePath,
-                severity: 'error',
-                code: 'parse_error',
-              };
-              syncErrors.push(error);
-              failedFilePaths.add(item.filePath);
-              filesErrored++;
-              log(`skipped ${item.filePath}: ${error.message}`);
-              continue;
-            }
-            const language = 'language' in item
-              ? item.language
-              : detectLanguage(item.filePath, item.content);
-            if (item.result.nodes.length > 0 || item.result.errors.length === 0) {
-              await beforeNodeWrite?.();
-              if (appendDelta?.tryStore(item.filePath, item.content, language, item.stats, item.result)) {
-                // Stable symbols and proven resolutions were retained atomically.
-                // Deferred invalidation below handles changes in later files.
-              } else if (replaceFileStore && this.queries.hasManyIncomingEdges(item.filePath)) {
-                // Journal on the owning sync before handing writes over. It
-                // retains the index mutex/file lock and awaits this one file;
-                // no later replacement or resolution can overlap the worker.
-                measureStore(storeDetail, 'retryStateMs', () =>
-                  this.syncRetryState?.beforeStore(item.filePath, hashContent(item.content!),
-                    item.content!, language, item.result!, this.queries.getFileByPath(item.filePath)));
-                try {
-                  const stored = await replaceFileStore({ filePath: item.filePath, content: item.content,
-                    language, stats: { size: item.stats.size, mtimeMs: item.stats.mtimeMs },
-                    result: item.result, diagnostics: !!storeDetail, force: forced.has(item.filePath) });
-                  this.syncRewireFailures.push(...stored.failedSourceFiles);
-                  if (storeDetail && stored.diagnostics) storeDetail.add(stored.diagnostics);
-                } finally {
-                  // Another connection changed rows, including on a partial
-                  // write failure. The retry journal remains the recovery path.
-                  this.queries.clearCache();
-                }
-              } else {
-                this.storeExtractionResult(
-                  item.filePath, item.content, language, item.stats, item.result,
-                  { diagnostics: storeDetail, force: forced.has(item.filePath) },
-                );
+      const storeOne = async (item: ParsedSyncItem): Promise<void> => {
+        processed++;
+        onProgress?.({
+          phase: 'parsing',
+          current: processed,
+          total,
+          currentFile: item.filePath,
+        });
+        if (item.error || item.content === null || item.stats === null) {
+          const error: ExtractionError = {
+            message: `Failed to read file: ${item.error instanceof Error ? item.error.message : String(item.error)}`,
+            filePath: item.filePath,
+            severity: 'error',
+            code: 'read_error',
+          };
+          syncErrors.push(error);
+          failedFilePaths.add(item.filePath);
+          filesErrored++;
+          log(`skipped ${item.filePath}: ${error.message}`);
+          return;
+        }
+        if (item.parseError || !item.result) {
+          const error: ExtractionError = {
+            message: item.parseError instanceof Error
+              ? item.parseError.message
+              : String(item.parseError ?? 'parse failed'),
+            filePath: item.filePath,
+            severity: 'error',
+            code: 'parse_error',
+          };
+          syncErrors.push(error);
+          failedFilePaths.add(item.filePath);
+          filesErrored++;
+          log(`skipped ${item.filePath}: ${error.message}`);
+          return;
+        }
+        const language = item.language ?? detectLanguage(item.filePath, item.content);
+        if (item.result.nodes.length > 0 || item.result.errors.length === 0) {
+          await beforeNodeWrite?.();
+          if (appendDelta?.tryStore(item.filePath, item.content, language, item.stats, item.result)) {
+            // Stable symbols and proven resolutions were retained atomically.
+            // Deferred invalidation below handles changes in later files.
+          } else if (replaceFileStore && this.queries.hasManyIncomingEdges(item.filePath)) {
+            // Journal on the owning sync before handing writes over. It
+            // retains the index mutex/file lock and awaits this one file;
+            // no later replacement or resolution can overlap the worker.
+            measureStore(storeDetail, 'retryStateMs', () =>
+              this.syncRetryState?.beforeStore(item.filePath, hashContent(item.content!),
+                item.content!, language, item.result!, this.queries.getFileByPath(item.filePath)));
+            try {
+              const stored = await replaceFileStore({ filePath: item.filePath, content: item.content,
+                language, stats: { size: item.stats.size, mtimeMs: item.stats.mtimeMs },
+                result: item.result, diagnostics: !!storeDetail, force: forced.has(item.filePath) });
+              this.syncRewireFailures.push(...stored.failedSourceFiles);
+              if (stored.resurrectedSourceFiles) {
+                for (const file of stored.resurrectedSourceFiles) resurrectedReferenceSourceFiles.add(file);
               }
-              changedFilePaths.push(item.filePath);
-              // Keep this outside parse handling: an exhausted WAL valve must
-              // abort the run, not become a recoverable file parse failure.
-              const wait = afterWrite?.();
-              if (wait) await wait;
-            } else {
-              const resultErrors = item.result.errors.length > 0
-                ? item.result.errors
-                : [{
-                    message: 'Parse produced no storable result',
-                    filePath: item.filePath,
-                    severity: 'error' as const,
-                    code: 'parse_error',
-                  }];
-              syncErrors.push(...resultErrors.map((error) => ({
-                ...error,
-                filePath: error.filePath ?? item.filePath,
-              })));
-              failedFilePaths.add(item.filePath);
-              filesErrored++;
-              log(`skipped ${item.filePath}: parse produced no storable result`);
+              if (storeDetail && stored.diagnostics) storeDetail.add(stored.diagnostics);
+              if (!stored.diagnostics?.skipped) {
+                this.syncRetryState?.acknowledgeRewireRecovery(item.filePath);
+              }
+            } finally {
+              // Another connection changed rows, including on a partial
+              // write failure. The retry journal remains the recovery path.
+              this.queries.clearCache();
+            }
+          } else {
+            this.storeExtractionResult(
+              item.filePath, item.content, language, item.stats, item.result,
+              { diagnostics: storeDetail, force: forced.has(item.filePath) },
+            );
+          }
+          changedFilePaths.push(item.filePath);
+          // Keep this outside parse handling: an exhausted WAL valve must
+          // abort the run, not become a recoverable file parse failure.
+          const wait = afterWrite?.();
+          if (wait) await wait;
+        } else {
+          const resultErrors = item.result.errors.length > 0
+            ? item.result.errors
+            : [{
+                message: 'Parse produced no storable result',
+                filePath: item.filePath,
+                severity: 'error' as const,
+                code: 'parse_error',
+              }];
+          syncErrors.push(...resultErrors.map((error) => ({
+            ...error,
+            filePath: error.filePath ?? item.filePath,
+          })));
+          failedFilePaths.add(item.filePath);
+          filesErrored++;
+          log(`skipped ${item.filePath}: parse produced no storable result`);
+          return;
+        }
+        nodesUpdated += item.result.nodes.length;
+        accumulateExtractionTimings(extractionTimingTotals, item.result.timings);
+        if (verbose && item.result.timings) {
+          log(`timing ${item.filePath} ${formatExtractionTimings(item.result.timings)}`);
+        }
+      };
+
+      try {
+        if (parsePool && filesToIndex.length > 1) {
+          // Bounded parse -> store pipeline: overlaps worker parsing with main-thread
+          // SQLite writes and avoids batch barriers stalling 7 workers behind one giant file.
+          const maxInFlight = Math.max(FILE_IO_BATCH_SIZE, 16);
+          const maxBuffered = maxInFlight + 16;
+          const maxBufferedBytes = 64 * 1024 * 1024;
+          let nextIndex = 0;
+          let inFlight = 0;
+          let readyBytes = 0;
+          let aborting = false;
+          const ready: ParsedSyncItem[] = [];
+          let wakeConsumer: (() => void) | null = null;
+          const notify = (): void => {
+            if (wakeConsumer) {
+              const fn = wakeConsumer;
+              wakeConsumer = null;
+              fn();
+            }
+          };
+
+          const dispatchMore = (): void => {
+            while (
+              !aborting &&
+              nextIndex < filesToIndex.length &&
+              inFlight < maxInFlight &&
+              inFlight + ready.length < maxBuffered &&
+              (readyBytes < maxBufferedBytes || (inFlight === 0 && ready.length === 0))
+            ) {
+              const filePath = filesToIndex[nextIndex++]!;
+              inFlight++;
+              void (async () => {
+                const readItem = await readOne(filePath);
+                if (aborting) {
+                  inFlight--;
+                  notify();
+                  return;
+                }
+                const parsedItem = await parseOne(readItem);
+                inFlight--;
+                if (!aborting) {
+                  ready.push(parsedItem);
+                  readyBytes += parsedItem.estBytes;
+                }
+                notify();
+                dispatchMore();
+              })().catch(() => {
+                inFlight--;
+                notify();
+              });
+            }
+          };
+
+          dispatchMore();
+          while (processed < total) {
+            if (ready.length === 0) {
+              const waitStarted = performance.now();
+              await new Promise<void>((resolve) => {
+                if (ready.length > 0) resolve();
+                else wakeConsumer = resolve;
+              });
+              parseWallMs += performance.now() - waitStarted;
               continue;
             }
-            nodesUpdated += item.result.nodes.length;
-            accumulateExtractionTimings(extractionTimingTotals, item.result.timings);
-            if (verbose && item.result.timings) {
-              log(`timing ${item.filePath} ${formatExtractionTimings(item.result.timings)}`);
+            const item = ready.shift()!;
+            readyBytes = Math.max(0, readyBytes - item.estBytes);
+            // Keep workers fed before synchronous SQLite writes run on the main thread.
+            dispatchMore();
+            const storeStarted = performance.now();
+            try {
+              await storeOne(item);
+            } catch (error) {
+              aborting = true;
+              throw error;
+            } finally {
+              storeMs += performance.now() - storeStarted;
             }
           }
-          storeMs += performance.now() - storeStarted;
+        } else {
+          for (let offset = 0; offset < filesToIndex.length; offset += FILE_IO_BATCH_SIZE) {
+            const batch = filesToIndex.slice(offset, offset + FILE_IO_BATCH_SIZE);
+            const readStarted = performance.now();
+            const items = await Promise.all(batch.map(readOne));
+            readMs += performance.now() - readStarted;
+
+            const parseStarted = performance.now();
+            const parsed = await Promise.all(items.map(parseOne));
+            parseWallMs += performance.now() - parseStarted;
+
+            const storeStarted = performance.now();
+            for (const item of parsed) {
+              await storeOne(item);
+            }
+            storeMs += performance.now() - storeStarted;
+          }
         }
       } finally {
         if (parsePool) await parsePool.destroy();
@@ -3702,6 +3868,10 @@ export class ExtractionOrchestrator {
 
     const failedFiles = [...new Set(this.syncRewireFailures)];
     this.syncRewireFailures = [];
+    for (const file of this.syncResurrectedSourceFiles) {
+      resurrectedReferenceSourceFiles.add(file);
+    }
+    this.syncResurrectedSourceFiles = [];
 
     return {
       complete: syncErrors.length === 0,

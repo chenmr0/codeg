@@ -534,23 +534,36 @@ function* cppOverrideEdges(
   ctx?: ResolutionContext
 ): IterableIterator<Edge> {
   const seen = new Set<string>();
-  const methodsOf = (classId: string): Node[] =>
-    queries
+  const nodeCache = new Map<string, Node | null>();
+  const getNodeCached = (id: string): Node | null => {
+    if (nodeCache.has(id)) return nodeCache.get(id)!;
+    const node = queries.getNodeById(id) ?? null;
+    nodeCache.set(id, node);
+    return node;
+  };
+  const methodsCache = new Map<string, Node[]>();
+  const methodsOf = (classId: string): Node[] => {
+    const cached = methodsCache.get(classId);
+    if (cached) return cached;
+    const methods = queries
       .getOutgoingEdges(classId, ['contains'])
-      .map((e) => queries.getNodeById(e.target))
+      .map((e) => getNodeCached(e.target))
       .filter((n): n is Node => !!n && n.kind === 'method');
+    methodsCache.set(classId, methods);
+    return methods;
+  };
   // Explicit specializations of member templates are never virtual (#2609).
   const overridable = (m: Node): boolean => !ctx || cppSpecializationArguments(m, ctx) === null;
   const classes: Iterable<Node> = subclassIds
     ? [...subclassIds]
-        .map((id) => queries.getNodeById(id))
+        .map((id) => getNodeCached(id))
         .filter((node): node is Node => !!node && node.kind === 'class')
     : queries.iterateNodesByKind('class');
   for (const cls of classes) {
     const subMethods = methodsOf(cls.id).filter((n) => n.language === 'cpp');
     if (subMethods.length === 0) continue;
     for (const ext of queries.getOutgoingEdges(cls.id, ['extends'])) {
-      const base = queries.getNodeById(ext.target);
+      const base = getNodeCached(ext.target);
       if (!base || base.language !== 'cpp' || base.id === cls.id) continue;
       const baseMethods = new Map(methodsOf(base.id).filter(overridable).map((m) => [m.name, m]));
       let added = 0;
@@ -617,18 +630,31 @@ function cppLastTwoSegments(qn: string): string {
   return parts.slice(-2).join('::');
 }
 
+type CppDeclDefMethodLike = {
+  id: string;
+  name: string;
+  qualifiedName: string;
+  filePath: string;
+  startLine: number;
+  isDeclaration?: boolean;
+  signature?: string;
+};
+
 function* cppDeclDefEdges(
   queries: QueryBuilder,
   scopedMethods?: ReadonlyMap<string, string>,
-  preparedMethods?: Map<string, Node[]>
+  preparedMethods?: Map<string, CppDeclDefMethodLike[]>
 ): IterableIterator<Edge> {
   const seen = new Set<string>();
 
-  // Full initialization prefetches receiver names once. Incremental sync
-  // verifies only receivers touched by changed files using indexed name
-  // lookups, so a one-file save never scans every class/struct in the graph.
+  // Full initialization prefetches receiver names once. Small incremental syncs
+  // verify only touched receivers using indexed name lookups, while large syncs
+  // prefetch the distinct C++ class/struct name set once (~80ms) instead of
+  // thousands of individual `getNodesByName` queries.
   const classNames = scopedMethods
-    ? null
+    ? scopedMethods.size > 256 && typeof queries.getCppClassStructNames === 'function'
+      ? queries.getCppClassStructNames()
+      : null
     : typeof queries.getCppClassStructNames === 'function'
       ? queries.getCppClassStructNames()
       : (() => {
@@ -2224,12 +2250,21 @@ export async function synthesizeIncrementalCCppEdges(
     }
   };
 
+  const visitedReceivers = new Set<string>();
   let hasChangedCCppNode = false;
   for (const filePath of new Set(filePaths)) {
     // Process one file at a time instead of retaining every changed node. This
     // keeps a large catch-up sync bounded by the current file plus small sets
     // of affected symbol names and class IDs.
-    for (const node of queries.getNodesByFile(filePath)) {
+    const fileNodes = queries.getNodesByFile(filePath);
+    const fileNodesById = new Map<string, Node>();
+    for (const node of fileNodes) fileNodesById.set(node.id, node);
+    const ownedMethodIdsInFile = new Set<string>();
+
+    // Pass 1: collect functions, variables/constants, and class/struct impact
+    // first so in-file methods already owned by a class/struct in this file do
+    // not issue redundant per-method incoming `contains` queries.
+    for (const node of fileNodes) {
       if (node.language !== 'c' && node.language !== 'cpp') continue;
       hasChangedCCppNode = true;
 
@@ -2242,28 +2277,39 @@ export async function synthesizeIncrementalCCppEdges(
       if (node.language !== 'cpp') continue;
 
       addCppMethod(node);
-      addTypeImpact(node);
-
       if (node.kind === 'class' || node.kind === 'struct') {
+        addTypeImpact(node);
         for (const edge of queries.getOutgoingEdges(node.id, ['contains'])) {
-          addCppMethod(queries.getNodeById(edge.target));
+          const child = fileNodesById.get(edge.target) ?? queries.getNodeById(edge.target);
+          if (child?.kind === 'method' && child.language === 'cpp') {
+            addCppMethod(child);
+            ownedMethodIdsInFile.add(child.id);
+          }
         }
-      } else if (node.kind === 'method') {
-        let ownerFound = false;
-        for (const edge of queries.getIncomingEdges(node.id, ['contains'])) {
-          const owner = queries.getNodeById(edge.source);
-          addTypeImpact(owner);
-          ownerFound = ownerFound || !!owner;
-        }
-        // Out-of-line definitions are not always attached by `contains`; use
-        // their verified receiver name to find the class and its subclasses.
-        if (!ownerFound) {
-          const key = cppLastTwoSegments(node.qualifiedName);
-          const receiver = key.slice(0, key.lastIndexOf('::'));
-          if (receiver) {
-            for (const candidate of queries.getNodesByName(receiver)) {
-              addTypeImpact(candidate);
-            }
+      }
+    }
+
+    // Pass 2: resolve owners only for C++ methods not already claimed by a
+    // class/struct in the same file (primarily out-of-line `.cpp` definitions).
+    for (const node of fileNodes) {
+      if (node.language !== 'cpp' || node.kind !== 'method') continue;
+      if (ownedMethodIdsInFile.has(node.id)) continue;
+      let ownerFound = false;
+      for (const edge of queries.getIncomingEdges(node.id, ['contains'])) {
+        const owner = fileNodesById.get(edge.source) ?? queries.getNodeById(edge.source);
+        addTypeImpact(owner);
+        ownerFound = ownerFound || !!owner;
+      }
+      // Out-of-line definitions are not always attached by `contains`; use
+      // their verified receiver name (deduplicated across methods) to find the
+      // class and its subclasses.
+      if (!ownerFound) {
+        const key = cppLastTwoSegments(node.qualifiedName);
+        const receiver = key.slice(0, key.lastIndexOf('::'));
+        if (receiver && !visitedReceivers.has(receiver)) {
+          visitedReceivers.add(receiver);
+          for (const candidate of queries.getNodesByName(receiver)) {
+            addTypeImpact(candidate);
           }
         }
       }
@@ -2278,15 +2324,39 @@ export async function synthesizeIncrementalCCppEdges(
   // method name once, then partition by the same Class::method key used by
   // pairing. Re-querying all peers for every class made this phase quadratic.
   // Pre-seed the map to preserve the previous scoped-key/edge emission order.
-  const methodGroups = new Map<string, Node[]>([...cppMethods.keys()].map(key => [key, []]));
+  const methodGroups = new Map<string, CppDeclDefMethodLike[]>(
+    [...cppMethods.keys()].map(key => [key, []])
+  );
   const uniqueMethodNames = [...new Set(cppMethods.values())];
   if (
+    uniqueMethodNames.length > 2_000 &&
+    typeof queries.iterateCppMethodDeclDefNodes === 'function'
+  ) {
+    // On large branch switches with thousands of unique method names, a single
+    // streaming scan of C++ method rows (~0.7s on 450K methods) is faster than
+    // hundreds of chunked `IN (...)` index probes and avoids `getNodesByIds`.
+    let scanned = 0;
+    for (const m of queries.iterateCppMethodDeclDefNodes()) {
+      const key = cppLastTwoSegments(m.qualifiedName);
+      if (key) methodGroups.get(key)?.push(m);
+      if ((++scanned & 0x1fff) === 0) await yieldIfNeeded();
+    }
+  } else if (typeof queries.getCppDeclDefMethodsByNames === 'function') {
+    for (let i = 0; i < uniqueMethodNames.length; i += 500) {
+      const rows = queries.getCppDeclDefMethodsByNames(uniqueMethodNames.slice(i, i + 500));
+      for (const row of rows) {
+        const key = cppLastTwoSegments(row.qualifiedName);
+        if (key) methodGroups.get(key)?.push(row);
+      }
+      await yieldIfNeeded();
+    }
+  } else if (
     typeof queries.getCppMethodStubsByNames === 'function' &&
     typeof queries.getNodesByIds === 'function'
   ) {
     const matchedStubs: Array<{ id: string; key: string }> = [];
-    for (let i = 0; i < uniqueMethodNames.length; i += 100) {
-      const stubs = queries.getCppMethodStubsByNames(uniqueMethodNames.slice(i, i + 100));
+    for (let i = 0; i < uniqueMethodNames.length; i += 500) {
+      const stubs = queries.getCppMethodStubsByNames(uniqueMethodNames.slice(i, i + 500));
       for (const stub of stubs) {
         const key = cppLastTwoSegments(stub.qualifiedName);
         if (methodGroups.has(key)) matchedStubs.push({ id: stub.id, key });

@@ -30,6 +30,7 @@ function seedFailed(count: number, language = 'cpp'): void {
 
 describe('safe-comment retry integration', () => {
   it('establishes a cold baseline, scans multiple batches, retains foreign refs and falls back on code changes', async () => {
+    vi.stubEnv('CODEGRAPH_SYNC_RETRY_SYMBOL_DIFF', '0');
     const code = 'int target(void) { return 1; }\n';
     write('provider.c', code);
     write('caller.cpp', 'int caller() { return 0; }\n');
@@ -56,6 +57,7 @@ describe('safe-comment retry integration', () => {
     await cg.sync({ paths: ['provider.c'], verbose: true });
     expect(retryLog(log).at(-1)).toMatch(/mode=full .*scanned=304 attempted=304 skipped=0/);
     vi.unstubAllEnvs();
+    vi.stubEnv('CODEGRAPH_SYNC_RETRY_SYMBOL_DIFF', '0');
 
     log.mockClear();
     write('provider.c', code.replace('return 1', 'return 200'));
@@ -69,7 +71,7 @@ describe('safe-comment retry integration', () => {
     cg = CodeGraph.initSync(directory); await cg.indexAll();
     seedFailed(501);
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
-    write('provider.c', 'int target(void) { return 2; }\n');
+    write('provider.c', 'int target(int x) { return x + 2; }\n');
     await cg.sync({ paths: ['provider.c'], verbose: true });
     expect(retryLog(log).at(-1)).toMatch(/scanned=0 attempted=0 skipped=0 ceiling=500 skippedGroups=1 skippedByCeiling=501/);
     expect(raw().prepare("SELECT COUNT(*) n FROM unresolved_refs WHERE name_tail='target' AND status='failed'").get().n).toBe(501);

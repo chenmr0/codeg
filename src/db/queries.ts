@@ -3729,20 +3729,58 @@ WHERE e.kind = 'imports'
       return [];
     }
 
-    // Match refineCppOverload's scope: multiple C++ callables at one anchor.
-    // Other calls and synthesized (unstamped) edges are not affected by this
-    // guard. Failed calls need replay too when a blocking macro disappears.
-    const groups = `SELECT qualified_name,file_path,start_line,start_column,name FROM nodes
+    // Match refineCppOverload's exact scope: multiple C++ callables at one anchor
+    // containing NO non-static methods (refineCppOverload unconditionally returns
+    // null for any group with a non-static method, independent of macros).
+    // Pre-filtering to functions + static methods avoids grouping 450K+ non-static
+    // C++ methods on large repos; the second lookup excludes mixed static/non-static
+    // anchors for exact equivalence.
+    const candidateGroups = this.db.prepare(`
+      SELECT qualified_name, file_path, start_line, start_column, name
+      FROM nodes
+      WHERE language='cpp' AND (kind='function' OR (kind='method' AND is_static=1))
+      GROUP BY qualified_name, file_path, start_line, start_column
+      HAVING COUNT(*)>1
+    `).all() as Array<{
+      qualified_name: string;
+      file_path: string;
+      start_line: number;
+      start_column: number;
+      name: string;
+    }>;
+
+    const hasNonStatic = this.db.prepare(`
+      SELECT 1 FROM nodes
+      WHERE language='cpp' AND kind='method' AND COALESCE(is_static,0)=0
+        AND qualified_name=? AND file_path=? AND start_line=? AND start_column=?
+      LIMIT 1
+    `);
+    const eligibleGroups = candidateGroups.filter(
+      (g) => !hasNonStatic.get(g.qualified_name, g.file_path, g.start_line, g.start_column),
+    );
+
+    if (eligibleGroups.length === 0) {
+      this.db.transaction(() => {
+        this.setMetadata(key, fingerprint);
+        publishClean();
+      })();
+      return [];
+    }
+
+    const findTargetIds = this.db.prepare(`
+      SELECT id FROM nodes
       WHERE language='cpp' AND kind IN ('function','method')
-      GROUP BY qualified_name,file_path,start_line,start_column HAVING COUNT(*)>1`;
-    const statement = this.db.prepare(`WITH overloads AS (${groups})
-      SELECT e.id,e.source,e.line,e.col,e.metadata,s.file_path FROM edges e
-      JOIN nodes s ON s.id=e.source JOIN nodes t ON t.id=e.target
-      JOIN overloads o ON o.qualified_name=t.qualified_name AND o.file_path=t.file_path
-        AND o.start_line=t.start_line AND o.start_column=t.start_column
-      WHERE e.kind='calls' AND s.language='cpp' AND e.id>?
-        AND json_type(CASE WHEN json_valid(e.metadata) THEN e.metadata ELSE '{}' END,'$.refName')='text'
-      ORDER BY e.id LIMIT 1000`);
+        AND qualified_name=? AND file_path=? AND start_line=? AND start_column=?
+    `);
+    const targetIds: string[] = [];
+    const groupNames = new Set<string>();
+    for (const g of eligibleGroups) {
+      groupNames.add(g.name);
+      for (const r of findTargetIds.all(g.qualified_name, g.file_path, g.start_line, g.start_column) as Array<{ id: string }>) {
+        targetIds.push(r.id);
+      }
+    }
+
     const insert = this.db.prepare(`INSERT INTO unresolved_refs
       (from_node_id,reference_name,reference_kind,line,col,file_path,language)
       SELECT ?,?,'calls',?,?,?,'cpp' WHERE NOT EXISTS (
@@ -3750,32 +3788,56 @@ WHERE e.kind = 'imports'
           AND reference_kind='calls' AND line=? AND col=?)`);
     const remove = this.db.prepare('DELETE FROM edges WHERE id=?');
     const files = new Set<string>();
-    let after = 0;
-    for (;;) {
-      const rows = statement.all(after) as Array<{
-        id:number; source:string; line:number|null; col:number|null; metadata:string; file_path:string;
+
+    // Drive incoming `calls` edges via idx_edges_target_kind instead of scanning
+    // every `calls` edge in the database.
+    for (let offset = 0; offset < targetIds.length; offset += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = targetIds.slice(offset, offset + SQLITE_PARAM_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db.prepare(`
+        SELECT e.id, e.source, e.line, e.col, e.metadata, s.file_path
+        FROM edges e
+        JOIN nodes s ON s.id = e.source
+        WHERE e.target IN (${placeholders})
+          AND e.kind = 'calls'
+          AND s.language = 'cpp'
+          AND e.metadata IS NOT NULL
+        ORDER BY e.id
+      `).all(...chunk) as Array<{
+        id: number; source: string; line: number | null; col: number | null; metadata: string; file_path: string;
       }>;
-      if (!rows.length) break;
-      this.db.transaction(() => {
-        for (const edge of rows) {
-          const metadata = safeJsonParse<Record<string, unknown>>(edge.metadata, {});
-          if (typeof metadata.refName !== 'string' || !metadata.refName || edge.line === null || edge.col === null) continue;
-          insert.run(edge.source,metadata.refName,edge.line,edge.col,edge.file_path,
-            edge.source,metadata.refName,edge.line,edge.col);
-          remove.run(edge.id);
-          files.add(edge.file_path);
-        }
-      })();
-      after = rows[rows.length-1]!.id;
-      await new Promise<void>(resolve => setImmediate(resolve));
+      if (rows.length > 0) {
+        this.db.transaction(() => {
+          for (const edge of rows) {
+            const metadata = safeJsonParse<Record<string, unknown>>(edge.metadata, {});
+            if (typeof metadata.refName !== 'string' || !metadata.refName || edge.line === null || edge.col === null) continue;
+            insert.run(edge.source, metadata.refName, edge.line, edge.col, edge.file_path,
+              edge.source, metadata.refName, edge.line, edge.col);
+            remove.run(edge.id);
+            files.add(edge.file_path);
+          }
+        })();
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
     }
+
+    const eligibleNames = [...groupNames];
     this.db.transaction(() => {
-      const failed = `language='cpp' AND reference_kind='calls' AND status='failed'
-        AND name_tail IN (SELECT name FROM (${groups}))`;
-      const rows = this.db.prepare(`SELECT DISTINCT file_path FROM unresolved_refs WHERE ${failed}`)
-        .all() as Array<{file_path:string}>;
-      for (const row of rows) files.add(row.file_path);
-      this.db.prepare(`UPDATE unresolved_refs SET status='pending',name_tail='' WHERE ${failed}`).run();
+      for (let offset = 0; offset < eligibleNames.length; offset += SQLITE_PARAM_CHUNK_SIZE) {
+        const chunk = eligibleNames.slice(offset, offset + SQLITE_PARAM_CHUNK_SIZE);
+        const placeholders = chunk.map(() => '?').join(',');
+        const rows = this.db.prepare(`
+          SELECT DISTINCT file_path FROM unresolved_refs
+          WHERE status='failed' AND name_tail IN (${placeholders})
+            AND language='cpp' AND reference_kind='calls'
+        `).all(...chunk) as Array<{ file_path: string }>;
+        for (const row of rows) files.add(row.file_path);
+        this.db.prepare(`
+          UPDATE unresolved_refs SET status='pending', name_tail=''
+          WHERE status='failed' AND name_tail IN (${placeholders})
+            AND language='cpp' AND reference_kind='calls'
+        `).run(...chunk);
+      }
       this.setMetadata(key, fingerprint);
       publishClean();
     })();
@@ -3957,7 +4019,7 @@ WHERE e.kind = 'imports'
     const stmt = this.db.prepare(
       `SELECT id, name, qualified_name, file_path, start_line, is_declaration, signature
        FROM nodes
-       WHERE kind = 'method' AND language = 'cpp' AND instr(qualified_name, '::') > 0`
+       WHERE kind = 'method' AND +language = 'cpp' AND instr(qualified_name, '::') > 0`
     );
     for (const row of stmt.iterate() as IterableIterator<{
       id: string;
@@ -3982,9 +4044,8 @@ WHERE e.kind = 'imports'
 
   /**
    * Narrow `(id, qualified_name)` lookup for incremental C++ decl-def synthesis:
-   * filters `kind = 'method' AND language = 'cpp'` in SQLite so common method
-   * names (`init`, `reset`, `read`, `write`) on header edits do not hydrate
-   * thousands of unrelated full `Node` rows into V8 heap.
+   * uses `+kind` / `+language` so SQLite drives the query via `idx_nodes_name`
+   * instead of scanning all `language = 'cpp'` rows per chunk.
    */
   getCppMethodStubsByNames(
     names: readonly string[]
@@ -3996,11 +4057,71 @@ WHERE e.kind = 'imports'
       const placeholders = chunk.map(() => '?').join(',');
       const rows = this.db
         .prepare(
-          `SELECT id, qualified_name FROM nodes WHERE name IN (${placeholders}) AND kind = 'method' AND language = 'cpp'`
+          `SELECT id, qualified_name FROM nodes WHERE name IN (${placeholders}) AND +kind = 'method' AND +language = 'cpp'`
         )
         .all(...chunk) as Array<{ id: string; qualified_name: string }>;
       for (const row of rows) {
         out.push({ id: row.id, qualifiedName: row.qualified_name });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Direct narrow projection for incremental `cppDeclDefEdges` synthesis:
+   * fetches only the columns required to match declarations and definitions in
+   * one `idx_nodes_name`-driven pass (avoiding both full-table `language='cpp'`
+   * scans and a second `SELECT * FROM nodes WHERE id IN (...)` hydration pass).
+   */
+  getCppDeclDefMethodsByNames(
+    names: readonly string[]
+  ): Array<{
+    id: string;
+    name: string;
+    qualifiedName: string;
+    filePath: string;
+    startLine: number;
+    isDeclaration: boolean;
+    signature?: string;
+  }> {
+    const out: Array<{
+      id: string;
+      name: string;
+      qualifiedName: string;
+      filePath: string;
+      startLine: number;
+      isDeclaration: boolean;
+      signature?: string;
+    }> = [];
+    if (names.length === 0) return out;
+    for (let i = 0; i < names.length; i += SQLITE_PARAM_CHUNK_SIZE) {
+      const chunk = names.slice(i, i + SQLITE_PARAM_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT id, name, qualified_name, file_path, start_line, is_declaration, signature
+           FROM nodes
+           WHERE name IN (${placeholders}) AND +kind = 'method' AND +language = 'cpp'`
+        )
+        .all(...chunk) as Array<{
+          id: string;
+          name: string;
+          qualified_name: string;
+          file_path: string;
+          start_line: number;
+          is_declaration: number;
+          signature: string | null;
+        }>;
+      for (const row of rows) {
+        out.push({
+          id: row.id,
+          name: row.name,
+          qualifiedName: row.qualified_name,
+          filePath: row.file_path,
+          startLine: row.start_line,
+          isDeclaration: row.is_declaration === 1,
+          signature: row.signature ?? undefined,
+        });
       }
     }
     return out;

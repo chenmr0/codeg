@@ -1893,13 +1893,14 @@ export class CodeGraph {
         }
 
         tailMark('changedRefsMs');
-        // Whole-file deletion cascades incoming edges from unchanged callers.
-        // The extraction layer resurrects stamped edges as pending references;
-        // resolve just those source files rather than sweeping the whole table.
+        // Whole-file deletion and modified-file signature changes cascade incoming
+        // edges from unchanged callers. The extraction layer resurrects stamped
+        // edges as pending references; resolve just those source files rather than
+        // sweeping the whole table or falling back to full-graph synthesis.
         const resurrectedRefCount = result.resurrectedReferenceSourceFiles?.length
           ? await this.resolver.resolveFilesAndPersist(result.resurrectedReferenceSourceFiles, (current, total) => {
             options.onProgress?.({ phase: 'resolving', current, total });
-          }, { batchSize: SYNC_REFERENCE_BATCH_SIZE, afterWrite }) : 0;
+          }, { nameLookup: 'sync', batchSize: SYNC_REFERENCE_BATCH_SIZE, afterWrite }) : 0;
 
         tailMark('resurrectedRefsMs');
         // A changed file may introduce a symbol needed by references in files
@@ -2111,13 +2112,18 @@ export class CodeGraph {
             }]);
           }
 
-          if (successfullyReindexedFiles.length > 0) {
+          const fallbackResurrected = this.orchestrator.drainResurrectedSourceFiles();
+          const fallbackResolveFiles = [...new Set([
+            ...successfullyReindexedFiles,
+            ...fallbackResurrected,
+          ])];
+          if (fallbackResolveFiles.length > 0) {
             // Drop any node/name/kind caches populated during the initial
             // `referenceFiles` resolution pass before re-resolving replaced nodes.
             this.resolver.clearCaches();
-            await this.resolver.resolveFilesAndPersist(successfullyReindexedFiles, (current, total) => {
+            await this.resolver.resolveFilesAndPersist(fallbackResolveFiles, (current, total) => {
               options.onProgress?.({ phase: 'resolving', current, total });
-            }, { batchSize: SYNC_REFERENCE_BATCH_SIZE, afterWrite });
+            }, { nameLookup: 'sync', batchSize: SYNC_REFERENCE_BATCH_SIZE, afterWrite });
           }
 
           // Only files whose replacement graph was actually stored are safe
