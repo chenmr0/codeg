@@ -59,6 +59,21 @@ export const CPP_LOW_VALUE_REF_TARGET_KINDS: ReadonlySet<string> = new Set([
   'constant',
 ]);
 
+export const CPP_TYPE_TARGET_KINDS: ReadonlySet<string> = new Set([
+  'class',
+  'struct',
+  'union',
+  'enum',
+  'type_alias',
+  'interface',
+  'trait',
+  'protocol',
+]);
+
+function isCppTypeRef(ref: UnresolvedRef): boolean {
+  return ref.referenceKind === 'type_of' && (ref.language === 'c' || ref.language === 'cpp');
+}
+
 interface MethodWordIndex {
   candidates: Node[];
   hasSameLang: boolean;
@@ -423,7 +438,7 @@ export function crossesKnownFamily(a: string, b: string): boolean {
  *    both-known filter so `.vue`/`.svelte` (own tag) importing `.ts` survives.
  */
 function applyLanguageGate(candidates: Node[], ref: UnresolvedRef): Node[] {
-  if (ref.referenceKind === 'references') {
+  if (ref.referenceKind === 'references' || ref.referenceKind === 'type_of') {
     return candidates.filter((c) => sameLanguageFamily(c.language, ref.language));
   }
   if (ref.referenceKind === 'instantiates') {
@@ -506,6 +521,12 @@ function applyTargetKindGate(candidates: Node[], ref: UnresolvedRef): Node[] {
   if (isCppInheritance(ref)) {
     return preferCppConcreteTypes(
       candidates.filter(n => n.kind === 'class' || n.kind === 'struct' || n.kind === 'type_alias'),
+      ref,
+    );
+  }
+  if (isCppTypeRef(ref)) {
+    return preferCppConcreteTypes(
+      candidates.filter((n) => CPP_TYPE_TARGET_KINDS.has(n.kind) && n.id !== ref.fromNodeId),
       ref,
     );
   }
@@ -834,6 +855,7 @@ export function matchByQualifiedName(
   const applyQualifiedGates =
     ref.referenceKind === 'instantiates' ||
     isCppInheritance(ref) ||
+    isCppTypeRef(ref) ||
     (ref.referenceKind === 'calls' && (ref.language === 'c' || ref.language === 'cpp') && isCallTargetGateEnabled()) ||
     (ref.referenceKind === 'references' && (ref.language === 'c' || ref.language === 'cpp') && isRefTargetGateEnabled());
   const qualifiedCandidates = context.getNodesByQualifiedName(lookupName);
@@ -955,9 +977,11 @@ function matchCppMacroNamespaced(
 
   const matches: Node[] = [];
   const dropLowValueRef = ref.referenceKind === 'references' && isRefTargetGateEnabled();
+  const typeRefOnly = isCppTypeRef(ref);
   for (const n of context.getNodesByName(name)) {
     if (n.language !== 'cpp' && n.language !== 'c') continue;
     if (!MACRO_NS_ALLOWED_KINDS.has(n.kind)) continue;
+    if (typeRefOnly && (!CPP_TYPE_TARGET_KINDS.has(n.kind) || n.id === ref.fromNodeId)) continue;
     if (dropLowValueRef && CPP_LOW_VALUE_REF_TARGET_KINDS.has(n.kind)) continue;
     if (ref.referenceKind === 'instantiates' && !isValidInstantiationTarget(n, ref)) continue;
     if (alias && n.qualifiedName === target) {
@@ -2860,13 +2884,14 @@ export function matchReference(
   // Try strategies in order of confidence
   let result: ResolvedRef | null;
 
-  // Construction expressions name types. Do not run file/receiver/call-chain
-  // strategies: a qualified `new A::B()` must not resolve to method `A::B`.
-  if (ref.referenceKind === 'instantiates' || isCppInheritance(ref)) {
+  // Construction expressions, C++ inheritance, and C/C++ AST type references name types.
+  // Do not run file/receiver/call-chain strategies: a qualified `A::B` must not resolve to method `A::B`.
+  if (ref.referenceKind === 'instantiates' || isCppInheritance(ref) || isCppTypeRef(ref)) {
     result = timeStage('nm:qualifiedName', () => matchByQualifiedName(ref, context));
     if (result) return result;
     result = timeStage('nm:exactName', () => matchByExactName(ref, context));
     if (result) return result;
+    if (isCppTypeRef(ref)) return null;
     return timeStage('nm:fuzzy', () => matchFuzzy(ref, context));
   }
 

@@ -103,19 +103,38 @@ export type CppBodyValueRefMode = 'all' | 'globals' | 'off';
  * bodies (`OB_SUCCESS`, `is_inited_`, `WARN`, `g_*`, file-scope vars). Qualified
  * `Scope::Name` identifiers and explicit `function_ref` (`&fn`) always stay ON.
  *
- * Defaults to `'off'` (qualified + `&fn` only). Opt in to `'globals'` or `'all'`/`'1'`/`'true'`/`'on'`.
+ * Defaults to `'globals'` (mutable file-scope vars + `g_*`/`s_*` globals + qualified + `&fn`).
+ * Override with `'off'`/`'0'`/`'false'`/`'none'` or `'all'`/`'1'`/`'true'`/`'on'`.
  */
 export function getCppBodyValueRefMode(
   raw: string | undefined = process.env.CODEGRAPH_CPP_BODY_VALUE_REFS,
 ): CppBodyValueRefMode {
   const normalized = raw?.trim().toLowerCase() ?? '';
+  if (normalized === 'off' || normalized === '0' || normalized === 'false' || normalized === 'none') {
+    return 'off';
+  }
   if (normalized === 'all' || normalized === '1' || normalized === 'true' || normalized === 'on') {
     return 'all';
   }
-  if (normalized === 'globals') {
-    return 'globals';
+  return 'globals';
+}
+
+/**
+ * AST-level C/C++ type references (`struct`/`class`/`union` member types,
+ * `typedef`/`using` targets, function-body local declaration types, casts,
+ * `sizeof(T)`), emitted as `type_of` and persisted as deduplicated `references`
+ * edges targeting concrete type definitions (including lowercase C structs/typedefs).
+ *
+ * Enabled by default; disable with `CODEGRAPH_CPP_TYPE_REFS=0|false|off|none`.
+ */
+export function isCppTypeRefsEnabled(
+  raw: string | undefined = process.env.CODEGRAPH_CPP_TYPE_REFS,
+): boolean {
+  const normalized = raw?.trim().toLowerCase() ?? '';
+  if (normalized === '0' || normalized === 'false' || normalized === 'off' || normalized === 'none') {
+    return false;
   }
-  return 'off';
+  return true;
 }
 
 /**
@@ -312,6 +331,7 @@ export function getPruningScopeKey(): string {
     `;pi=${isPruneImportNodesEnabled() ? '1' : '0'}` +
     `;de=${isDedupEdgesEnabled() ? '1' : '0'}` +
     `;rg=${isRefTargetGateEnabled() ? '1' : '0'}` +
-    `;ta=${getCppTemplateArgsMode()}`
+    `;ta=${getCppTemplateArgsMode()}` +
+    `;tr=${isCppTypeRefsEnabled() ? '1' : '0'}`
   );
 }

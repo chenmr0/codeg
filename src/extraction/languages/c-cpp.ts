@@ -50,6 +50,190 @@ export function stripCppTemplateArgs(text: string): string {
   return out.replace(/\s+/g, ' ').trim();
 }
 
+/** C and C++ specifiers that define a class-like type, or an enum, when they carry a body. */
+const CLASS_LIKE_SPECIFIERS = new Set(['class_specifier', 'struct_specifier', 'union_specifier', 'enum_specifier']);
+
+/** Conditional compilation wrappers a class/struct body can hold members in. */
+const MEMBER_CONDITIONALS = new Set(['preproc_if', 'preproc_ifdef', 'preproc_else', 'preproc_elif', 'preproc_elifdef']);
+
+/** Computed types (`decltype(x)`, `auto`) that name no declared type symbol. */
+const COMPUTED_TYPE_SPECIFIERS = new Set(['decltype', 'placeholder_type_specifier']);
+
+/**
+ * Standard C/C++, POSIX, and kernel BTF primitive typedefs that should never
+ * emit project-wide type reference edges (prevents noise edges into shims or
+ * giant kernel headers such as `vmlinux.h`).
+ */
+const C_STANDARD_TYPE_NAME = /^(?:(?:::\s*)?std\s*::|(?:_Bool|_Complex|bool|wchar_t|char(?:8|16|32)_t|u?int(?:8|16|32|64|max|ptr)_t|u?int_(?:least|fast)\d+_t|s?size_t|ptrdiff_t|max_align_t|nullptr_t|time_t|clock_t|pid_t|uid_t|gid_t|off_t|socklen_t|mode_t|dev_t|ino_t|sigset_t|va_list|FILE|DIR|pthread_[a-z_]+_t|u_(?:char|short|int|long)|uint|ulong|ushort|__(?:u|s|le|be)(?:8|16|32|64)|[us](?:8|16|32|64)))$/;
+
+/** True when `name` is a standard C/C++/POSIX/kernel primitive typedef. */
+export function isStandardCTypeName(name: string): boolean {
+  return C_STANDARD_TYPE_NAME.test(name);
+}
+
+function innerDeclarator(declarator: SyntaxNode): SyntaxNode | null {
+  return getChildByField(declarator, 'declarator') ?? declarator.namedChild(0);
+}
+
+function declaresMemberFunction(declarator: SyntaxNode): boolean {
+  let d: SyntaxNode | null = declarator;
+  while (d && (d.type === 'pointer_declarator' || d.type === 'reference_declarator')) d = innerDeclarator(d);
+  return d?.type === 'function_declarator' && getChildByField(d, 'declarator')?.type !== 'parenthesized_declarator';
+}
+
+/** True when `specifier` is an unnamed struct/union/enum nested directly inside a field_declaration. */
+export function isUnnamedMemberType(specifier: SyntaxNode): boolean {
+  return !getChildByField(specifier, 'name') && specifier.parent?.type === 'field_declaration';
+}
+
+/** A type name written in a C/C++ AST type position and the syntax node where it appears. */
+export interface CTypeName {
+  name: string;
+  node: SyntaxNode;
+}
+
+/**
+ * Extract the type names referenced by a C/C++ class, struct, or union's
+ * member declarations (fields, function-pointer parameters, unnamed nested
+ * struct/union members, and template arguments — including inside `std::*`).
+ */
+export function cMemberTypeNames(
+  specifier: SyntaxNode,
+  ownName: string,
+  source: string,
+  extraSkip?: Iterable<string>,
+): CTypeName[] {
+  const names: CTypeName[] = [];
+  const own = new Set<string>([ownName]);
+  const tag = getChildByField(specifier, 'name');
+  if (tag) own.add(stripCppTemplateArgs(getNodeText(tag, source)));
+  if (extraSkip) {
+    for (const s of extraSkip) own.add(s);
+  }
+  const body = getChildByField(specifier, 'body');
+  if (body) collectMemberTypeNames(body, own, source, names);
+  return names;
+}
+
+/**
+ * Extract the type names referenced by a C `typedef` or C++ `using` alias
+ * declaration (e.g. `typedef struct smf_sess_s smf_sess_t;`, `using V = std::vector<Foo>;`).
+ */
+export function cAliasTypeNames(
+  alias: SyntaxNode,
+  ownName: string,
+  source: string,
+  extraSkip?: Iterable<string>,
+): CTypeName[] {
+  const names: CTypeName[] = [];
+  const own = new Set<string>([ownName]);
+  if (extraSkip) {
+    for (const s of extraSkip) own.add(s);
+  }
+  const type = getChildByField(alias, 'type');
+  if (type) collectCTypeNames(type, own, source, names);
+  for (const declarator of alias.childrenForFieldName('declarator')) {
+    if (declarator) collectDeclaratorTypeNames(declarator, own, source, names);
+  }
+  return names;
+}
+
+/**
+ * Extract the type names referenced inside a C/C++ type AST subtree
+ * (`declaration.type`, `type_descriptor`, etc.), skipping inline type
+ * definitions that carry their own body (`struct Local { ... } x;`).
+ */
+export function cTypeNamesInNode(
+  node: SyntaxNode,
+  source: string,
+  own: ReadonlySet<string> = EMPTY_OWN_SET,
+): CTypeName[] {
+  if (CLASS_LIKE_SPECIFIERS.has(node.type) && getChildByField(node, 'body') !== null) {
+    return [];
+  }
+  const names: CTypeName[] = [];
+  collectCTypeNames(node, own, source, names);
+  return names;
+}
+
+const EMPTY_OWN_SET: ReadonlySet<string> = new Set();
+
+function collectMemberTypeNames(
+  list: SyntaxNode,
+  own: ReadonlySet<string>,
+  source: string,
+  names: CTypeName[],
+): void {
+  for (const child of list.namedChildren) {
+    if (MEMBER_CONDITIONALS.has(child.type)) {
+      collectMemberTypeNames(child, own, source, names);
+      continue;
+    }
+    if (child.type !== 'field_declaration') continue;
+    const type = getChildByField(child, 'type');
+    if (!type) continue;
+    const declarators = child.childrenForFieldName('declarator').filter((d: SyntaxNode | null): d is SyntaxNode => !!d);
+    const unnamedBody = CLASS_LIKE_SPECIFIERS.has(type.type) && !getChildByField(type, 'name')
+      ? getChildByField(type, 'body')
+      : null;
+    if (unnamedBody) collectMemberTypeNames(unnamedBody, own, source, names);
+    else if (declarators.length > 0) collectCTypeNames(type, own, source, names);
+    for (const declarator of declarators) {
+      if (!declaresMemberFunction(declarator)) collectDeclaratorTypeNames(declarator, own, source, names);
+    }
+  }
+}
+
+function collectDeclaratorTypeNames(
+  declarator: SyntaxNode,
+  own: ReadonlySet<string>,
+  source: string,
+  names: CTypeName[],
+): void {
+  if (declarator.type === 'function_declarator') {
+    const parameters = getChildByField(declarator, 'parameters');
+    if (parameters) collectCTypeNames(parameters, own, source, names);
+  }
+  if (!declarator.type.endsWith('declarator')) return;
+  const inner = innerDeclarator(declarator);
+  if (inner) collectDeclaratorTypeNames(inner, own, source, names);
+}
+
+function collectCTypeNames(
+  node: SyntaxNode,
+  own: ReadonlySet<string>,
+  source: string,
+  names: CTypeName[],
+): void {
+  if (COMPUTED_TYPE_SPECIFIERS.has(node.type)) return;
+  if (node.type === 'type_identifier' || node.type === 'qualified_identifier' || node.type === 'template_type') {
+    const name = stripCppTemplateArgs(getNodeText(node, source)).trim();
+    if (name && !own.has(name) && !C_STANDARD_TYPE_NAME.test(name)) names.push({ name, node });
+    collectTemplateArguments(node, own, source, names);
+    return;
+  }
+  if (CLASS_LIKE_SPECIFIERS.has(node.type)) {
+    // Skip inline type definitions (`struct S { ... }`); only tag references (`struct S *p`) name another type.
+    if (getChildByField(node, 'body') !== null) return;
+    const tag = getChildByField(node, 'name');
+    if (tag) collectCTypeNames(tag, own, source, names);
+    return;
+  }
+  for (const c of node.namedChildren) collectCTypeNames(c, own, source, names);
+}
+
+function collectTemplateArguments(
+  node: SyntaxNode,
+  own: ReadonlySet<string>,
+  source: string,
+  names: CTypeName[],
+): void {
+  for (const c of node.namedChildren) {
+    if (c.type === 'template_argument_list') collectCTypeNames(c, own, source, names);
+    else if (c.type === 'qualified_identifier' || c.type === 'template_type') collectTemplateArguments(c, own, source, names);
+  }
+}
+
 function cppQualifiedIdName(qid: SyntaxNode): SyntaxNode | null {
   let name: SyntaxNode | null = qid;
   while (name?.type === 'qualified_identifier') name = getChildByField(name, 'name');

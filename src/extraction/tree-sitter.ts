@@ -21,7 +21,15 @@ import { generateNodeId, getNodeText, getChildByField, getPrecedingDocstring } f
 import type { LanguageExtractor, ExtractorContext } from './tree-sitter-types';
 import { EXTRACTORS } from './languages';
 import { NestedIntervals, scanCppBraceScopes, type CppBraceScopes } from './languages/cpp-brace-scopes';
-import { stripCppTemplateArgs } from './languages/c-cpp';
+import {
+  cAliasTypeNames,
+  cMemberTypeNames,
+  cTypeNamesInNode,
+  isStandardCTypeName,
+  isUnnamedMemberType,
+  stripCppTemplateArgs,
+  type CTypeName,
+} from './languages/c-cpp';
 import { FN_REF_SPECS, captureFnRefCandidates, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile } from './generated-detection';
 import { LiquidExtractor } from './liquid-extractor';
@@ -54,6 +62,7 @@ import { CppTypeBindings } from './cpp-type-bindings';
 import { cppIdentityTokens, isCppIdentityIdentifier } from './c-cpp-macro-types';
 import {
   getCppBodyValueRefMode,
+  isCppTypeRefsEnabled,
   isPruneMacroCallsEnabled,
   isSymbolKindEnabled,
 } from './symbol-scope';
@@ -4388,6 +4397,7 @@ export class TreeSitterExtractor {
 
     // Extract extends/implements
     this.extractInheritance(node, classNode.id);
+    this.extractCMemberTypeRefs(node, classNode);
 
     // C# primary-constructor parameter dependencies (`class Svc(IRepo r, …)`).
     this.extractCsharpPrimaryCtorParamRefs(node, classNode.id);
@@ -4604,6 +4614,7 @@ export class TreeSitterExtractor {
       this.openCppClassScope(structNode, body);
       // Extract inheritance (e.g. Swift: struct HTTPMethod: RawRepresentable)
       this.extractInheritance(node, structNode.id);
+      this.extractCMemberTypeRefs(node, structNode);
 
       // C# primary-constructor parameter dependencies (`struct P(int x)`, and
       // `record struct M(decimal Amount)` which the grammar nests here).
@@ -4619,6 +4630,61 @@ export class TreeSitterExtractor {
       }
     }
     if (structNode && !anonymousName) this.popScope();
+  }
+
+  /** Collect active enclosing template type parameter names (O(scope depth)). */
+  private collectEnclosingTypeParameters(extra?: readonly string[]): Set<string> | undefined {
+    let params: Set<string> | undefined;
+    for (let i = 0; i < this.nodeStack.length; i++) {
+      const tp = this.scopeNodeAt(i)?.typeParameters;
+      if (tp) {
+        params ??= new Set<string>();
+        for (const p of tp) params.add(p);
+      }
+    }
+    if (extra) {
+      params ??= new Set<string>();
+      for (const p of extra) params.add(p);
+    }
+    return params;
+  }
+
+  /**
+   * Emit deduplicated C/C++ AST-extracted type references (`referenceKind: 'type_of'`)
+   * for a class/struct/union's member declarations.
+   */
+  private extractCMemberTypeRefs(specifier: SyntaxNode, owner: Node): void {
+    if (
+      (this.language !== 'c' && this.language !== 'cpp') ||
+      !isCppTypeRefsEnabled() ||
+      isUnnamedMemberType(specifier)
+    ) {
+      return;
+    }
+    const skip = this.collectEnclosingTypeParameters(owner.typeParameters);
+    this.pushCTypeRefs(cMemberTypeNames(specifier, owner.name, this.source, skip), owner.id);
+  }
+
+  /**
+   * Push deduplicated C/C++ AST type references (`referenceKind: 'type_of'`) onto
+   * `unresolvedReferences`. Skips single-char names (untracked template params).
+   */
+  private pushCTypeRefs(
+    types: readonly CTypeName[],
+    ownerId: string,
+    seen: Set<string> = new Set<string>(),
+  ): void {
+    for (const { name, node } of types) {
+      if (name.length < 2 || seen.has(name)) continue;
+      seen.add(name);
+      this.unresolvedReferences.push({
+        fromNodeId: ownerId,
+        referenceName: name,
+        referenceKind: 'type_of',
+        line: node.startPosition.row + 1,
+        column: node.startPosition.column,
+      });
+    }
   }
 
   /**
@@ -6076,6 +6142,7 @@ export class TreeSitterExtractor {
         if (anonymousName) this.createNode('struct', anonymousName, typeChild);
         // Extract struct embedding (e.g. Go: `type DB struct { *Head; Queryable }`)
         this.extractInheritance(typeChild, structNode.id);
+        this.extractCMemberTypeRefs(typeChild, structNode);
         const body = getChildByField(typeChild, this.extractor.bodyField) || typeChild;
         for (let i = 0; i < body.namedChildCount; i++) {
           const child = body.namedChild(i);
@@ -6140,6 +6207,16 @@ export class TreeSitterExtractor {
       docstring,
       isExported,
     });
+
+    // C/C++ `typedef` and `using` alias target type references (`type_of` -> `references`).
+    if (
+      typeAliasNode &&
+      (this.language === 'c' || this.language === 'cpp') &&
+      isCppTypeRefsEnabled()
+    ) {
+      const skip = this.collectEnclosingTypeParameters(typeAliasNode.typeParameters);
+      this.pushCTypeRefs(cAliasTypeNames(node, name, this.source, skip), typeAliasNode.id);
+    }
 
     // Extract type references from the alias value (e.g., `type X = ITextModel | null`)
     if (typeAliasNode && this.TYPE_ANNOTATION_LANGUAGES.has(this.language)) {
@@ -7738,16 +7815,25 @@ export class TreeSitterExtractor {
     // Deduplicate C/C++ body `references` per function so repeated mentions of
     // constants/fields (`OB_SUCCESS`, `inited_`) emit one ref per callable.
     const seenBodyRefNames = (this.language === 'c' || this.language === 'cpp') ? new Set<string>() : null;
+    const cppTypeRefsEnabled =
+      (this.language === 'c' || this.language === 'cpp') && isCppTypeRefsEnabled();
+    // Deduplicate C/C++ AST type references per function, pre-seeded with
+    // enclosing template type parameters (`T`, `Key`, `Allocator`) so template
+    // params inside bodies never emit spurious `type_of` refs.
+    const seenBodyTypeRefNames = cppTypeRefsEnabled
+      ? (this.collectEnclosingTypeParameters() ?? new Set<string>())
+      : null;
     const cppBodyValueRefMode =
       this.language === 'c' || this.language === 'cpp' ? getCppBodyValueRefMode() : 'all';
-    // File-scope variables/constants already extracted in this TU, so genuine
-    // lowercase C/C++ file-scope globals without `g_` prefix still emit refs.
+    // Mutable file-scope variables already extracted in this TU, so genuine
+    // lowercase C/C++ file-scope globals without `g_` prefix still emit refs
+    // (excludes `constant` to keep macro/const noise at zero).
     let fileScopeVarNames: Set<string> | null = null;
     const isKnownFileScopeVar = (ident: string): boolean => {
       if (!fileScopeVarNames) {
         fileScopeVarNames = new Set<string>();
         for (const n of this.nodes) {
-          if (n.kind === 'variable' || n.kind === 'constant') fileScopeVarNames.add(n.name);
+          if (n.kind === 'variable') fileScopeVarNames.add(n.name);
         }
       }
       return fileScopeVarNames.has(ident);
@@ -7852,10 +7938,17 @@ export class TreeSitterExtractor {
         if (instantiates) this.extractInstantiation(node);
         const callerId = this.nodeStack[this.nodeStack.length - 1];
         const typeNode = getChildByField(node, 'type');
-        if (callerId && typeNode && arities.length > 0) {
+        if (typeNode && (instantiates || (callerId && arities.length > 0))) {
           const className = stripCppTemplateArgs(getNodeText(typeNode, this.source)).replace(/\s+/g, '');
           const name = className.split('::').filter(Boolean).pop();
-          if (name) {
+          if (instantiates && seenBodyTypeRefNames && className) {
+            // Avoid emitting a redundant `references` edge alongside `instantiates`
+            // for the same stack-constructed class (template args inside `<...>`
+            // still emit `type_of` below).
+            seenBodyTypeRefNames.add(className);
+            if (name) seenBodyTypeRefNames.add(name);
+          }
+          if (callerId && arities.length > 0 && name) {
             for (const arity of arities) {
               this.unresolvedReferences.push({
                 fromNodeId: callerId,
@@ -7864,6 +7957,73 @@ export class TreeSitterExtractor {
                 line: node.startPosition.row + 1,
                 column: node.startPosition.column,
               });
+            }
+          }
+        }
+      }
+
+      // C/C++ AST-level type references inside function bodies:
+      // local declaration types (`smf_sess_t *s`, `std::vector<Foo> v`),
+      // casts / template type args (`(T*)p`, `static_cast<T>`, `make_shared<T>`),
+      // `sizeof(T)` bare-type expressions, and explicit destructor calls (`p->~T()`).
+      if (seenBodyTypeRefNames && this.nodeStack.length > 0) {
+        const ownerId = this.nodeStack[this.nodeStack.length - 1];
+        if (ownerId) {
+          if (nodeType === 'declaration') {
+            const typeNode = getChildByField(node, 'type');
+            if (typeNode) {
+              this.pushCTypeRefs(
+                cTypeNamesInNode(typeNode, this.source, seenBodyTypeRefNames),
+                ownerId,
+                seenBodyTypeRefNames,
+              );
+            }
+          } else if (nodeType === 'type_descriptor') {
+            this.pushCTypeRefs(
+              cTypeNamesInNode(node, this.source, seenBodyTypeRefNames),
+              ownerId,
+              seenBodyTypeRefNames,
+            );
+          } else if (nodeType === 'sizeof_expression') {
+            if (!getChildByField(node, 'type')) {
+              const val = getChildByField(node, 'value');
+              const inner =
+                val?.type === 'parenthesized_expression' && val.namedChildCount === 1
+                  ? val.namedChild(0)
+                  : null;
+              if (inner?.type === 'identifier') {
+                const name = getNodeText(inner, this.source).trim();
+                if (
+                  name.length >= 3 &&
+                  !this.currentLocalNames.has(name) &&
+                  !isStandardCTypeName(name) &&
+                  !seenBodyTypeRefNames.has(name)
+                ) {
+                  seenBodyTypeRefNames.add(name);
+                  this.unresolvedReferences.push({
+                    fromNodeId: ownerId,
+                    referenceName: name,
+                    referenceKind: 'type_of',
+                    line: inner.startPosition.row + 1,
+                    column: inner.startPosition.column,
+                  });
+                }
+              }
+            }
+          } else if (nodeType === 'destructor_name' && this.language === 'cpp') {
+            const idNode = node.namedChild(0);
+            if (idNode?.type === 'identifier') {
+              const name = getNodeText(idNode, this.source).trim();
+              if (name.length >= 2 && !isStandardCTypeName(name) && !seenBodyTypeRefNames.has(name)) {
+                seenBodyTypeRefNames.add(name);
+                this.unresolvedReferences.push({
+                  fromNodeId: ownerId,
+                  referenceName: name,
+                  referenceKind: 'type_of',
+                  line: idNode.startPosition.row + 1,
+                  column: idNode.startPosition.column,
+                });
+              }
             }
           }
         }
@@ -8052,12 +8212,10 @@ export class TreeSitterExtractor {
                 (identName.length > 2 && identName.startsWith('g_') && /^g_[a-zA-Z]/.test(identName)) ||
                 (identName.length > 2 && identName.startsWith('s_') && /^s_[a-zA-Z]/.test(identName));
               const isFieldReceiver = parent?.type === 'field_expression';
-              if (isGlobalPrefix) {
+              if (isGlobalPrefix || (identName.length > 2 && isKnownFileScopeVar(identName))) {
                 allow = true;
               } else if (!isFieldReceiver && identName.length > 2) {
                 if (cppBodyValueRefMode === 'all' && (identName.endsWith('_') || /^[A-Z]/.test(identName))) {
-                  allow = true;
-                } else if (isKnownFileScopeVar(identName)) {
                   allow = true;
                 }
               }

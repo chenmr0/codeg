@@ -39,6 +39,7 @@ import {
   clearNameMatcherMemos,
   clearNameMatcherSupertypeMemos,
   CPP_LOW_VALUE_REF_TARGET_KINDS,
+  CPP_TYPE_TARGET_KINDS,
 } from './name-matcher';
 import { resolveViaImport, resolveJvmImport, extractImportMappings, extractReExports, loadCppIncludeDirs, clearImportMappingCache, clearImportPathCache, isPhpIncludePathRef } from './import-resolver';
 import { detectFrameworks, isFrameworkEnabled } from './frameworks';
@@ -1424,6 +1425,43 @@ export class ReferenceResolver {
       return { outcome: 'unresolved' };
     }
 
+    // C/C++ AST-extracted type references (`struct`/`class`/`union` member types,
+    // `typedef`/`using` targets, function-body declaration types, casts, `sizeof(T)`).
+    // Resolve strictly to C/C++ type symbols (both uppercase and lowercase C types)
+    // without running framework/import/call-chain/fuzzy matchers.
+    if (ref.referenceKind === 'type_of' && (ref.language === 'c' || ref.language === 'cpp')) {
+      if (!this.hasAnyPossibleMatch(ref.referenceName)) {
+        if (pruneMacros && /^[A-Z][A-Z0-9_]+$/.test(ref.referenceName)) {
+          return { outcome: 'discarded' };
+        }
+        return { outcome: 'unresolved' };
+      }
+      const typeMatch = timeStage('cppTypeRef', () =>
+        this.gateLanguage(matchReference(ref, this.context), ref),
+      );
+      if (typeMatch) return { outcome: 'resolved', match: typeMatch };
+      if (pruneMacros) {
+        const lookupName = ref.referenceName.startsWith('::')
+          ? ref.referenceName.slice(2)
+          : ref.referenceName;
+        if (!lookupName.includes('::')) {
+          const named = this.context.getNodesByName(lookupName);
+          if (
+            (named.length > 0 && named.every((n) => !CPP_TYPE_TARGET_KINDS.has(n.kind))) ||
+            /^[A-Z][A-Z0-9_]+$/.test(lookupName)
+          ) {
+            return { outcome: 'discarded' };
+          }
+        } else {
+          const exact = this.context.getNodesByQualifiedName(lookupName);
+          if (exact.length > 0 && exact.every((n) => !CPP_TYPE_TARGET_KINDS.has(n.kind))) {
+            return { outcome: 'discarded' };
+          }
+        }
+      }
+      return { outcome: 'unresolved' };
+    }
+
     // Fast pre-filter: skip if no symbol with this name exists anywhere
     // AND the name doesn't match a local import. The import escape is
     // necessary because re-export rename chains (`import { login }
@@ -1617,7 +1655,9 @@ export class ReferenceResolver {
     const edges: Edge[] = [];
     for (const ref of ordered) {
       let kind: Edge['kind'] =
-        ref.original.referenceKind === 'function_ref'
+        ref.original.referenceKind === 'function_ref' ||
+        (ref.original.referenceKind === 'type_of' &&
+          (ref.original.language === 'c' || ref.original.language === 'cpp'))
           ? 'references'
           : ref.original.referenceKind;
 
@@ -2643,6 +2683,14 @@ export class ReferenceResolver {
       return null;
     }
     if (
+      ref.referenceKind === 'type_of' &&
+      (ref.language === 'c' || ref.language === 'cpp') &&
+      target &&
+      !CPP_TYPE_TARGET_KINDS.has(target.kind)
+    ) {
+      return null;
+    }
+    if (
       ref.referenceKind === 'references' &&
       (ref.language === 'c' || ref.language === 'cpp') &&
       isRefTargetGateEnabled() &&
@@ -2653,7 +2701,10 @@ export class ReferenceResolver {
     }
     const tgt = target?.language ?? this.getLanguageFromNodeId(result.targetNodeId);
     if (!tgt || !ref.language) return result;
-    if (ref.referenceKind === 'references' && !sameLanguageFamily(tgt, ref.language)) return null;
+    if (
+      (ref.referenceKind === 'references' || ref.referenceKind === 'type_of') &&
+      !sameLanguageFamily(tgt, ref.language)
+    ) return null;
     if (
       ref.referenceKind === 'instantiates' &&
       !sameInstantiationLanguageFamily(tgt, ref.language, ref.filePath)

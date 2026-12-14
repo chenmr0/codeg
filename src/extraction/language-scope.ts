@@ -5,6 +5,7 @@ import {
   getCppTemplateArgsMode,
   getSymbolScopeKey,
   isCallTargetGateEnabled,
+  isCppTypeRefsEnabled,
   isDedupEdgesEnabled,
   isPruneImportNodesEnabled,
   isPruneLeafContainsEnabled,
@@ -51,6 +52,7 @@ export function languageScopeWorkerEnv(): NodeJS.ProcessEnv {
     CODEGRAPH_DEDUP_EDGES: isDedupEdgesEnabled() ? '1' : '0',
     CODEGRAPH_REF_TARGET_GATE: isRefTargetGateEnabled() ? '1' : '0',
     CODEGRAPH_CPP_TEMPLATE_ARGS: getCppTemplateArgsMode(),
+    CODEGRAPH_CPP_TYPE_REFS: isCppTypeRefsEnabled() ? '1' : '0',
   };
 }
 
