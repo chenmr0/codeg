@@ -11,7 +11,7 @@ import { Worker } from 'worker_threads';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import type { UnresolvedReference } from '../types';
+import type { Edge, UnresolvedReference } from '../types';
 import { memoryBudgetBytes } from './memory-budget';
 import type { ResolvedRef, UnresolvedRef } from './types';
 import { languageScopeWorkerEnv } from '../extraction/language-scope';
@@ -27,14 +27,27 @@ export interface ResolverAdmissionResult {
   profile?: ResolveProfile;
 }
 
+export interface SynthPassResult {
+  edges: Edge[];
+  ms: number;
+}
+
 interface PoolWorker {
   worker: Worker;
   ready: Promise<void>;
   busy: number;
+  retired?: boolean;
 }
 
 interface Waiter {
   resolve: (result: ResolverAdmissionResult) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface SynthWaiter {
+  member: PoolWorker;
+  resolve: (result: SynthPassResult) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
@@ -121,10 +134,19 @@ export class ResolverPool {
   private readonly fileWorkers = new Map<string | undefined, PoolWorker>();
   private readonly taskQueue: QueuedTask[] = [];
   private readonly waiters = new Map<number, Waiter>();
+  private readonly synthWaiters = new Map<number, SynthWaiter>();
   private readonly recycleWaiters = new Map<number, () => void>();
   private nextId = 1;
   private failed: Error | null = null;
   private destroying = false;
+
+  get size(): number {
+    return this.workers.length;
+  }
+
+  get isHealthy(): boolean {
+    return !this.failed && !this.destroying && this.workers.length > 0;
+  }
 
   static worthParallel(batchLength: number): boolean {
     return batchLength >= MIN_PARALLEL_BATCH;
@@ -201,6 +223,8 @@ export class ResolverPool {
           id?: number;
           error?: string;
           result?: ResolverAdmissionResult;
+          edges?: Edge[];
+          ms?: number;
         };
         if (message.type === 'ready') {
           readyResolve();
@@ -217,6 +241,26 @@ export class ResolverPool {
           this.pump();
           return;
         }
+        if (message.type === 'synth-result' && message.id !== undefined && Array.isArray(message.edges)) {
+          member.busy = Math.max(0, member.busy - 1);
+          const waiter = this.synthWaiters.get(message.id);
+          if (waiter) {
+            this.synthWaiters.delete(message.id);
+            clearTimeout(waiter.timer);
+            waiter.resolve({ edges: message.edges, ms: message.ms ?? 0 });
+          }
+          return;
+        }
+        if (message.type === 'synth-error' && message.id !== undefined) {
+          member.busy = Math.max(0, member.busy - 1);
+          const waiter = this.synthWaiters.get(message.id);
+          if (waiter) {
+            this.synthWaiters.delete(message.id);
+            clearTimeout(waiter.timer);
+            waiter.reject(new Error(message.error || 'resolver worker synthesis failed'));
+          }
+          return;
+        }
         if (message.type === 'recycled' && message.id !== undefined) {
           const done = this.recycleWaiters.get(message.id);
           if (!done) return;
@@ -231,11 +275,12 @@ export class ResolverPool {
         }
       });
       worker.on('error', (error) => {
+        if (member.retired) return;
         readyReject(error);
         this.fail(error);
       });
       worker.on('exit', (code) => {
-        if (!this.destroying && code !== 0) {
+        if (!this.destroying && !member.retired && code !== 0) {
           const error = new Error(`resolver worker exited with code ${code}`);
           readyReject(error);
           this.fail(error);
@@ -334,9 +379,10 @@ export class ResolverPool {
 
   /**
    * Close and reopen every worker's read-only SQLite connection at a pool-idle
-   * boundary so WAL checkpoints advance without losing worker in-memory caches.
+   * boundary so WAL checkpoints advance without losing worker in-memory caches
+   * (or release all caches when transitioning to synthesis).
    */
-  async recycleWorkers(): Promise<void> {
+  async recycleWorkers(options: { clearCaches?: boolean } = {}): Promise<void> {
     if (this.failed) throw this.failed;
     await Promise.all(
       this.workers.map(
@@ -355,10 +401,59 @@ export class ResolverPool {
               clearTimeout(timer);
               resolve();
             });
-            member.worker.postMessage({ type: 'recycle', id });
+            member.worker.postMessage({
+              type: 'recycle',
+              id,
+              clearCaches: options.clearCaches,
+            });
           })
       )
     );
+  }
+
+  /**
+   * Terminate excess workers at an idle phase boundary (e.g. between batched
+   * resolution and parallel synthesis) to reclaim V8/SQLite memory immediately.
+   */
+  async trimWorkers(maxCount: number): Promise<void> {
+    if (this.failed || this.workers.length <= maxCount) return;
+    const excess = this.workers.splice(Math.max(1, maxCount));
+    this.fileWorkers.clear();
+    await Promise.all(
+      excess.map(async (member) => {
+        member.retired = true;
+        try {
+          await member.worker.terminate();
+        } catch {
+          // Already exited.
+        }
+      })
+    );
+  }
+
+  /**
+   * Run one named read-only synthesis pass on the least-busy worker.
+   * Rejects on pass/worker error so the caller can seamlessly retry on the main thread.
+   */
+  async runSynthPass(passName: string): Promise<SynthPassResult> {
+    if (this.failed) throw this.failed;
+    if (this.workers.length === 0) throw new Error('resolver pool has no active workers');
+    const member = this.workers.reduce((a, b) => (b.busy < a.busy ? b : a));
+    const id = this.nextId++;
+    member.busy++;
+    const timeoutMs = Math.max(resolverTaskTimeoutMs(), 300_000);
+    return new Promise<SynthPassResult>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!this.synthWaiters.delete(id)) return;
+        member.busy = Math.max(0, member.busy - 1);
+        const error = new Error(`resolver worker synth '${passName}' timed out after ${timeoutMs}ms`);
+        this.fail(error);
+        reject(error);
+      }, timeoutMs);
+      timer.unref?.();
+      this.synthWaiters.set(id, { member, resolve, reject, timer });
+      member.worker.postMessage({ type: 'synth', id, pass: passName });
+    });
   }
 
   private fail(error: Error): void {
@@ -368,6 +463,12 @@ export class ResolverPool {
       waiter.reject(this.failed);
     }
     this.waiters.clear();
+    for (const waiter of this.synthWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.member.busy = Math.max(0, waiter.member.busy - 1);
+      waiter.reject(this.failed);
+    }
+    this.synthWaiters.clear();
     for (const task of this.taskQueue.splice(0)) {
       task.reject(this.failed);
     }

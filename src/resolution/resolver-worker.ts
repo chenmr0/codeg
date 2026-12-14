@@ -18,6 +18,7 @@ import { parentPort } from 'worker_threads';
 import { createDatabase, type SqliteDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
 import { ReferenceResolver } from './index';
+import { runNamedSynthPass } from './callback-synthesizer';
 import type { UnresolvedReference } from '../types';
 
 if (!parentPort) {
@@ -32,10 +33,11 @@ let openedDbPath: string | null = null;
 
 type WorkerMessage =
   | { type: 'open'; dbPath: string; projectRoot: string }
-  | { type: 'recycle'; id: number }
-  | { type: 'resolve'; id: number; refs: UnresolvedReference[] };
+  | { type: 'recycle'; id: number; clearCaches?: boolean }
+  | { type: 'resolve'; id: number; refs: UnresolvedReference[] }
+  | { type: 'synth'; id: number; pass: string };
 
-port.on('message', (message: WorkerMessage) => {
+port.on('message', async (message: WorkerMessage) => {
   try {
     if (message.type === 'open') {
       openedDbPath = message.dbPath;
@@ -71,8 +73,34 @@ port.on('message', (message: WorkerMessage) => {
       db.pragma('query_only = ON');
       db.pragma('cache_size = -32000');
       queries.rebind(db);
-      resolver?.invalidateSupertypeCaches();
+      if (message.clearCaches) {
+        resolver?.clearCaches();
+      } else {
+        resolver?.invalidateSupertypeCaches();
+      }
       port.postMessage({ type: 'recycled', id: message.id });
+      return;
+    }
+
+    if (message.type === 'synth') {
+      if (!queries || !resolver) throw new Error('resolver worker received synth before open');
+      try {
+        const startedAt = Date.now();
+        const edges = await runNamedSynthPass(message.pass, queries, resolver.getContext());
+        resolver.clearCaches();
+        port.postMessage({
+          type: 'synth-result',
+          id: message.id,
+          edges,
+          ms: Date.now() - startedAt,
+        });
+      } catch (error) {
+        port.postMessage({
+          type: 'synth-error',
+          id: message.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
       return;
     }
 

@@ -21,7 +21,9 @@ interface Include {
 }
 
 const TARGET_CACHE_CAP = 65_536;
-const TRANSITIVE_INCLUDED_CAP = 512;
+const TRANSITIVE_INCLUDED_CAP = 8_192;
+const TRANSITIVE_INCLUDED_MIN_CAP = 512;
+const TRANSITIVE_INCLUDED_BUDGET_BYTES = 32 * 1024 * 1024;
 const INCLUDER_CACHE_CAP = 8_192;
 const SAME_STEM_CACHE_CAP = 32_768;
 /** Sentinel in `specTargets` for ambiguous specs (multiple matching paths) so we skip rescanning `byName`. */
@@ -44,12 +46,12 @@ interface Memo {
    */
   targetsByDirStem: Map<string, string[]> | null;
   /**
-   * Forward transitive closure (`callerFile -> all transitively included files`).
-   * Refs are processed in `callerFile` order with file-affinity dispatch, so a
-   * small LRU (512 callers ≈ ~20 MB/worker) achieves ~99.9% hit rate and avoids
-   * caching reverse closures for 50k+ candidate headers.
+   * Forward transitive closure (`file -> all transitively included files`), backed
+   * by compact `FileBitsetSet` bitsets so both caller files and candidate `.cpp`
+   * files (e.g. `findBestMatch` shared-header tie-breaking) stay hot in cache
+   * within a bounded ~32 MiB/worker budget instead of thrashing a 512-entry Set LRU.
    */
-  transitiveIncluded: LRUCache<string, ReadonlySet<string>>;
+  transitiveIncluded: LRUCache<string, ReadonlySet<string>> | null;
   /** Lazily inverted reverse graph, only built if legacy `cppIncluders()` is called directly. */
   directIncluders: Map<string, string[]> | null;
   fileToId: Map<string, number> | null;
@@ -148,7 +150,7 @@ function memoFor(context: ResolutionContext): Memo {
       targets: new LRUCache(TARGET_CACHE_CAP),
       directIncluded: null,
       targetsByDirStem: null,
-      transitiveIncluded: new LRUCache(TRANSITIVE_INCLUDED_CAP),
+      transitiveIncluded: null,
       directIncluders: null,
       fileToId: null,
       idToFile: null,
@@ -349,6 +351,31 @@ function ensureIncludeGraph(context: ResolutionContext, memo: Memo): {
   }
   memo.directIncluded = directIncluded;
   memo.targetsByDirStem = targetsByDirStem;
+  // Assign dense file IDs once for both forward (`cppTransitiveIncludes`) and
+  // reverse (`cppIncluders`) bitset closures.
+  const fileToId = new Map<string, number>();
+  const idToFile: string[] = [];
+  const register = (f: string): void => {
+    if (!fileToId.has(f)) {
+      fileToId.set(f, idToFile.length);
+      idToFile.push(f);
+    }
+  };
+  for (const [includer, targets] of directIncluded) {
+    register(includer);
+    for (let i = 0; i < targets.length; i++) {
+      register(targets[i]!);
+    }
+  }
+  memo.fileToId = fileToId;
+  memo.idToFile = idToFile;
+  memo.wordCount = Math.ceil(idToFile.length / 32);
+  const bytesPerBitset = Math.max(256, memo.wordCount * 4 + 128);
+  const transitiveCap = Math.max(
+    TRANSITIVE_INCLUDED_MIN_CAP,
+    Math.min(TRANSITIVE_INCLUDED_CAP, Math.floor(TRANSITIVE_INCLUDED_BUDGET_BYTES / bytesPerBitset)),
+  );
+  memo.transitiveIncluded = new LRUCache(transitiveCap);
   // Release temporary basename/spec lookup tables used only while constructing
   // the include graph (~120 MB/worker on 150k-file repos). They rebuild lazily
   // only if `cppIncludedFile()` is invoked directly afterwards.
@@ -365,28 +392,15 @@ function ensureReverseGraph(context: ResolutionContext, memo: Memo): Map<string,
   if (memo.directIncluders) return memo.directIncluders;
   const { directIncluded } = ensureIncludeGraph(context, memo);
   const directIncluders = new Map<string, string[]>();
-  const fileToId = new Map<string, number>();
-  const idToFile: string[] = [];
-  const register = (f: string): void => {
-    if (!fileToId.has(f)) {
-      fileToId.set(f, idToFile.length);
-      idToFile.push(f);
-    }
-  };
   for (const [includer, targets] of directIncluded) {
-    register(includer);
     for (let i = 0; i < targets.length; i++) {
       const target = targets[i]!;
-      register(target);
       let rev = directIncluders.get(target);
       if (!rev) directIncluders.set(target, [includer]);
       else rev.push(includer);
     }
   }
   memo.directIncluders = directIncluders;
-  memo.fileToId = fileToId;
-  memo.idToFile = idToFile;
-  memo.wordCount = Math.ceil(idToFile.length / 32);
   return directIncluders;
 }
 
@@ -399,31 +413,46 @@ export function cppDirectIncludedFiles(filePath: string, context: ResolutionCont
 /**
  * Every indexed file that `filePath` `#include`s, directly or transitively.
  * Mathematically dual to `cppIncluders`: `target ∈ cppTransitiveIncludes(caller)`
- * iff `caller ∈ cppIncluders(target)`. Because resolution processes refs in
- * `caller` order, caching by `caller` achieves ~99.9% hit rate with ~20 MB/worker.
+ * iff `caller ∈ cppIncluders(target)`. Backed by a compact `FileBitsetSet`
+ * (`Uint32Array`) so bitwise-OR merges of cached closures are ~50x faster and
+ * memory per cached closure is ~80x smaller than `Set<string>`.
  */
 export function cppTransitiveIncludes(filePath: string, context: ResolutionContext): ReadonlySet<string> {
   const memo = memoFor(context);
-  const hit = memo.transitiveIncluded.get(filePath);
+  const hit = memo.transitiveIncluded?.get(filePath);
   if (hit) return hit;
   const { directIncluded } = ensureIncludeGraph(context, memo);
   const direct = directIncluded.get(filePath);
   if (!direct || direct.length === 0) return EMPTY_SET;
-  const visited = new Set<string>();
+  const fileToId = memo.fileToId!;
+  const idToFile = memo.idToFile!;
+  const cache = memo.transitiveIncluded!;
+  const bits = new Uint32Array(memo.wordCount);
+  let anyBit = false;
   const queue: string[] = [];
   for (let i = 0; i < direct.length; i++) {
     const next = direct[i]!;
-    if (next !== filePath && !visited.has(next)) {
-      visited.add(next);
-      queue.push(next);
-    }
+    if (next === filePath) continue;
+    const id = fileToId.get(next);
+    if (id === undefined) continue;
+    const w = id >>> 5;
+    const mask = 1 << (id & 31);
+    if ((bits[w]! & mask) !== 0) continue;
+    bits[w]! |= mask;
+    anyBit = true;
+    queue.push(next);
   }
   for (let i = 0; i < queue.length; i++) {
     const cur = queue[i]!;
-    const cached = memo.transitiveIncluded.get(cur);
-    if (cached) {
-      for (const h of cached) {
-        if (h !== filePath) visited.add(h);
+    const cached = cache.get(cur);
+    if (cached instanceof FileBitsetSet) {
+      const cb = cached.bits;
+      for (let w = 0; w < cb.length; w++) {
+        const v = cb[w]!;
+        if (v !== 0) {
+          bits[w]! |= v;
+          anyBit = true;
+        }
       }
       continue;
     }
@@ -431,15 +460,25 @@ export function cppTransitiveIncludes(filePath: string, context: ResolutionConte
     if (!kids) continue;
     for (let j = 0; j < kids.length; j++) {
       const next = kids[j]!;
-      if (next !== filePath && !visited.has(next)) {
-        visited.add(next);
-        queue.push(next);
-      }
+      if (next === filePath) continue;
+      const id = fileToId.get(next);
+      if (id === undefined) continue;
+      const w = id >>> 5;
+      const mask = 1 << (id & 31);
+      if ((bits[w]! & mask) !== 0) continue;
+      bits[w]! |= mask;
+      anyBit = true;
+      queue.push(next);
     }
   }
-  if (visited.size === 0) return EMPTY_SET;
-  memo.transitiveIncluded.set(filePath, visited);
-  return visited;
+  const selfId = fileToId.get(filePath);
+  if (selfId !== undefined) {
+    bits[selfId >>> 5]! &= ~(1 << (selfId & 31));
+  }
+  if (!anyBit) return EMPTY_SET;
+  const result: ReadonlySet<string> = new FileBitsetSet(bits, fileToId, idToFile);
+  cache.set(filePath, result);
+  return result;
 }
 
 /** Headers in `filePath`'s folder with the same stem that `filePath` includes. */
@@ -449,7 +488,7 @@ export function cppIncludedHeadersBeside(filePath: string, context: ResolutionCo
   const candidates = targetsByDirStem.get(`${dirOf(filePath)}\0${stemOf(fileName(filePath))}`);
   if (!candidates || candidates.length === 0) return [];
   const includes = cppTransitiveIncludes(filePath, context);
-  if (includes.size === 0) return [];
+  if (includes === EMPTY_SET) return [];
   const found: string[] = [];
   for (const target of candidates) {
     if (target !== filePath && includes.has(target)) found.push(target);
@@ -479,7 +518,7 @@ export function cppIncluderChecker(
       lastCaller = callerFile;
       lastIncludes = cppTransitiveIncludes(callerFile, context);
     }
-    return lastIncludes.size > 0 && lastIncludes.has(targetFile);
+    return lastIncludes !== EMPTY_SET && lastIncludes.has(targetFile);
   };
 }
 
@@ -580,7 +619,7 @@ export function isCppReachableViaInclude(
   if (candidateFile === callerFile) return true;
   const callerIncludes = cppTransitiveIncludes(callerFile, context);
   if (callerIncludes.has(candidateFile)) return true;
-  if (callerIncludes.size === 0) return false;
+  if (callerIncludes === EMPTY_SET) return false;
   return cppSameStemHeaders(candidateFile, context).some(
     (header) => header === callerFile || callerIncludes.has(header),
   );

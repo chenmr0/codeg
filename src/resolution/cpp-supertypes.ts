@@ -43,33 +43,48 @@ function isCFamily(n: Node): boolean {
   return n.language === 'cpp' || n.language === 'c';
 }
 
-function seenFrom(site: CppNameSite, context: ResolutionContext): (n: Node) => boolean {
+type CppVisiblePredicate = ((n: Node) => boolean) & { readonly hasSees?: boolean };
+
+function seenFrom(site: CppNameSite, context: ResolutionContext): CppVisiblePredicate {
   const visible = visibleFrom(site.file);
-  return (n) => {
+  const pred: ((n: Node) => boolean) & { hasSees?: boolean } = (n) => {
     if (!visible(n)) return false;
     if (site.sees && !site.sees(n)) return false;
     const fn = cppFunctionAround(n, context);
     return !fn || (fn.filePath === site.file && site.line >= fn.startLine && site.line <= fn.endLine);
   };
+  if (site.sees) pred.hasSees = true;
+  return pred;
 }
 
 const LOCAL_TO = new WeakMap<ResolutionContext, LRUCache<string, Node | null>>();
 
 function cppFunctionAround(cls: Node, context: ResolutionContext): Node | null {
+  // In C++, a namespace cannot be declared inside a function body.
+  if (cls.kind === 'namespace') return null;
+  const scope = cppParentScope(cls.qualifiedName);
+  if (!scope) return null;
+  // Fast path: if the parent scope is a known namespace or class/struct/union,
+  // it cannot be an enclosing function/method — avoids loading thousands of
+  // files via `getNodesInFile` and thrashing the resolver's node cache.
+  if (
+    context.hasCppNamespaceQualifiedName?.(scope) ||
+    context.hasCppClassQualifiedName?.(scope)
+  ) {
+    return null;
+  }
   let memo = LOCAL_TO.get(context);
   if (!memo) LOCAL_TO.set(context, (memo = new LRUCache(16_384)));
   const hit = memo.get(cls.id);
   if (hit !== undefined) return hit;
-  const scope = cppParentScope(cls.qualifiedName);
   // A function enclosing `cls` must live in `cls.filePath`; scanning the file's
   // nodes avoids querying thousands of repo-wide namespace nodes (e.g. `oceanbase`).
-  const fn = scope
-    ? context.getNodesInFile(cls.filePath).find((f) =>
-        f.qualifiedName === scope &&
-        (f.kind === 'function' || f.kind === 'method') &&
-        f.startLine <= cls.startLine &&
-        f.endLine >= cls.startLine) ?? null
-    : null;
+  const fn =
+    context.getNodesInFile(cls.filePath).find((f) =>
+      f.qualifiedName === scope &&
+      (f.kind === 'function' || f.kind === 'method') &&
+      f.startLine <= cls.startLine &&
+      f.endLine >= cls.startLine) ?? null;
   memo.set(cls.id, fn);
   return fn;
 }

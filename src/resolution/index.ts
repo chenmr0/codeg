@@ -331,6 +331,8 @@ export class ReferenceResolver {
   private cppMacroNames: Set<string> | null = null; // lazy superset of C/C++ macro names for O(1) gate
   private cppPureMacroNames: Set<string> | null = null; // lazy C/C++ macro names with no callable collision
   private cppClassQualifiedNames: Set<string> | null = null; // lazy C/C++ class/struct/union qualifiedNames
+  private cppNamespaceQualifiedNames: Set<string> | null = null; // lazy C/C++ namespace qualifiedNames
+  private cppPureHeaderNamespaces: { names: Set<string>; headerQualifiedNames: Set<string> } | null = null;
   private fileCache: LRUCache<string, string | null>; // per-file content cache
   private fileExistsMemo = new Map<string, boolean>(); // bounded negative/positive memo for fileExists
   private readonly textCache = new ResolutionTextCache();
@@ -519,6 +521,11 @@ export class ReferenceResolver {
     this.staticEdgeSnapshot = enabled;
   }
 
+  /** Expose the resolution context for read-only synthesis passes in workers. */
+  getContext(): ResolutionContext {
+    return this.context;
+  }
+
   /** Advance the supertype generation after a worker reopens a newer SQLite snapshot. */
   invalidateSupertypeCaches(): void {
     this.supertypeGeneration++;
@@ -542,6 +549,8 @@ export class ReferenceResolver {
     this.cppMacroNames = null;
     this.cppPureMacroNames = null;
     this.cppClassQualifiedNames = null;
+    this.cppNamespaceQualifiedNames = null;
+    this.cppPureHeaderNamespaces = null;
     this.fileCache.clear();
     this.fileExistsMemo.clear();
     this.textCache.clear();
@@ -630,32 +639,21 @@ export class ReferenceResolver {
         const cached = this.methodMatchCache.get(cacheKey);
         if (cached !== undefined) return cached;
 
-        let candidates = this.nameCache.get(methodName);
-        if (candidates === undefined) {
-          candidates = this.queries.getNodesByName(methodName);
-          this.nameCache.set(methodName, candidates);
-        }
-
         const want = `${typeName}::${methodName}`;
         let matches: Node[];
-        if (typeName.includes('::') || methodName.includes(':')) {
-          // Preserve the exact legacy predicate for shapes that cannot use the
-          // two-segment owner index.
-          matches = [];
-          for (const candidate of candidates) {
-            if (candidate.kind !== 'method' || candidate.language !== language) continue;
-            const qualifiedName = candidate.qualifiedName;
-            if (
-              qualifiedName === want ||
-              qualifiedName.endsWith(`::${want}`)
-            ) {
-              matches.push(candidate);
-            }
-          }
-        } else {
+        if (!methodName.includes(':') && !typeName.endsWith('::')) {
+          // Check `methodOwnerIndexCache` BEFORE `nameCache` so high-fanout
+          // methods (`init`, `reset`, `is_valid`) do not trigger 70ms SQLite
+          // `getNodesByName` re-queries when `nameCache` evicts them while
+          // their per-owner index is still warm.
           const ownerIndexKey = `${language}\0${methodName}`;
           let ownerIndex = this.methodOwnerIndexCache.get(ownerIndexKey);
           if (!ownerIndex) {
+            let candidates = this.nameCache.get(methodName);
+            if (candidates === undefined) {
+              candidates = this.queries.getNodesByName(methodName);
+              this.nameCache.set(methodName, candidates);
+            }
             ownerIndex = new Map<string, Node[]>();
             for (const candidate of candidates) {
               if (candidate.kind !== 'method' || candidate.language !== language) continue;
@@ -673,7 +671,50 @@ export class ReferenceResolver {
             }
             this.methodOwnerIndexCache.set(ownerIndexKey, ownerIndex);
           }
-          matches = ownerIndex.get(want) ?? [];
+          if (typeName.includes('::')) {
+            // Every qualifiedName matching `want` or `::${want}` shares the
+            // exact same last two segments (`shortOwner::methodName`), letting
+            // qualified types probe the tiny owner bucket instead of scanning
+            // 20k+ method rows linearly.
+            const shortOwner = typeName.slice(typeName.lastIndexOf('::') + 2);
+            const bucket = ownerIndex.get(`${shortOwner}::${methodName}`);
+            if (!bucket || bucket.length === 0) {
+              matches = [];
+            } else {
+              matches = [];
+              for (let i = 0; i < bucket.length; i++) {
+                const candidate = bucket[i]!;
+                const qualifiedName = candidate.qualifiedName;
+                if (
+                  qualifiedName === want ||
+                  qualifiedName.endsWith(`::${want}`)
+                ) {
+                  matches.push(candidate);
+                }
+              }
+            }
+          } else {
+            matches = ownerIndex.get(want) ?? [];
+          }
+        } else {
+          // Preserve the exact legacy scan for ObjC selectors (`:`) or
+          // degenerate trailing-`::` shapes.
+          let candidates = this.nameCache.get(methodName);
+          if (candidates === undefined) {
+            candidates = this.queries.getNodesByName(methodName);
+            this.nameCache.set(methodName, candidates);
+          }
+          matches = [];
+          for (const candidate of candidates) {
+            if (candidate.kind !== 'method' || candidate.language !== language) continue;
+            const qualifiedName = candidate.qualifiedName;
+            if (
+              qualifiedName === want ||
+              qualifiedName.endsWith(`::${want}`)
+            ) {
+              matches.push(candidate);
+            }
+          }
         }
 
         this.methodMatchCache.set(cacheKey, matches);
@@ -696,6 +737,26 @@ export class ReferenceResolver {
               : new Set();
         }
         return this.cppClassQualifiedNames.has(qualifiedName);
+      },
+
+      hasCppNamespaceQualifiedName: (qualifiedName: string) => {
+        if (this.cppNamespaceQualifiedNames === null) {
+          this.cppNamespaceQualifiedNames =
+            typeof this.queries.getCppNamespaceQualifiedNames === 'function'
+              ? this.queries.getCppNamespaceQualifiedNames()
+              : new Set();
+        }
+        return this.cppNamespaceQualifiedNames.has(qualifiedName);
+      },
+
+      getCppPureHeaderNamespaces: () => {
+        if (this.cppPureHeaderNamespaces === null) {
+          this.cppPureHeaderNamespaces =
+            typeof this.queries.getCppPureHeaderNamespaces === 'function'
+              ? this.queries.getCppPureHeaderNamespaces()
+              : { names: new Set(), headerQualifiedNames: new Set() };
+        }
+        return this.cppPureHeaderNamespaces;
       },
 
       getNodesByKind: (kind: Node['kind']) => {
@@ -1005,6 +1066,8 @@ export class ReferenceResolver {
         }
         return this.cppMacroNames.has(name);
       },
+
+      immutableNodes: true,
     };
   }
 
@@ -2057,7 +2120,8 @@ export class ReferenceResolver {
     let prefetched: Prefetched | null = null;
     this.activeBatchEdgeDedup = isDedupEdgesEnabled() ? new LRUCache<string, true>(131_072) : null;
     try {
-      while (true) {
+      try {
+        while (true) {
         let batch: UnresolvedReference[];
         let currentInFlight: Promise<PoolSettled> | null = null;
         if (prefetched) {
@@ -2262,9 +2326,6 @@ export class ReferenceResolver {
       if (prefetched) {
         await prefetched.inFlight.catch(() => undefined);
       }
-      const activePool = pool;
-      pool = null;
-      if (activePool) await activePool.destroy().catch(() => undefined);
       const bulkEndT0 = Date.now();
       try {
         if (bulkRefsActive) await options!.bulkRefLoad!.end();
@@ -2307,6 +2368,29 @@ export class ReferenceResolver {
     const synthesisStartedAt = Date.now();
     const diagnostics: import('./types').ResolutionDiagnostic[] =
       this.frameworkDiagnostics.splice(0);
+    let synthPool: ResolverPool | null = null;
+    if (
+      pool &&
+      poolReady &&
+      pool.isHealthy &&
+      !options?.replaySynthesis &&
+      process.env.CODEGRAPH_NO_PARALLEL_SYNTH !== '1'
+    ) {
+      try {
+        await pool.trimWorkers(3);
+        await pool.recycleWorkers({ clearCaches: true });
+        synthPool = pool;
+      } catch (err) {
+        if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+          console.error(
+            `[synth-pool] prep failed; falling back to sequential: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+        const failedPool = pool;
+        pool = null;
+        await failedPool.destroy().catch(() => undefined);
+      }
+    }
     try {
       const synthesis = await synthesizeCallbackEdges(
         this.queries,
@@ -2314,6 +2398,7 @@ export class ReferenceResolver {
         {
           replaceExisting: options?.replaySynthesis,
           onPassComplete: () => this.clearCaches(),
+          synthPool,
         },
       );
       aggregateStats.byMethod['callback-synthesis'] = synthesis.edgesAdded;
@@ -2346,6 +2431,11 @@ export class ReferenceResolver {
       stats: aggregateStats,
       diagnostics: diagnostics.length > 0 ? diagnostics : undefined,
     };
+    } finally {
+      const activePool = pool;
+      pool = null;
+      if (activePool) await activePool.destroy().catch(() => undefined);
+    }
   }
 
   /**

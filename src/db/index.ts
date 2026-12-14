@@ -280,10 +280,11 @@ export class DatabaseConnection {
   }
 
   /**
-   * Indexes required immediately after parse (node/file lookups plus pending
-   * reference draining and supertype queries during resolution).
+   * Node/file indexes rebuilt first after bulk parse so post-parse SQL passes
+   * (such as pure-macro call pre-pruning) can query `nodes` via index before
+   * secondary indexes on `unresolved_refs` are materialized.
    */
-  private static readonly BULK_PARSE_CORE_INDEX_NAMES = [
+  private static readonly BULK_PARSE_NODE_FILE_INDEX_NAMES = [
     'idx_nodes_kind',
     'idx_nodes_name',
     'idx_nodes_qualified_name',
@@ -291,11 +292,24 @@ export class DatabaseConnection {
     'idx_nodes_language',
     'idx_nodes_file_line',
     'idx_nodes_lower_name',
+    'idx_files_language',
+    'idx_files_modified_at',
+  ] as const;
+
+  /** Core `unresolved_refs` indexes needed during batched resolution. */
+  private static readonly BULK_PARSE_REF_CORE_INDEX_NAMES = [
     'idx_unresolved_from_node',
     'idx_unresolved_status',
     'idx_unresolved_pending_imports',
-    'idx_files_language',
-    'idx_files_modified_at',
+  ] as const;
+
+  /**
+   * Indexes required immediately after parse (node/file lookups plus pending
+   * reference draining and supertype queries during resolution).
+   */
+  private static readonly BULK_PARSE_CORE_INDEX_NAMES = [
+    ...DatabaseConnection.BULK_PARSE_NODE_FILE_INDEX_NAMES,
+    ...DatabaseConnection.BULK_PARSE_REF_CORE_INDEX_NAMES,
   ] as const;
 
   /**
@@ -325,12 +339,36 @@ export class DatabaseConnection {
    * Recreate deferred parse indexes one at a time, yielding between scans.
    * When `deferResolutionIndexes` is true, leave the 8 edge/unresolved indexes
    * that resolution immediately drops to be built once at the end of resolution.
+   * When `beforeRefIndexes` is supplied, it runs after `nodes`/`files` indexes
+   * exist and before any `unresolved_refs` index is created.
    */
-  async endBulkParseLoad(options: { deferResolutionIndexes?: boolean } = {}): Promise<void> {
-    const names = options.deferResolutionIndexes
-      ? DatabaseConnection.BULK_PARSE_CORE_INDEX_NAMES
-      : DatabaseConnection.BULK_PARSE_INDEX_NAMES;
-    await this.recreateIndexes(names);
+  async endBulkParseLoad(
+    options: {
+      deferResolutionIndexes?: boolean;
+      beforeRefIndexes?: () => void | Promise<void>;
+    } = {},
+  ): Promise<void> {
+    if (!options.beforeRefIndexes) {
+      const names = options.deferResolutionIndexes
+        ? DatabaseConnection.BULK_PARSE_CORE_INDEX_NAMES
+        : DatabaseConnection.BULK_PARSE_INDEX_NAMES;
+      await this.recreateIndexes(names);
+      return;
+    }
+
+    await this.recreateIndexes(DatabaseConnection.BULK_PARSE_NODE_FILE_INDEX_NAMES);
+    try {
+      await options.beforeRefIndexes();
+    } finally {
+      const remaining = options.deferResolutionIndexes
+        ? DatabaseConnection.BULK_PARSE_REF_CORE_INDEX_NAMES
+        : [
+            ...DatabaseConnection.BULK_PARSE_REF_CORE_INDEX_NAMES,
+            ...DatabaseConnection.BULK_RESOLUTION_REF_INDEX_NAMES,
+            ...DatabaseConnection.BULK_RESOLUTION_EDGE_INDEX_NAMES,
+          ];
+      await this.recreateIndexes(remaining);
+    }
   }
 
   /** Idempotently restore the 8 resolution-deferred edge/ref indexes. */

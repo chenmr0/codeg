@@ -13,6 +13,7 @@ import { cppDeclaratorRegex as buildDeclaratorRegex, lastDeclarationBefore } fro
 import {
   cppAliasedClass,
   cppAliasedTypeName,
+  cppCallerLastLocalAliasLine,
   cppTemplateParameters,
   resolveCppAliasedType,
   stripCppTemplateArguments,
@@ -68,6 +69,9 @@ const EMPTY_NODES: Node[] = [];
 const CPP_FIELD_TYPE_MEMO = new WeakMap<ResolutionContext, LRUCache<string, string | null>>();
 const CPP_METHOD_RET_MEMO = new WeakMap<ResolutionContext, LRUCache<string, string | null>>();
 const CPP_SINGLETON_MACRO_MEMO = new WeakMap<ResolutionContext, LRUCache<string, string | null>>();
+const CPP_RECEIVER_RAW_MEMO = new WeakMap<ResolutionContext, WeakMap<object, Map<string, string | null>>>();
+const CPP_MEMBER_RECEIVER_MEMO = new WeakMap<ResolutionContext, LRUCache<string, string | null>>();
+const CPP_RESOLVED_TYPE_MEMO = new WeakMap<ResolutionContext, LRUCache<string, string | null>>();
 const INHERITED_METHOD_MATCH_MEMO = new WeakMap<ResolutionContext, LRUCache<string, Node[]>>();
 const METHOD_WORD_INDEX_MEMO = new WeakMap<ResolutionContext, LRUCache<string, MethodWordIndex>>();
 
@@ -75,6 +79,9 @@ const METHOD_WORD_INDEX_MEMO = new WeakMap<ResolutionContext, LRUCache<string, M
 export function clearNameMatcherSupertypeMemos(context: ResolutionContext): void {
   CPP_FIELD_TYPE_MEMO.delete(context);
   CPP_METHOD_RET_MEMO.delete(context);
+  CPP_RECEIVER_RAW_MEMO.delete(context);
+  CPP_MEMBER_RECEIVER_MEMO.delete(context);
+  CPP_RESOLVED_TYPE_MEMO.delete(context);
   INHERITED_METHOD_MATCH_MEMO.delete(context);
 }
 
@@ -1340,8 +1347,36 @@ function inferCppReceiverRawType(
   const lineCount = indexed?.lineCount ?? lines!.length;
   if (indexed && lineCount === 1 && indexed.lineText(0) === '') return null;
   const callLineIndex = Math.max(0, Math.min(lineCount - 1, ref.line - 1));
+
+  const candidates = indexed ? null : receiverCandidateDecls(lines!, ref.filePath, receiverName, context);
+  const start = indexed
+    ? lastDeclarationBefore(indexed.declarations, callLineIndex)
+    : lastCandidateAtOrBefore(candidates!, callLineIndex);
+  const declLine = start >= 0
+    ? (indexed ? indexed.declarations[start]!.line : candidates![start]!.lineIdx)
+    : -1;
+
+  let sourceMemo: Map<string, string | null> | null = null;
+  let receiverCacheKey = '';
+  if (depth === 0 && context.immutableNodes) {
+    const sourceKey: object = indexed ?? lines!;
+    let bySource = CPP_RECEIVER_RAW_MEMO.get(context);
+    if (!bySource) {
+      bySource = new WeakMap<object, Map<string, string | null>>();
+      CPP_RECEIVER_RAW_MEMO.set(context, bySource);
+    }
+    sourceMemo = bySource.get(sourceKey) ?? null;
+    if (!sourceMemo) {
+      sourceMemo = new Map<string, string | null>();
+      bySource.set(sourceKey, sourceMemo);
+    }
+    receiverCacheKey = `${ref.language}\0${ref.fromNodeId}\0${receiverName}\0${declLine}`;
+    const hit = sourceMemo.get(receiverCacheKey);
+    if (hit !== undefined) return hit;
+  }
+
+  let resolved: string | null = null;
   if (indexed) {
-    const start = lastDeclarationBefore(indexed.declarations, callLineIndex);
     for (let k = start; k >= 0; k--) {
       const declaration = indexed.declarations[k]!;
       const rawLine = indexed.lineText(declaration.line);
@@ -1349,48 +1384,81 @@ function inferCppReceiverRawType(
       const normalized = normalizeCppTypeName(declaration.rawType);
       if (normalized === 'auto') {
         const initType = inferCppAutoInitializerType(rawLine, receiverName, ref, context, depth);
-        if (initType) return initType;
+        if (initType) {
+          resolved = initType;
+          break;
+        }
       } else if (normalized) {
-        return declaration.rawType.trim();
+        resolved = declaration.rawType.trim();
+        break;
       }
     }
   } else {
-    const candidates = receiverCandidateDecls(lines!, ref.filePath, receiverName, context);
-    const start = lastCandidateAtOrBefore(candidates, callLineIndex);
     for (let k = start; k >= 0; k--) {
-      const cand = candidates[k]!;
+      const cand = candidates![k]!;
       if (cand.rangeForContainer !== null) {
         const containerType = inferCppReceiverRawType(cand.rangeForContainer, ref, context, depth + 1);
         const elem = containerType ? unwrapCppContainerElement(containerType) : null;
-        if (elem) return elem;
+        if (elem) {
+          resolved = elem;
+          break;
+        }
       }
       if (cand.rawType !== undefined) {
         const normalized = normalizeCppTypeName(cand.rawType);
         if (normalized === 'auto') {
           const initType = inferCppAutoInitializerType(cand.line, receiverName, ref, context, depth);
-          if (initType) return initType;
+          if (initType) {
+            resolved = initType;
+            break;
+          }
         } else if (normalized) {
-          return cand.rawType.trim();
+          resolved = cand.rawType.trim();
+          break;
         }
       }
     }
   }
 
-  const dotExt = ref.filePath.match(/\.(?:c|cc|cpp|cxx)$/i);
-  if (dotExt) {
-    const stem = ref.filePath.slice(0, ref.filePath.length - dotExt[0].length);
-    for (const ext of ['.h', '.hpp', '.hxx']) {
-      const headerPath = stem + ext;
-      if (!context.fileExists(headerPath)) continue;
-      const found = headerReceiverRawType(headerPath, receiverName, context);
-      if (found) return found;
+  if (resolved === null) {
+    const dotExt = ref.filePath.match(/\.(?:c|cc|cpp|cxx)$/i);
+    if (dotExt) {
+      const stem = ref.filePath.slice(0, ref.filePath.length - dotExt[0].length);
+      for (const ext of ['.h', '.hpp', '.hxx']) {
+        const headerPath = stem + ext;
+        if (!context.fileExists(headerPath)) continue;
+        const found = headerReceiverRawType(headerPath, receiverName, context);
+        if (found) {
+          resolved = found;
+          break;
+        }
+      }
     }
   }
 
   // Enclosing class (and base-class) data member fallback: catches inherited
   // fields like `ObMPBase::gctx_` or `m_slot` whose declaration lives in a base
   // header rather than the caller's same-stem header.
-  if (depth < 3) {
+  if (resolved === null && depth < 3) {
+    let memberMemo: LRUCache<string, string | null> | null = null;
+    let memberKey = '';
+    if (depth === 0) {
+      memberMemo = CPP_MEMBER_RECEIVER_MEMO.get(context) ?? null;
+      if (!memberMemo) {
+        memberMemo = new LRUCache<string, string | null>(8_192);
+        CPP_MEMBER_RECEIVER_MEMO.set(context, memberMemo);
+      }
+      memberKey = `${ref.language}\0${ref.fromNodeId}\0${receiverName}`;
+      const memberHit = memberMemo.get(memberKey);
+      if (memberHit !== undefined) {
+        if (sourceMemo) {
+          if (sourceMemo.size >= 4_096) sourceMemo.clear();
+          sourceMemo.set(receiverCacheKey, memberHit);
+        }
+        return memberHit;
+      }
+    }
+
     const caller = context.getNodeById?.(ref.fromNodeId);
     if (caller && (caller.kind === 'method' || caller.kind === 'function') && caller.qualifiedName.includes('::')) {
       const callerClass = stripCppTemplateArguments(
@@ -1398,19 +1466,25 @@ function inferCppReceiverRawType(
       );
       if (callerClass) {
         const fieldRaw = lookupCppFieldRawType(callerClass, receiverName, ref, context);
-        if (fieldRaw) return fieldRaw;
+        if (fieldRaw) resolved = fieldRaw;
       }
     }
 
     // Object-like singleton macro fallback (`#define GCTX (::ns::ObGlobalContext::get_instance())`):
     // only for ALL-CAPS identifiers without macro parameters.
-    if (ref.language === 'cpp' && /^[A-Z][A-Z0-9_]{1,}$/.test(receiverName)) {
+    if (resolved === null && ref.language === 'cpp' && /^[A-Z][A-Z0-9_]{1,}$/.test(receiverName)) {
       const macroType = resolveCppSingletonMacroType(receiverName, ref, context, depth);
-      if (macroType) return macroType;
+      if (macroType) resolved = macroType;
     }
+
+    if (memberMemo) memberMemo.set(memberKey, resolved);
   }
 
-  return null;
+  if (sourceMemo) {
+    if (sourceMemo.size >= 4_096) sourceMemo.clear();
+    sourceMemo.set(receiverCacheKey, resolved);
+  }
+  return resolved;
 }
 
 /**
@@ -1480,13 +1554,28 @@ function resolveCppTypeFromRaw(
   context: ResolutionContext,
 ): string | null {
   if (ref.language === 'cpp') {
+    let memo = CPP_RESOLVED_TYPE_MEMO.get(context);
+    if (!memo) {
+      memo = new LRUCache<string, string | null>(8_192);
+      CPP_RESOLVED_TYPE_MEMO.set(context, memo);
+    }
+    const localAliasLine = cppCallerLastLocalAliasLine(ref, context);
+    const cacheKey = `${ref.filePath}\0${ref.fromNodeId}\0${localAliasLine}\0${rawType}`;
+    const hit = memo.get(cacheKey);
+    if (hit !== undefined) return hit;
+
     const unwrapped = unwrapCppHolderType(rawType);
     const aliased = resolveCppAliasedType(unwrapped, ref, context);
-    if (aliased === null) return null;
-    if (aliased) {
-      return cppAliasedClass(aliased, context, ref) ?? cppAliasedTypeName(aliased);
+    let result: string | null;
+    if (aliased === null) {
+      result = null;
+    } else if (aliased) {
+      result = cppAliasedClass(aliased, context, ref) ?? cppAliasedTypeName(aliased);
+    } else {
+      result = normalizeCppTypeName(unwrapped);
     }
-    return normalizeCppTypeName(unwrapped);
+    memo.set(cacheKey, result);
+    return result;
   }
   return normalizeCppTypeName(rawType);
 }
@@ -1727,7 +1816,7 @@ function lookupCppMethodReturnType(
   depth = 0,
   seen: Set<string> = new Set(),
 ): string | null {
-  if (depth === 0) {
+  if (depth === 0 && context.immutableNodes) {
     let memo = CPP_METHOD_RET_MEMO.get(context);
     if (!memo) {
       memo = new LRUCache<string, string | null>(32_768);

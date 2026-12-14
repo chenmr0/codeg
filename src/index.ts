@@ -80,6 +80,7 @@ import { SEMANTIC_CONFIG_KEY, SEMANTIC_REINDEX_PENDING, semanticConfigFingerprin
 import { EXTRACTION_VERSION } from './extraction/extraction-version';
 import { recoverAppendDeltas } from './extraction/append-delta';
 import { getLanguageScopeKey, withLanguageScope } from './extraction/language-scope';
+import { isPruneMacroCallsEnabled } from './extraction/symbol-scope';
 import { REWIRE_RECOVERY_PREFIX, SyncRetryState } from './extraction/sync-retry-state';
 import { StoreWriter, type ReplaceFileStore } from './extraction/store-writer';
 import {
@@ -1006,6 +1007,8 @@ export class CodeGraph {
           const parseStartedAt = Date.now();
           let extractMs = 0;
           let coreIdxMs = 0;
+          let prePruneMs = 0;
+          let prePrunedMacros = 0;
           let ftsMs = 0;
           try {
             if (bulkFts) {
@@ -1047,7 +1050,17 @@ export class CodeGraph {
             try {
               if (parseIndexesDeferred) {
                 const idxStartedAt = Date.now();
-                await this.db.endBulkParseLoad({ deferResolutionIndexes: deferResolutionAfterParse });
+                const shouldPrePruneMacros = freshDb && isPruneMacroCallsEnabled();
+                await this.db.endBulkParseLoad({
+                  deferResolutionIndexes: deferResolutionAfterParse,
+                  beforeRefIndexes: shouldPrePruneMacros
+                    ? () => {
+                        const pruneStartedAt = Date.now();
+                        prePrunedMacros = this.queries.prunePureCppMacroPendingCalls();
+                        prePruneMs = Date.now() - pruneStartedAt;
+                      }
+                    : undefined,
+                });
                 resolutionIndexesDeferred = deferResolutionAfterParse;
                 coreIdxMs = Date.now() - idxStartedAt;
               }
@@ -1062,7 +1075,7 @@ export class CodeGraph {
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
             console.error(
               `[phase-timing] parse-and-bulk-indexes=${Date.now() - parseStartedAt}ms ` +
-                `(extract=${extractMs}ms, coreIdx=${coreIdxMs}ms, fts=${ftsMs}ms, deferredResIdx=${resolutionIndexesDeferred}, rssMB=${Math.round(process.memoryUsage().rss / 1048576)})`
+                `(extract=${extractMs}ms, coreIdx=${coreIdxMs}ms, prePruneMacros=${prePrunedMacros}/${prePruneMs}ms, fts=${ftsMs}ms, deferredResIdx=${resolutionIndexesDeferred}, rssMB=${Math.round(process.memoryUsage().rss / 1048576)})`
             );
           }
 

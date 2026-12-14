@@ -44,8 +44,8 @@ const REGISTRAR_NAME = /^(on[A-Z]\w*|subscribe|addListener|addEventListener|regi
 const DISPATCHER_NAME = /(emit|trigger|notify|dispatch|fire|publish|flush)/i;
 const MAX_CALLBACKS_PER_CHANNEL = 40;
 const EVENT_FANOUT_CAP = 6; // skip events with more handlers/dispatchers than this (too generic without type info)
-const SYNTH_EDGE_CHUNK_SIZE = 4_000;
-const SYNTH_FLUSH_BATCH_SIZE = 10_000;
+const SYNTH_EDGE_CHUNK_SIZE = 20_000;
+const SYNTH_FLUSH_BATCH_SIZE = 20_000;
 const MIB = 1024 * 1024;
 
 export interface SynthesisAdmissionOptions {
@@ -66,6 +66,52 @@ export interface SynthesisResult {
   edgesAdded: number;
   complete: boolean;
   diagnostics: ResolutionDiagnostic[];
+}
+
+export interface ParallelSynthPool {
+  readonly size: number;
+  readonly isHealthy: boolean;
+  runSynthPass(passName: string): Promise<{ edges: Edge[]; ms: number }>;
+}
+
+/**
+ * Heavy read-only C/C++ synthesis passes eligible for concurrent execution on
+ * read-only resolver workers, ordered heaviest-first for best load balance.
+ */
+const PARALLEL_SYNTH_PASS_ORDER = [
+  'cFnPtr',
+  'cppDeclDef',
+  'cppEdges',
+  'cDeclDef',
+  'varDeclDef',
+] as const;
+const PARALLEL_SYNTH_PASS_SET: ReadonlySet<string> = new Set(PARALLEL_SYNTH_PASS_ORDER);
+const DEFAULT_MIN_PARALLEL_SYNTH_MEMORY_BYTES = 3 * 1024 * MIB;
+const MAX_PARALLEL_SYNTH_CONCURRENCY = 3;
+
+/**
+ * Execute one read-only synthesis pass by name (used by `resolver-worker.ts`).
+ * Returns a plain edge array for ordered main-thread staging and flushing.
+ */
+export async function runNamedSynthPass(
+  passName: string,
+  queries: QueryBuilder,
+  ctx: ResolutionContext,
+): Promise<Edge[]> {
+  switch (passName) {
+    case 'cppEdges':
+      return [...cppOverrideEdges(queries, undefined, ctx)];
+    case 'cppDeclDef':
+      return [...cppDeclDefEdges(queries)];
+    case 'cDeclDef':
+      return [...cDeclDefEdges(queries)];
+    case 'varDeclDef':
+      return [...cCppVarDeclDefEdges(queries)];
+    case 'cFnPtr':
+      return await cFnPointerDispatchEdges(queries, ctx);
+    default:
+      throw new Error(`Unsupported parallel synthesis pass: ${passName}`);
+  }
 }
 
 /**
@@ -2400,7 +2446,12 @@ export async function synthesizeIncrementalCCppEdges(
 export async function synthesizeCallbackEdges(
   queries: QueryBuilder,
   ctx: ResolutionContext,
-  options: { replaceExisting?: boolean; onPassComplete?: (passName: string) => void } = {},
+  options: {
+    replaceExisting?: boolean;
+    onPassComplete?: (passName: string) => void;
+    synthPool?: ParallelSynthPool | null;
+    minParallelMemoryBytes?: number;
+  } = {},
 ): Promise<SynthesisResult> {
   const graphNodes = typeof queries.getNodeCount === 'function'
     ? queries.getNodeCount()
@@ -2568,13 +2619,76 @@ export async function synthesizeCallbackEdges(
     { name: 'ginEdges', enabled: has('go'), run: () => ginMiddlewareChainEdges(queries, ctx) },
   ];
 
+  // Optional read-only parallel wave for heavy C/C++ passes. Executed BEFORE
+  // `beginSynthesisEdgeStaging()` so no main-thread SQLite write overlaps with
+  // worker reads (safe even under `fastInit` / `journal_mode = MEMORY`). Results
+  // are staged below in canonical `passes` order for deterministic edge layout.
+  type ParallelOutcome =
+    | { ok: true; edges: Edge[]; ms: number }
+    | { ok: false; error: unknown };
+  const parallelResults = new Map<string, ParallelOutcome>();
+  const synthPool = options.synthPool;
+  const minParallelBytes = options.minParallelMemoryBytes ?? DEFAULT_MIN_PARALLEL_SYNTH_MEMORY_BYTES;
+  if (
+    synthPool &&
+    synthPool.isHealthy &&
+    synthPool.size >= 2 &&
+    !options.replaceExisting &&
+    process.env.CODEGRAPH_NO_PARALLEL_SYNTH !== '1' &&
+    memoryBudgetBytes() >= minParallelBytes
+  ) {
+    const enabledNames = new Set(passes.filter((p) => p.enabled).map((p) => p.name));
+    const parallelQueue = PARALLEL_SYNTH_PASS_ORDER.filter(
+      (name) => PARALLEL_SYNTH_PASS_SET.has(name) && enabledNames.has(name),
+    );
+    if (parallelQueue.length >= 2) {
+      const waveStartedAt = Date.now();
+      const concurrency = Math.min(synthPool.size, MAX_PARALLEL_SYNTH_CONCURRENCY, parallelQueue.length);
+      let cursor = 0;
+      const runWorkerSlot = async (): Promise<void> => {
+        while (cursor < parallelQueue.length) {
+          const passName = parallelQueue[cursor++]!;
+          try {
+            const res = await synthPool.runSynthPass(passName);
+            parallelResults.set(passName, { ok: true, edges: res.edges, ms: res.ms });
+          } catch (error) {
+            parallelResults.set(passName, { ok: false, error });
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: concurrency }, () => runWorkerSlot()));
+      if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+        console.error(
+          `[synth-pool] parallel wave (${parallelQueue.join(', ')}) completed in ` +
+            `${Date.now() - waveStartedAt}ms (workers=${concurrency})`,
+        );
+      }
+    }
+  }
+
   queries.beginSynthesisEdgeStaging();
   try {
     for (const pass of passes) {
       if (!pass.enabled) continue;
       const startedAt = Date.now();
+      let workerMs: number | null = null;
       try {
-        totalAdded += await persistSynthEdges(queries, await pass.run(), true);
+        const precomputed = parallelResults.get(pass.name);
+        if (precomputed) {
+          parallelResults.delete(pass.name);
+          if (precomputed.ok) {
+            workerMs = precomputed.ms;
+            totalAdded += await persistSynthEdges(queries, precomputed.edges, true);
+          } else {
+            if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+              const msg = precomputed.error instanceof Error ? precomputed.error.message : String(precomputed.error);
+              console.error(`[synth-pool] pass '${pass.name}' worker failed (${msg}); retrying on main thread`);
+            }
+            totalAdded += await persistSynthEdges(queries, await pass.run(), true);
+          }
+        } else {
+          totalAdded += await persistSynthEdges(queries, await pass.run(), true);
+        }
       } catch (error) {
         // Keep the base index usable, but never report a complete index when a
         // synthesis pass failed or only produced a partial staged result.
@@ -2587,7 +2701,8 @@ export async function synthesizeCallbackEdges(
         });
       }
       if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
-        console.error(`[synth-timing] ${pass.name}: ${Date.now() - startedAt}ms`);
+        const suffix = workerMs !== null ? ` (worker=${workerMs}ms)` : '';
+        console.error(`[synth-timing] ${pass.name}: ${Date.now() - startedAt}ms${suffix}`);
       }
 
       // Release per-context resolver/file/symbol caches populated by heavy passes
@@ -2617,6 +2732,7 @@ export async function synthesizeCallbackEdges(
       console.error(`[synth-timing] flushStaging: ${Date.now() - flushStartedAt}ms`);
     }
   } finally {
+    parallelResults.clear();
     // Idempotent after a successful flush; cleans up a partially staged run on
     // any normal exception so the next index starts from a known state.
     queries.discardSynthesisEdgeStaging();

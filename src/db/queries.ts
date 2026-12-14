@@ -3453,6 +3453,69 @@ WHERE e.kind = 'imports'
   }
 
   /**
+   * Distinct `qualified_name` values of C/C++ `namespace` nodes (typically a few
+   * hundred rows even on 15k-file repos). Lets `cppFunctionAround` rule out
+   * namespace parent scopes in O(1) without calling `getNodesInFile`.
+   */
+  getCppNamespaceQualifiedNames(): Set<string> {
+    const out = new Set<string>();
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT qualified_name FROM nodes
+         WHERE language IN ('c', 'cpp')
+           AND kind = 'namespace'`
+      )
+      .all() as Array<{ qualified_name: string }>;
+    for (const row of rows) out.add(row.qualified_name);
+    return out;
+  }
+
+  /**
+   * Pure C/C++ namespace names (unqualified `name`s that never collide with any
+   * class/struct/union/enum/interface/module/type_alias) and header-defined
+   * namespace `qualified_name`s. Lets `lookupUnqualified` resolve pure namespace
+   * prefixes like `oceanbase`/`common`/`sql`/`share` in O(1) without loading
+   * tens of thousands of `namespace` rows from SQLite.
+   */
+  getCppPureHeaderNamespaces(): { names: Set<string>; headerQualifiedNames: Set<string> } {
+    const names = new Set<string>();
+    const headerQualifiedNames = new Set<string>();
+    const pureRows = this.db
+      .prepare(
+        `SELECT m.name FROM (
+           SELECT DISTINCT name FROM nodes
+           WHERE language IN ('c', 'cpp') AND kind = 'namespace'
+         ) m
+         WHERE NOT EXISTS (
+           SELECT 1 FROM nodes n
+           WHERE n.name = m.name
+             AND n.language IN ('c', 'cpp')
+             AND n.kind IN ('class', 'struct', 'union', 'enum', 'interface', 'module', 'type_alias')
+         )`
+      )
+      .all() as Array<{ name: string }>;
+    for (const row of pureRows) names.add(row.name);
+    if (names.size > 0) {
+      const qRows = this.db
+        .prepare(
+          `SELECT DISTINCT qualified_name FROM nodes
+           WHERE language IN ('c', 'cpp')
+             AND kind = 'namespace'
+             AND lower(file_path) NOT LIKE '%.cpp'
+             AND lower(file_path) NOT LIKE '%.cc'
+             AND lower(file_path) NOT LIKE '%.cxx'
+             AND lower(file_path) NOT LIKE '%.c'
+             AND lower(file_path) NOT LIKE '%.c++'
+             AND lower(file_path) NOT LIKE '%.cu'
+             AND lower(file_path) NOT LIKE '%.metal'`
+        )
+        .all() as Array<{ qualified_name: string }>;
+      for (const row of qRows) headerQualifiedNames.add(row.qualified_name);
+    }
+    return { names, headerQualifiedNames };
+  }
+
+  /**
    * C/C++ macro names that do NOT collide with any C/C++/ObjC callable or
    * constructible symbol (`function`, `method`, `class`, `struct`, `union`,
    * `type_alias`). Bare C/C++ `calls` refs to these names can be discarded in
@@ -3477,6 +3540,47 @@ WHERE e.kind = 'imports'
       .all() as Array<{ name: string }>;
     for (const row of rows) out.add(row.name);
     return out;
+  }
+
+  /**
+   * Bulk-delete pending C/C++ bare `calls` references whose target name is a
+   * pure macro (no callable/constructible C/C++/ObjC symbol shares the name).
+   *
+   * Matches the exact predicate in `ReferenceResolver.resolveOneDetailed`
+   * (`referenceKind === 'calls'`, `language IN ('c', 'cpp')`, `/^\w+$/`, and
+   * `getCppPureMacroNames()`), so running it after node indexes are built and
+   * before `unresolved_refs` indexes are created avoids building secondary
+   * indexes, shipping, and deleting millions of guaranteed-discarded rows.
+   */
+  prunePureCppMacroPendingCalls(): number {
+    const pureMacros = this.getCppPureMacroNames();
+    const bareNames: string[] = [];
+    for (const name of pureMacros) {
+      if (/^\w+$/.test(name)) bareNames.push(name);
+    }
+    if (bareNames.length === 0) return 0;
+
+    return this.db.transaction(() => {
+      this.db.exec(`CREATE TEMP TABLE IF NOT EXISTS _pure_cpp_macro_names (name TEXT PRIMARY KEY)`);
+      this.db.exec(`DELETE FROM temp._pure_cpp_macro_names`);
+      const insert = this.db.prepare(
+        `INSERT OR IGNORE INTO temp._pure_cpp_macro_names (name) VALUES (?)`
+      );
+      for (let i = 0; i < bareNames.length; i++) {
+        insert.run(bareNames[i]!);
+      }
+      const deleted = this.db
+        .prepare(
+          `DELETE FROM unresolved_refs
+           WHERE status = 'pending'
+             AND reference_kind = 'calls'
+             AND language IN ('c', 'cpp')
+             AND reference_name IN (SELECT name FROM temp._pure_cpp_macro_names)`
+        )
+        .run().changes;
+      this.db.exec(`DROP TABLE IF EXISTS temp._pure_cpp_macro_names`);
+      return deleted;
+    })();
   }
 
   /** Tuple-key fallback for references constructed outside the database. */

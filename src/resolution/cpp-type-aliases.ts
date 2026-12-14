@@ -267,6 +267,27 @@ export function cppDeclaresLocalAlias(written: string, ref: UnresolvedRef, conte
     localAliasedType(name.names[0]!, context.getNodeById?.(ref.fromNodeId), ref, context) !== undefined;
 }
 
+/**
+ * Last local `typedef`/`using =` line (0-based) at or before `ref.line` within
+ * the enclosing function/method, or `-1` when none exists. Used as a shadowing-safe
+ * cache discriminator for per-function C++ raw-type resolution.
+ */
+export function cppCallerLastLocalAliasLine(ref: UnresolvedRef, context: ResolutionContext): number {
+  if (!cppFileMayHaveLocalAlias(ref.filePath, context)) return -1;
+  const caller = context.getNodeById?.(ref.fromNodeId);
+  if (!caller || (caller.kind !== 'function' && caller.kind !== 'method') || caller.filePath !== ref.filePath) {
+    return -1;
+  }
+  const lines = linesOf(ref.filePath, context);
+  if (!lines) return -1;
+  const candidateLines = localAliasLines(caller, lines, context);
+  for (let idx = 0; idx < candidateLines.length; idx++) {
+    const i = candidateLines[idx]!;
+    if (i <= ref.line - 1) return i;
+  }
+  return -1;
+}
+
 function localAliasedType(name: string, caller: Node | null | undefined, ref: UnresolvedRef, context: ResolutionContext): string | null | undefined {
   if (!caller || (caller.kind !== 'function' && caller.kind !== 'method') || caller.filePath !== ref.filePath) return undefined;
   if (!cppFileMayHaveLocalAlias(ref.filePath, context)) return undefined;
@@ -290,7 +311,7 @@ type Declared =
   | { ambiguous: Node[] }
   | undefined;
 
-type Visible = (n: Node) => boolean;
+type Visible = ((n: Node) => boolean) & { readonly hasSees?: boolean };
 
 function typeDeclarations(name: string, context: ResolutionContext, visible?: Visible): Node[] {
   return context.getNodesByName(name).filter((n) =>
@@ -486,6 +507,22 @@ function lookupUnqualified(
   context: ResolutionContext,
   visible?: Visible,
 ): Declared {
+  if ((!visible || !visible.hasSees) && context.getCppPureHeaderNamespaces) {
+    const pureNs = context.getCppPureHeaderNamespaces();
+    if (pureNs.names.has(name)) {
+      for (const scope of scopes) {
+        const qualified = scope ? `${scope}::${name}` : name;
+        if (pureNs.headerQualifiedNames.has(qualified)) return 'other';
+      }
+      if (
+        !scopes.some((s) =>
+          context.hasCppNamespaceQualifiedName?.(s ? `${s}::${name}` : name),
+        )
+      ) {
+        return undefined;
+      }
+    }
+  }
   const named = typeDeclarations(name, context, visible);
   if (named.length === 0) return undefined;
   for (const scope of scopes) {

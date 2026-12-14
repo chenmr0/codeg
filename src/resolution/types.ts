@@ -80,6 +80,13 @@ export interface ResolutionDiagnostic {
  * Context for resolution - provides access to the graph
  */
 export interface ResolutionContext {
+  /**
+   * True when `nodes` and source snapshots stay immutable for the duration of a
+   * resolution pass (explicitly invalidated via `clearCaches()` between passes).
+   * Allows `inferCppReceiverRawType` to safely memoize `auto` / range-for /
+   * header / member-field receiver types per `(sourceKey, fromNodeId, receiver, declLine)`.
+   */
+  readonly immutableNodes?: boolean;
   /** Get all nodes in a file */
   getNodesInFile(filePath: string): Node[];
   /** Look up a single node by its ID. */
@@ -96,6 +103,10 @@ export interface ResolutionContext {
   getNodesByQualifiedName(qualifiedName: string): Node[];
   /** O(1) membership test for whether any C/C++ class/struct/union has this exact qualifiedName. */
   hasCppClassQualifiedName?(qualifiedName: string): boolean;
+  /** O(1) membership test for whether any C/C++ `namespace` node has this exact qualifiedName. */
+  hasCppNamespaceQualifiedName?(qualifiedName: string): boolean;
+  /** O(1) lookup for pure C/C++ namespace names and header-defined namespace qualifiedNames. */
+  getCppPureHeaderNamespaces?(): { names: ReadonlySet<string>; headerQualifiedNames: ReadonlySet<string> };
   /** Get all nodes of a kind */
   getNodesByKind(kind: Node['kind']): Node[];
   /** Stream all nodes of a kind without materializing an array */
