@@ -610,9 +610,19 @@ function enrichSamples(
   commentReader: SourceCommentReader,
 ): SampleSymbolContext[] {
   const parentStmt = db.prepare(
-    `SELECT n.id, n.name, n.kind
+    `SELECT n.id, n.name, n.kind, n.start_line, n.end_line
      FROM edges e JOIN nodes n ON n.id = e.source
      WHERE e.target = ? AND e.kind = 'contains' AND n.kind != 'file'
+     LIMIT 1`,
+  );
+  // Lossless fallback when C/C++ leaf `contains` edges are pruned (`idx_nodes_file_path`)
+  const parentFallbackStmt = db.prepare(
+    `SELECT id, name, kind, start_line, end_line
+     FROM nodes
+     WHERE file_path = ? AND id != ?
+       AND kind IN ('class', 'struct', 'enum', 'union', 'interface', 'namespace')
+       AND start_line <= ? AND end_line >= ?
+     ORDER BY (end_line - start_line) ASC, start_line DESC
      LIMIT 1`,
   );
   const siblingsStmt = db.prepare(
@@ -622,11 +632,29 @@ function enrichSamples(
      ORDER BY n.start_line ASC
      LIMIT 6`,
   );
+  const siblingsFallbackStmt = db.prepare(
+    `SELECT name
+     FROM nodes
+     WHERE file_path = ? AND id != ? AND id != ?
+       AND start_line >= ? AND end_line <= ?
+       AND kind IN ('field', 'enum_member', 'method', 'property', 'constant', 'type_alias')
+     ORDER BY start_line ASC
+     LIMIT 6`,
+  );
   const childrenStmt = db.prepare(
     `SELECT n.name
      FROM edges e JOIN nodes n ON n.id = e.target
      WHERE e.source = ? AND e.kind = 'contains'
      ORDER BY n.start_line ASC
+     LIMIT 6`,
+  );
+  const childrenFallbackStmt = db.prepare(
+    `SELECT name
+     FROM nodes
+     WHERE file_path = ? AND id != ?
+       AND start_line >= ? AND end_line <= ?
+       AND kind IN ('field', 'enum_member', 'method', 'property', 'constant', 'type_alias')
+     ORDER BY start_line ASC
      LIMIT 6`,
   );
   const neighborOutStmt = db.prepare(
@@ -649,13 +677,30 @@ function enrichSamples(
 
     try {
       if (row.kind === 'struct' || row.kind === 'class' || row.kind === 'enum' || row.kind === 'union') {
-        const kids = (childrenStmt.all(row.id) as Array<{ name: string }>).map(k => k.name).filter(Boolean);
+        let kids = (childrenStmt.all(row.id) as Array<{ name: string }>).map(k => k.name).filter(Boolean);
+        if (kids.length === 0 && row.end_line > row.start_line) {
+          kids = (
+            childrenFallbackStmt.all(row.file_path, row.id, row.start_line, row.end_line) as Array<{ name: string }>
+          ).map(k => k.name).filter(Boolean);
+        }
         if (kids.length > 0) siblings = kids;
       } else {
-        const parent = parentStmt.get(row.id) as { id: string; name: string; kind: string } | undefined;
+        let parent = parentStmt.get(row.id) as
+          | { id: string; name: string; kind: string; start_line: number; end_line: number }
+          | undefined;
+        if (!parent && row.start_line > 0) {
+          parent = parentFallbackStmt.get(row.file_path, row.id, row.start_line, row.end_line || row.start_line) as
+            | { id: string; name: string; kind: string; start_line: number; end_line: number }
+            | undefined;
+        }
         if (parent?.name) {
           parentName = parent.name;
-          const sibs = (siblingsStmt.all(parent.id, row.id) as Array<{ name: string }>).map(s => s.name).filter(Boolean);
+          let sibs = (siblingsStmt.all(parent.id, row.id) as Array<{ name: string }>).map(s => s.name).filter(Boolean);
+          if (sibs.length === 0 && parent.end_line > parent.start_line) {
+            sibs = (
+              siblingsFallbackStmt.all(row.file_path, parent.id, row.id, parent.start_line, parent.end_line) as Array<{ name: string }>
+            ).map(s => s.name).filter(Boolean);
+          }
           if (sibs.length > 0) siblings = sibs;
         }
       }

@@ -557,4 +557,63 @@ int smf_sm_release_session(smf_sm_ctx_t *ctx) {
     removeDirectory(repoRoot);
     expect(fs.existsSync(path.join(dataDir, 'glossaries', 'src-upf.glossary.yml'))).toBe(true);
   }, 60_000);
+
+  it('recovers struct/enum children and field/enum_member parentName+siblings even when leaf contains edges are pruned', async () => {
+    const repoRoot = makeTempRepo();
+    writeFiles(repoRoot, {
+      'src/upf/pfcp_sess.h': `
+typedef enum pfcp_state_e {
+  PFCP_STATE_IDLE = 0,
+  PFCP_STATE_ACTIVE = 1,
+  PFCP_STATE_CLOSING = 2,
+} pfcp_state_t;
+
+typedef struct pfcp_pdr_s {
+  int pdr_id;
+  int far_id;
+  pfcp_state_t pdr_state;
+} pfcp_pdr_t;
+`,
+      'src/upf/pfcp_sess.c': `
+#include "pfcp_sess.h"
+int pfcp_pdr_activate(pfcp_pdr_t *pdr) {
+  pdr->pdr_state = PFCP_STATE_ACTIVE;
+  return pdr->pdr_id + pdr->far_id;
+}
+`,
+    });
+
+    const cg = await CodeGraph.init(repoRoot, { silent: true });
+    await cg.indexAll();
+    const db = cg.getExploreQueryConnection();
+
+    // Confirm leaf contains edges (`struct -> field`, `enum -> enum_member`) really are pruned by default
+    const leafContains = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM edges e
+         JOIN nodes t ON t.id = e.target
+         WHERE e.kind = 'contains' AND t.kind IN ('field', 'enum_member')`,
+      )
+      .get() as { cnt: number };
+    expect(leafContains.cnt).toBe(0);
+
+    const extracted = extractGlossaryCandidates(db, { projectRoot: repoRoot, minFreq: 2 });
+    const allSamples = extracted.scopes.flatMap(s => s.candidates.flatMap(c => c.samples));
+
+    // Struct sample still recovers its child field names via line-range fallback
+    const structSample = allSamples.find(s => s.kind === 'struct' && s.name === 'pfcp_pdr_t');
+    expect(structSample).toBeDefined();
+    expect(structSample?.siblings).toEqual(expect.arrayContaining(['pdr_id', 'far_id']));
+
+    // Field or enum_member sample still recovers parentName and siblings via line-range fallback
+    const memberSample = allSamples.find(
+      s => (s.kind === 'field' && s.name === 'pdr_id') || (s.kind === 'enum_member' && s.name === 'PFCP_STATE_ACTIVE'),
+    );
+    expect(memberSample).toBeDefined();
+    expect(memberSample?.parentName).toBeTruthy();
+    expect((memberSample?.siblings ?? []).length).toBeGreaterThan(0);
+
+    cg.close();
+    await cg.whenIdle();
+  }, 30_000);
 });
