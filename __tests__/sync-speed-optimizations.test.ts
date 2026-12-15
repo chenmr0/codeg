@@ -584,3 +584,131 @@ describe('Tail-3: incremental name_segment_vocab pruning on small deletions', ()
     }
   });
 });
+
+describe('R1 + R4 + R6: git-fast inventory reuse, type_alias point lookup, and small-batch in-process parse', () => {
+  it('R1: portable sync reuses prepared git-fast inventory instead of running git-fast twice', async () => {
+    vi.stubEnv('CODEGRAPH_GIT_FAST_SYNC', '1');
+    const dir = makeTempDir('cg-r1-reuse-');
+    git(dir, 'init', '-q');
+    git(dir, 'config', 'user.email', 'test@example.com');
+    git(dir, 'config', 'user.name', 'Test');
+    fs.writeFileSync(path.join(dir, 'a.cc'), 'int alpha() { return 1; }\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'init');
+
+    const cg = CodeGraph.initSync(dir);
+    try {
+      await cg.indexAll();
+      // Edit a.cc so prepareSmallSync cannot finish read-only and hands off to writer.syncInternal
+      fs.writeFileSync(path.join(dir, 'a.cc'), 'int alpha() { return 2; }\n');
+      const logs: string[] = [];
+      const spy = vi.spyOn(console, 'log').mockImplementation((...args) => logs.push(args.join(' ')));
+      const res = await cg.sync({ displayOnlyProgress: true, verbose: true });
+      spy.mockRestore();
+
+      expect(res.filesModified).toBe(1);
+      // scan-detail must be emitted once (reused from prepareSmallSync, NOT rescanned in orchestrator.sync)
+      const scanLines = logs.filter((l) => l.includes('[sync] scan-detail '));
+      expect(scanLines.length).toBe(1);
+      expect(scanLines[0]).toContain('mode=git-fast');
+      expect(logs.some((l) => l.includes('[sync] reconcile-detail scope=git-fast'))).toBe(true);
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  });
+
+  it('R4 + R6: uses indexed type_alias lookup, seeds knownFiles, and parses tiny edits in-process unless CODEGRAPH_PARSE_WORKERS is set', async () => {
+    const dir = makeTempDir('cg-r4-r6-');
+    fs.writeFileSync(
+      path.join(dir, 'types.h'),
+      [
+        '#pragma once',
+        'struct RealTarget { int ping(); };',
+        'using TargetAlias = RealTarget;',
+        'typedef RealTarget LegacyAlias;',
+      ].join('\n') + '\n',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'caller.cc'),
+      [
+        '#include "types.h"',
+        'int call_via_alias(TargetAlias* t) { return t->ping(); }',
+      ].join('\n') + '\n',
+    );
+    fs.writeFileSync(path.join(dir, 'other.ts'), 'export type TsOnlyAlias = number;\n');
+
+    const facade = CodeGraph.initSync(dir);
+    facade.close();
+    await facade.whenIdle();
+    const cg = openRawForTest(dir);
+    try {
+      await cg.indexAll();
+      const q = getQueries(cg);
+
+      // R4 parity check: exact point lookup matches distinct set 1:1 and ignores TS-only aliases
+      const allCppAliases = q.getCppTypeAliasNames();
+      for (const name of ['TargetAlias', 'LegacyAlias', 'RealTarget', 'TsOnlyAlias', 'NO_SUCH']) {
+        expect(q.hasCppTypeAliasNameExact(name)).toBe(allCppAliases.has(name));
+      }
+      expect(q.hasCppTypeAliasNameExact('TargetAlias')).toBe(true);
+      expect(q.hasCppTypeAliasNameExact('TsOnlyAlias')).toBe(false);
+
+      // R4 + R6 during a small 1-file edit without CODEGRAPH_PARSE_WORKERS
+      vi.stubEnv('CODEGRAPH_PARSE_WORKERS', '');
+      const iterKindSpy = vi.spyOn(q, 'iterateNodesByKind');
+      const fullAliasSpy = vi.spyOn(q, 'getCppTypeAliasNames');
+      const allFilePathsSpy = vi.spyOn(q, 'getAllFilePaths');
+      const logs: string[] = [];
+      const logSpy = vi.spyOn(console, 'log').mockImplementation((...args) => logs.push(args.join(' ')));
+
+      fs.writeFileSync(
+        path.join(dir, 'caller.cc'),
+        [
+          '#include "types.h"',
+          '// edit 1',
+          'int call_via_alias(TargetAlias* t) { return t->ping(); }',
+        ].join('\n') + '\n',
+      );
+      const res1 = await cg.sync({ verbose: true, adaptive: false });
+      expect(res1.filesModified).toBe(1);
+      expect(iterKindSpy).not.toHaveBeenCalledWith('type_alias');
+      expect(fullAliasSpy).not.toHaveBeenCalled();
+      expect(allFilePathsSpy).not.toHaveBeenCalled();
+      expect(logs.some((l) => l.includes('parse in-process small-batch files=1'))).toBe(true);
+      expect(logs.some((l) => l.includes('parse worker pool='))).toBe(false);
+
+      // Callee through C++ type alias still resolves accurately!
+      const callerNode = cg.getNodesByName('call_via_alias')[0];
+      expect(callerNode).toBeDefined();
+      expect(cg.getCallees(callerNode!.id).map((e) => e.node.name)).toContain('ping');
+
+      // Explicit CODEGRAPH_PARSE_WORKERS=1 bypasses the small-batch in-process shortcut
+      // (uses worker pool when compiled parse-worker.js exists, or falls back otherwise).
+      logs.length = 0;
+      vi.stubEnv('CODEGRAPH_PARSE_WORKERS', '1');
+      fs.writeFileSync(
+        path.join(dir, 'caller.cc'),
+        [
+          '#include "types.h"',
+          '// edit 2',
+          'int call_via_alias(TargetAlias* t) { return t->ping(); }',
+        ].join('\n') + '\n',
+      );
+      const res2 = await cg.sync({ verbose: true, adaptive: false });
+      expect(res2.filesModified).toBe(1);
+      expect(logs.some((l) => l.includes('parse in-process small-batch'))).toBe(false);
+      expect(
+        logs.some((l) => l.includes('parse worker pool=1') || l.includes('parse worker unavailable')),
+      ).toBe(true);
+
+      logSpy.mockRestore();
+      iterKindSpy.mockRestore();
+      fullAliasSpy.mockRestore();
+      allFilePathsSpy.mockRestore();
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  });
+});

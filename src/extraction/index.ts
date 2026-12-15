@@ -3220,7 +3220,7 @@ export class ExtractionOrchestrator {
     const candidate = prepared?.inventory;
     const sameScope = scopedPaths?.length
       ? candidate?.scope?.size === new Set(scopedPaths).size && scopedPaths.every(file => candidate.scope!.has(file))
-      : !candidate?.scope;
+      : !candidate?.scope || (candidate.gitFastPath === true && forced.size === 0 && prepared?.tracked !== undefined);
     const inventory = sameScope ? candidate : undefined;
     if (!inventory) clearCanonicalCache();
     const startTime = Date.now();
@@ -3277,7 +3277,10 @@ export class ExtractionOrchestrator {
       currentFiles = inventory.paths;
       trackedFiles = prepared.tracked.filter(file => inventory.scope!.has(file.path));
       filesChecked = inventory.gitFastPath ? prepared.tracked.length : inventory.scope.size;
-      if (inventory.gitFastPath) allTrackedForGitFast = prepared.tracked;
+      if (inventory.gitFastPath) {
+        allTrackedForGitFast = prepared.tracked;
+        if (diagnostics) diagnostics.scope = 'git-fast';
+      }
     } else if (scopedPaths && scopedPaths.length > 0) {
       // Watcher paths are already filtered and canonicalized. Validate again
       // at this API boundary so a direct caller cannot make the pre-hash read
@@ -3819,7 +3822,44 @@ export class ExtractionOrchestrator {
 
       const setupStarted = performance.now();
       const parseWorkerPath = path.join(__dirname, 'parse-worker.js');
-      const useWorker = fs.existsSync(parseWorkerPath);
+      // Avoid worker thread startup + macro-context structured-clone overhead
+      // on tiny edits (<=8 small files, <=64 KiB each, <=256 KiB total) unless
+      // the caller explicitly configured CODEGRAPH_PARSE_WORKERS or forced a
+      // recovery/timeout-risk path.
+      const SMALL_IN_PROCESS_MAX_FILES = 8;
+      const SMALL_IN_PROCESS_MAX_FILE_BYTES = 64 * 1024;
+      const SMALL_IN_PROCESS_MAX_TOTAL_BYTES = 256 * 1024;
+      const explicitWorkers =
+        process.env.CODEGRAPH_PARSE_WORKERS !== undefined &&
+        process.env.CODEGRAPH_PARSE_WORKERS !== '';
+      let smallInProcess = false;
+      if (
+        !explicitWorkers &&
+        forced.size === 0 &&
+        filesToIndex.length > 0 &&
+        filesToIndex.length <= SMALL_IN_PROCESS_MAX_FILES
+      ) {
+        let totalBytes = 0;
+        let allSmall = true;
+        for (const fp of filesToIndex) {
+          const size = fileSizes.get(fp);
+          if (
+            size === undefined ||
+            size > SMALL_IN_PROCESS_MAX_FILE_BYTES ||
+            timeoutSkips.has(fp)
+          ) {
+            allSmall = false;
+            break;
+          }
+          totalBytes += size;
+          if (totalBytes > SMALL_IN_PROCESS_MAX_TOTAL_BYTES) {
+            allSmall = false;
+            break;
+          }
+        }
+        smallInProcess = allSmall;
+      }
+      const useWorker = !smallInProcess && fs.existsSync(parseWorkerPath);
       let parsePool: ParseWorkerPool | null = null;
       if (useWorker) {
         const cpuCount = typeof os.availableParallelism === 'function'
@@ -3853,7 +3893,11 @@ export class ExtractionOrchestrator {
         log(`parse worker pool=${poolSize}`);
       } else {
         await loadGrammarsForLanguages(neededLanguages);
-        log('parse worker unavailable; using in-process fallback');
+        log(
+          smallInProcess
+            ? `parse in-process small-batch files=${total}`
+            : 'parse worker unavailable; using in-process fallback',
+        );
       }
       workerSetupMs = performance.now() - setupStarted;
 

@@ -166,6 +166,8 @@ export interface ResolutionContext {
     startLine: number;
     startColumn: number;
   }>;
+  /** Point-lookup check for whether `name` is an indexed C/C++ `type_alias` name. */
+  hasCppTypeAliasName?(name: string): boolean;
   /** Resolve an import / #include reference to its target file node */
   resolveImport?(ref: UnresolvedRef): ResolvedRef | null;
   /** Check if a file exists */

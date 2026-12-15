@@ -219,6 +219,7 @@ function knownAliasNames(context: ResolutionContext): ReadonlySet<string> {
 
 /** Whether any indexed C/C++ `type_alias` node has this unqualified name. */
 export function hasCppTypeAliasName(name: string, context: ResolutionContext): boolean {
+  if (context.hasCppTypeAliasName) return context.hasCppTypeAliasName(name);
   return knownAliasNames(context).has(name);
 }
 
@@ -557,10 +558,9 @@ export function resolveCppAliasedType(rawType: string, ref: UnresolvedRef, conte
   if (local === undefined) {
     // Fast path: if none of the written type segments match ANY indexed C/C++
     // `type_alias` name in the codebase, `follow()` cannot hit an alias node.
-    const known = knownAliasNames(context);
     let anyAlias = false;
     for (let i = 0; i < name.names.length; i++) {
-      if (known.has(name.names[i]!)) {
+      if (hasCppTypeAliasName(name.names[i]!, context)) {
         anyAlias = true;
         break;
       }

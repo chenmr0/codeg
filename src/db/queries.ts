@@ -3479,6 +3479,32 @@ WHERE e.kind = 'imports'
     return row !== undefined;
   }
 
+  /** Indexed point-lookup counterpart of `getCppTypeAliasNames()` for incremental sync. */
+  hasCppTypeAliasNameExact(name: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM nodes
+         WHERE name = ? AND language IN ('c', 'cpp')
+           AND kind = 'type_alias'
+         LIMIT 1`
+      )
+      .get(name);
+    return row !== undefined;
+  }
+
+  /** Distinct C/C++ `type_alias` unqualified names (lightweight string set without `rowToNode`). */
+  getCppTypeAliasNames(): Set<string> {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT name FROM nodes
+         WHERE language IN ('c', 'cpp') AND kind = 'type_alias'`
+      )
+      .all() as Array<{ name: string }>;
+    const names = new Set<string>();
+    for (const row of rows) names.add(row.name);
+    return names;
+  }
+
   /** Indexed point-lookup counterpart of `getCppPureHeaderNamespaces().names` for incremental sync. */
   isCppPureNamespaceNameExact(name: string): boolean {
     const row = this.db

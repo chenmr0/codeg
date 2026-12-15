@@ -1914,6 +1914,15 @@ export class CodeGraph {
         // import edges (e.g. `a.c --imports--> a.h`), which the co-importer
         // query in the next step relies on.
         if (referenceFiles.length > 0) {
+          if (
+            result.filesAdded === 0 &&
+            result.filesRemoved === 0 &&
+            !scopeChanged &&
+            !reextract &&
+            tracked.length > 0
+          ) {
+            this.resolver.seedKnownFiles(tracked.map((f) => f.path));
+          }
           const detail = options.verbose ? new ResolutionDiagnostics() : undefined;
           if (detail) detail.files = referenceFiles.length;
           try {

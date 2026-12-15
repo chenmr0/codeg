@@ -333,11 +333,13 @@ export class ReferenceResolver {
   private cppPureMacroNames: Set<string> | null = null; // lazy C/C++ macro names with no callable collision
   private cppClassQualifiedNames: Set<string> | null = null; // lazy C/C++ class/struct/union qualifiedNames
   private cppNamespaceQualifiedNames: Set<string> | null = null; // lazy C/C++ namespace qualifiedNames
+  private cppTypeAliasNames: Set<string> | null = null; // lazy C/C++ type_alias names
   private cppPureHeaderNamespaces: { names: Set<string>; headerQualifiedNames: Set<string> } | null = null;
   // Sync-mode indexed point-lookup memos (avoid full-table scans on small syncs;
   // auto-promote to the full Sets above once distinct probes reach 2,000).
   private cppMacroNameMemo = new Map<string, boolean>();
   private cppPureMacroNameMemo = new Map<string, boolean>();
+  private cppTypeAliasNameMemo = new Map<string, boolean>();
   private cppClassQualifiedNameMemo = new Map<string, boolean>();
   private cppNamespaceQualifiedNameMemo = new Map<string, boolean>();
   private cppPureNamespaceNameMemo = new Map<string, boolean>();
@@ -524,6 +526,18 @@ export class ReferenceResolver {
   }
 
   /**
+   * Seed the known file-path cache from an already-loaded tracked file list
+   * (e.g. modify-only incremental sync where no files were added or removed),
+   * avoiding a redundant `SELECT path FROM files ORDER BY path` scan.
+   */
+  seedKnownFiles(filePaths: readonly string[]): void {
+    if (this.knownFiles !== null || filePaths.length === 0) return;
+    const copy = [...filePaths];
+    this.allFilesCache = copy;
+    this.knownFiles = new Set(copy);
+  }
+
+  /**
    * Clear internal caches
    */
   /** Read-only worker connections observe a static edge snapshot between recycles. */
@@ -560,9 +574,11 @@ export class ReferenceResolver {
     this.cppPureMacroNames = null;
     this.cppClassQualifiedNames = null;
     this.cppNamespaceQualifiedNames = null;
+    this.cppTypeAliasNames = null;
     this.cppPureHeaderNamespaces = null;
     this.cppMacroNameMemo.clear();
     this.cppPureMacroNameMemo.clear();
+    this.cppTypeAliasNameMemo.clear();
     this.cppClassQualifiedNameMemo.clear();
     this.cppNamespaceQualifiedNameMemo.clear();
     this.cppPureNamespaceNameMemo.clear();
@@ -1163,6 +1179,28 @@ export class ReferenceResolver {
 
       getCppIncludeDirs: () => {
         return loadCppIncludeDirs(this.projectRoot);
+      },
+
+      hasCppTypeAliasName: (name: string) => {
+        if (this.cppTypeAliasNames !== null) {
+          return this.cppTypeAliasNames.has(name);
+        }
+        if (
+          this.indexedNames !== null &&
+          typeof this.queries.hasCppTypeAliasNameExact === 'function' &&
+          this.cppTypeAliasNameMemo.size < 2_000
+        ) {
+          const hit = this.cppTypeAliasNameMemo.get(name);
+          if (hit !== undefined) return hit;
+          const ok = this.queries.hasCppTypeAliasNameExact(name);
+          this.cppTypeAliasNameMemo.set(name, ok);
+          return ok;
+        }
+        this.cppTypeAliasNames =
+          typeof this.queries.getCppTypeAliasNames === 'function'
+            ? this.queries.getCppTypeAliasNames()
+            : new Set();
+        return this.cppTypeAliasNames.has(name);
       },
 
       hasCppFunctionMacroName: (name: string) => {
