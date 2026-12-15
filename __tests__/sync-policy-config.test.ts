@@ -6,7 +6,7 @@ import { getLogger, setLogger } from '../src/errors';
 import { DEFAULT_ADAPTIVE_FALLBACK } from '../src/sync/adaptive-plan';
 import { indexConfigFingerprints } from '../src/sync/index-policy';
 import { FileWatcher } from '../src/sync/watcher';
-import { getSyncPolicyPath, MAX_SYNC_POLICY_BYTES, resolveSyncPolicy, resolvedSyncPolicy, SYNC_POLICY_FILE } from '../src/sync/sync-policy';
+import { getCacSyncPolicyPath, getSyncPolicyPath, getSyncPolicyPaths, MAX_SYNC_POLICY_BYTES, resolveSyncPolicy, resolvedSyncPolicy, SYNC_POLICY_FILE } from '../src/sync/sync-policy';
 
 let root: string;
 const logger = getLogger();
@@ -146,9 +146,58 @@ describe('project sync policy', () => {
       thresholds: { ...DEFAULT_ADAPTIVE_FALLBACK, minChangedFiles: 77 } });
   });
 
+  it('falls back to .cac/.codegraphrc.json when data-dir policy is absent, keeping data-dir priority and fail-closed', () => {
+    const cacFile = getCacSyncPolicyPath(root);
+    expect(cacFile).toBe(path.join(root, '.cac', SYNC_POLICY_FILE));
+    expect(getSyncPolicyPaths(root)).toEqual([policyPath(), cacFile]);
+
+    // Deduplicates candidate paths if CODEGRAPH_DIR explicitly points to .cac.
+    vi.stubEnv('CODEGRAPH_DIR', '.cac');
+    expect(getSyncPolicyPaths(root)).toEqual([cacFile]);
+    vi.stubEnv('CODEGRAPH_DIR', '');
+
+    // Falls back to .cac/.codegraphrc.json when data-dir file does not exist.
+    fs.mkdirSync(path.dirname(cacFile), { recursive: true });
+    fs.writeFileSync(cacFile, JSON.stringify({ sync: { adaptive: { rules: { fileScale: { minChangedFiles: 33 } } } } }));
+    expect(resolveSyncPolicy(root)).toMatchObject({ enabled: true, source: 'project',
+      thresholds: { ...DEFAULT_ADAPTIVE_FALLBACK, minChangedFiles: 33 } });
+
+    // Primary data-dir policy overrides .cac/.codegraphrc.json when both exist.
+    project({ rules: { fileScale: { minChangedFiles: 88 } } });
+    expect(resolveSyncPolicy(root)).toMatchObject({ enabled: true, source: 'project',
+      thresholds: { ...DEFAULT_ADAPTIVE_FALLBACK, minChangedFiles: 88 } });
+
+    // Fail-closed: an invalid primary data-dir policy does NOT fall back to a valid .cac policy.
+    const primaryFile = writePolicyRaw('{invalid');
+    const failed = resolveSyncPolicy(root);
+    expect(failed).toMatchObject({ enabled: false, source: 'project', disabledReason: 'invalid-project-config' });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]![0]).toContain(primaryFile);
+
+    // Deleting primary restores fallback to .cac/.codegraphrc.json; invalid .cac warns with .cac path.
+    fs.unlinkSync(primaryFile);
+    warn.mockClear();
+    expect(resolveSyncPolicy(root)).toMatchObject({ enabled: true, source: 'project',
+      thresholds: { ...DEFAULT_ADAPTIVE_FALLBACK, minChangedFiles: 33 } });
+    fs.writeFileSync(cacFile, '{broken');
+    expect(resolveSyncPolicy(root)).toMatchObject({ enabled: false, source: 'project', disabledReason: 'invalid-project-config' });
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]![0]).toContain(cacFile);
+  });
+
+  it('treats a regular file named .cac as absent fallback policy without error', () => {
+    fs.writeFileSync(path.join(root, '.cac'), 'not a directory');
+    expect(resolveSyncPolicy(root)).toEqual({ enabled: true, thresholds: DEFAULT_ADAPTIVE_FALLBACK,
+      rules: { fileScale: true, oldNodeScale: true }, source: 'default' });
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it('does not include strategy files in inventory or semantic fingerprints', () => {
     const before = indexConfigFingerprints(root, [{ path: 'a.c' }]);
     project({ enabled: false });
+    const cacFile = getCacSyncPolicyPath(root);
+    fs.mkdirSync(path.dirname(cacFile), { recursive: true });
+    fs.writeFileSync(cacFile, JSON.stringify({ sync: { adaptive: { enabled: false } } }));
     expect(indexConfigFingerprints(root, [{ path: 'a.c' }])).toEqual(before);
   });
 
@@ -178,7 +227,7 @@ describe('project sync policy', () => {
 });
 
 describe('strategy-only watcher events', () => {
-  it('ignores data-dir policy writes, deletion and replacement while retaining source and unknown events', async () => {
+  it('ignores data-dir and .cac policy writes, deletion and replacement while retaining source and unknown events', async () => {
     vi.useFakeTimers();
     const sync = vi.fn().mockResolvedValue({ filesChanged: 0, durationMs: 1 });
     const watcher = new FileWatcher(root, sync, { inertForTests: true, debounceMs: 10 });
@@ -192,6 +241,17 @@ describe('strategy-only watcher events', () => {
       watcher.ingestEventForTests(relPolicy);
       project({ enabled: false });
       watcher.ingestEventForTests(relPolicy);
+
+      const relCacPolicy = `.cac/${SYNC_POLICY_FILE}`;
+      const cacFile = getCacSyncPolicyPath(root);
+      fs.mkdirSync(path.dirname(cacFile), { recursive: true });
+      fs.writeFileSync(cacFile, JSON.stringify({ sync: { adaptive: { enabled: true } } }));
+      watcher.ingestEventForTests(relCacPolicy);
+      fs.unlinkSync(cacFile);
+      watcher.ingestEventForTests(relCacPolicy);
+      fs.writeFileSync(cacFile, JSON.stringify({ sync: { adaptive: { enabled: false } } }));
+      watcher.ingestEventForTests(relCacPolicy);
+
       await vi.advanceTimersByTimeAsync(100);
       expect(sync).not.toHaveBeenCalled();
       expect(watcher.getChangeRevision()).toBe(revision);

@@ -76,7 +76,7 @@ describe('FileWatcher', () => {
 
   describe('configuration-only events', () => {
     it.each(['compile_commands.json', 'compile_flags.txt', 'tsconfig.json', 'jsconfig.json',
-      'package.json', 'CMakeLists.txt', '.gitignore', '.codegraphignore',
+      'package.json', 'CMakeLists.txt', '.gitignore', '.codegraphignore', '.cac/.codegraphignore',
       'src/.gitignore', 'src/.codegraphignore', '.git/info/exclude'])('full reconciles %s changes and deletion', async control => {
       const file = path.join(testDir, control);
       fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -146,6 +146,53 @@ describe('FileWatcher', () => {
         fs.writeFileSync(path.join(testDir, '.git/info/exclude'), 'hidden/\n');
         await waitFor(() => sync.mock.calls.length > 0);
         expect(sync.mock.calls[0]).toEqual([undefined]);
+      } finally { watcher.stop(); }
+    });
+
+    it('observes native .cac/.codegraphignore changes even when .cac/ is gitignored and ignores .cac/.codegraphrc.json churn', async () => {
+      const hidden = path.join(testDir, 'hidden');
+      fs.mkdirSync(hidden); fs.writeFileSync(path.join(hidden, 'new.c'), 'int a;');
+      fs.writeFileSync(path.join(testDir, '.gitignore'), '.cac/\nhidden/\n');
+      fs.mkdirSync(path.join(testDir, '.cac'), { recursive: true });
+      fs.writeFileSync(path.join(testDir, '.cac/.codegraphignore'), '');
+      const sync = vi.fn().mockResolvedValue({ filesChanged: 0, durationMs: 0 });
+      const watcher = newWatcher(sync, { inertForTests: false, debounceMs: 20 });
+      watcher.start();
+      try {
+        // Non-ignore files inside an ignored .cac/ (including .codegraphrc.json) must not trigger sync.
+        fs.writeFileSync(path.join(testDir, '.cac/.codegraphrc.json'), '{"sync":{"adaptive":{"enabled":false}}}');
+        fs.writeFileSync(path.join(testDir, '.cac/settings.json'), '{}');
+        await new Promise(resolve => setTimeout(resolve, 70));
+        expect(sync).not.toHaveBeenCalled();
+
+        // Editing .cac/.codegraphignore refreshes ignoreMatcher and adds OS watch for hidden/.
+        fs.writeFileSync(path.join(testDir, '.cac/.codegraphignore'), '!hidden/\n');
+        await waitFor(() => sync.mock.calls.length > 0);
+        expect(sync.mock.calls[0]).toEqual([undefined]);
+
+        const before = watcher.getChangeRevision();
+        fs.writeFileSync(path.join(hidden, 'new.c'), 'int b;');
+        await waitFor(() => watcher.getChangeRevision() > before);
+        await waitFor(() => sync.mock.calls.length > 1);
+      } finally { watcher.stop(); }
+    });
+
+    it('observes newly created .cac/.codegraphignore when .cac/ is gitignored at startup', async () => {
+      fs.writeFileSync(path.join(testDir, '.gitignore'), '.cac/\n');
+      const sync = vi.fn().mockResolvedValue({ filesChanged: 0, durationMs: 0 });
+      const watcher = newWatcher(sync, { inertForTests: false, debounceMs: 20 });
+      watcher.start();
+      try {
+        fs.mkdirSync(path.join(testDir, '.cac'), { recursive: true });
+        fs.writeFileSync(path.join(testDir, '.cac/.codegraphignore'), 'generated/\n');
+        await waitFor(() => sync.mock.calls.length > 0);
+        expect(sync.mock.calls[0]).toEqual([undefined]);
+
+        // Subsequent edits inside the newly created ignored .cac/ are also observed.
+        const countAfterCreate = sync.mock.calls.length;
+        fs.writeFileSync(path.join(testDir, '.cac/.codegraphignore'), 'generated/\nextra/\n');
+        await waitFor(() => sync.mock.calls.length > countAfterCreate);
+        expect(sync.mock.calls[countAfterCreate]).toEqual([undefined]);
       } finally { watcher.stop(); }
     });
   });

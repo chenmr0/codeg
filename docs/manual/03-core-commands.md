@@ -99,7 +99,7 @@ codegraph init -v        # 显示解析 worker 详细信息
 - `-i/--index`：兼容旧用法，现在默认就会建索引，该flag已无实际作用。
 - `-v/--verbose`：打印 worker 生命周期与内存信息，排查慢索引时用。
 
-> 索引自动遵循 `.gitignore`，并对常见依赖/构建目录（`build/`、`dist/`、`node_modules/`、`vendor/` 等）内置排除。要排除项目特有的生成代码或第三方 SDK，写进根目录的 `.codegraphignore`（语法同 `.gitignore`），见 [六、`.codegraphignore`](#六codegraphignore--索引排除规则)。
+> 索引自动遵循 `.gitignore`，并对常见依赖/构建目录（`build/`、`dist/`、`node_modules/`、`vendor/` 等）内置排除。要排除项目特有的生成代码或第三方 SDK，写进根目录的 `.codegraphignore`（或 `.cac/.codegraphignore`，根目录优先；语法同 `.gitignore`），见 [六、`.codegraphignore`](#六codegraphignore--索引排除规则)。
 
 ### `codegraph index` —— 全量重建
 
@@ -295,11 +295,11 @@ flowchart BT
 - **内置默认**：常见依赖/构建/缓存目录（`node_modules/`、`build/`、`dist/`、`out/`、`vendor/`、`.cache/`、`__pycache__/`、`.venv/`、`Pods/`、`DerivedData/`、`vcpkg_installed/`、`*.egg-info/`、`cmake-build-*/` 等）。**即使这些目录被 git 跟踪、`.gitignore` 没忽略它们，CodeGraph 也不会索引**——提交了依赖目录并不代表它是项目代码。
 - **`.gitignore`（项目根）**：照搬你已有的忽略规则，无需重复配置。`.gitignore` 里的 `!` 取反（如 `!vendor/`）可以**覆盖内置默认**，把默认排除的目录重新纳入。
 - **`.git/info/exclude`**：git 仓库本地、未提交的排除规则，同样生效。
-- **`.codegraphignore`（项目根，可选）**：最顶层，专门给 CodeGraph 用。在这里加的排除只影响索引，不污染你的 `.gitignore`；它的 `!` 取反可以覆盖前面任何一层（包括内置默认和 `.gitignore`）。
+- **`.codegraphignore`（项目根或 `.cac/.codegraphignore`，可选）**：最顶层，专门给 CodeGraph 用。优先读取项目根目录的 `.codegraphignore`，缺失时回退读取 `.cac/.codegraphignore`（规则路径均以项目根为基准）。在这里加的排除只影响索引，不污染你的 `.gitignore`；它的 `!` 取反可以覆盖前面任何一层（包括内置默认和 `.gitignore`）。
 
 ### `.codegraphignore` 怎么写
 
-放在**项目根目录**，语法和 `.gitignore` 完全一致（由 `ignore` 库解析）。只读根目录这一个，不看子目录里的。
+放在**项目根目录**（或 **`.cac/.codegraphignore`**，当根目录不存在 `.codegraphignore` 时生效），语法和 `.gitignore` 完全一致（由 `ignore` 库解析）。规则均相对于项目根目录匹配，不读取其他子目录里的 `.codegraphignore`。
 
 ```gitignore
 # 这是注释

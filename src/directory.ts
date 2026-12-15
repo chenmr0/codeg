@@ -14,6 +14,9 @@ function hasPortableRuntime(directory: string): boolean { return fs.existsSync(p
 const DEFAULT_CODEGRAPH_DIR = '.codegraph-wx';
 const LEGACY_CODEGRAPH_DIR = '.codegraph';
 
+/** Optional project-root folder that may hold fallback CodeGraph config files. */
+export const CAC_CONFIG_DIR = '.cac';
+
 let warnedBadDirName = false;
 
 // A dangling/symlink CURRENT still selects this directory and must fail closed

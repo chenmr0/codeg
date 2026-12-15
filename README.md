@@ -341,7 +341,7 @@ codegraph index --force            # 强制全量重建
 codegraph affected src/foo.c       # 受改动影响的测试文件
 ```
 
-自动重建的阈值和规则可以通过索引目录内的可选 `.codegraph-wx/.codegraphrc.json`（若使用 `CODEGRAPH_DIR` 或兼容旧 `.codegraph/`，则位于对应索引目录内）调整，CLI、MCP 和文件监听统一生效。参见[自动重建策略配置](docs/adaptive-sync.md)。
+自动重建的阈值和规则可以通过索引目录内的可选 `.codegraph-wx/.codegraphrc.json`（若使用 `CODEGRAPH_DIR` 或兼容旧 `.codegraph/`，则位于对应索引目录内）或项目根目录下的 `.cac/.codegraphrc.json`（当索引目录内不存在时生效）调整，CLI、MCP 和文件监听统一生效。参见[自动重建策略配置](docs/adaptive-sync.md)。
 
 
 ---

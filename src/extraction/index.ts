@@ -25,7 +25,7 @@ import { QueryBuilder, type RemovalCost, type UnchangedFileStatUpdate } from '..
 import { extractFromSource } from './tree-sitter';
 import { detectLanguage, isSourceFile, isLanguageSupported, isGrammarLoaded, isFileLevelOnlyLanguage, initGrammars, loadGrammarsForLanguages, readGrammarWasmBytes, EXTENSION_MAP } from './grammars';
 import { isLanguageEnabled, languageScopeWorkerEnv, withLanguageScope } from './language-scope';
-import { codeGraphDirName, isCodeGraphDataDir } from '../directory';
+import { CAC_CONFIG_DIR, codeGraphDirName, isCodeGraphDataDir } from '../directory';
 import { logDebug, logWarn } from '../errors';
 import { validatePathWithinRoot, normalizePath, canonicalFilePath, clearCanonicalCache } from '../utils';
 import ignore, { Ignore } from 'ignore';
@@ -561,6 +561,43 @@ export function buildDefaultIgnore(rootDir: string, diagnostics?: ScanDiagnostic
   }
 }
 
+export const CODEGRAPH_IGNORE_FILE = '.codegraphignore';
+
+function lstatIgnoreEntry(filePath: string): fs.Stats | undefined {
+  try {
+    return fs.lstatSync(filePath, { throwIfNoEntry: false });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
+    throw new ScanCoverageError(filePath, error);
+  }
+}
+
+/**
+ * Resolve the active `.codegraphignore` path for a project.
+ * Priority: `<root>/.codegraphignore` first; if absent, falls back to
+ * `<root>/.cac/.codegraphignore`. An existing primary root entry (even if
+ * unreadable, invalid, or a symlink) does not fall back to `.cac/`.
+ */
+export function resolveCodegraphIgnorePath(rootDir: string): string | null {
+  const rootIgnore = path.join(rootDir, CODEGRAPH_IGNORE_FILE);
+  if (lstatIgnoreEntry(rootIgnore)) return rootIgnore;
+
+  const cacRelative = `${CAC_CONFIG_DIR}/${CODEGRAPH_IGNORE_FILE}`;
+  const cacIgnore = path.join(rootDir, CAC_CONFIG_DIR, CODEGRAPH_IGNORE_FILE);
+  const cacStat = lstatIgnoreEntry(cacIgnore);
+  if (!cacStat) return null;
+  if (cacStat.isSymbolicLink()) return cacIgnore;
+  try {
+    if (!validatePathWithinRoot(rootDir, cacRelative, true)) return null;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw new ScanCoverageError(cacIgnore, error);
+  }
+  return cacIgnore;
+}
+
 /** Shared, ordered policy input for JS and validated native matching. */
 function rootIgnoreGroups(rootDir: string): string[] {
   const groups = [DEFAULT_IGNORE_PATTERNS.join('\n')];
@@ -568,8 +605,8 @@ function rootIgnoreGroups(rootDir: string): string[] {
   if (fs.existsSync(rootGitignore)) groups.push(readGitignorePatterns(rootGitignore));
   const gitExclude = path.join(rootDir, '.git', 'info', 'exclude');
   if (fs.existsSync(gitExclude)) groups.push(readGitignorePatterns(gitExclude));
-  const cgIgnore = path.join(rootDir, '.codegraphignore');
-  if (fs.existsSync(cgIgnore)) {
+  const cgIgnore = resolveCodegraphIgnorePath(rootDir);
+  if (cgIgnore) {
     const cgPatterns = readGitignorePatterns(cgIgnore);
     groups.push(cgPatterns);
     // Preserve CodeGraph's expanded whitelist dialect and its precedence.
@@ -588,8 +625,8 @@ function rootIgnoreGroups(rootDir: string): string[] {
  * chain (built-in → .gitignore → .codegraphignore).
  */
 function hasCodegraphIgnoreNegation(rootDir: string): boolean {
-  const cgIgnore = path.join(rootDir, '.codegraphignore');
-  if (!fs.existsSync(cgIgnore)) return false;
+  const cgIgnore = resolveCodegraphIgnorePath(rootDir);
+  if (!cgIgnore) return false;
 
   const patterns = readGitignorePatterns(cgIgnore);
   if (!patterns) return false;
@@ -688,7 +725,8 @@ function gitWalkIgnore(rootDir: string, diagnostics?: ScanDiagnostics): Ignore {
   const excludePath = runScanGit(['rev-parse', '--git-path', 'info/exclude'], {
     cwd: rootDir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
   }, diagnostics).trim();
-  const cgPatterns = readGitignorePatterns(path.join(rootDir, '.codegraphignore'));
+  const cgIgnore = resolveCodegraphIgnorePath(rootDir);
+  const cgPatterns = cgIgnore ? readGitignorePatterns(cgIgnore) : '';
   return buildDefaultIgnore(rootDir, diagnostics, [
     DEFAULT_IGNORE_PATTERNS.join('\n'), ...globalRules,
     readGitignorePatterns(path.resolve(rootDir, excludePath)),
@@ -704,8 +742,8 @@ function gitWalkIgnore(rootDir: string, diagnostics?: ScanDiagnostics): Ignore {
  * (non-git project) so callers can fall back to a filesystem walk.
  */
 function getGitVisibleFiles(rootDir: string, diagnostics?: ScanDiagnostics): Set<string> | null {
-  const cgIgnore = path.join(rootDir, '.codegraphignore');
-  const roots = fs.existsSync(cgIgnore) ? planSupplementRoots(readGitignorePatterns(cgIgnore)) : undefined;
+  const cgIgnore = resolveCodegraphIgnorePath(rootDir);
+  const roots = cgIgnore ? planSupplementRoots(readGitignorePatterns(cgIgnore)) : undefined;
   // Only explicit literal-directory supplements can avoid the full walk.
   // Opt-in until target-platform measurements beat the simpler optimized
   // walker. Windows OceanBase currently favors parent-path reuse alone.
@@ -1323,8 +1361,9 @@ function scanDirectoryWalk(
     }
   };
 
+  const cgOverridePath = supplement?.authorizedSymlinksOnly ? resolveCodegraphIgnorePath(rootDir) : null;
   const cgOverride = supplement?.authorizedSymlinksOnly
-    ? ignore().add(readGitignorePatterns(path.join(rootDir, '.codegraphignore'))) : undefined;
+    ? ignore().add(cgOverridePath ? readGitignorePatterns(cgOverridePath) : '') : undefined;
   const isIgnored = (fullPath: string, isDir: boolean, matchers: ScopedIgnore[]): boolean => {
     let ignored = false;
     for (const { dir, ig } of matchers) {

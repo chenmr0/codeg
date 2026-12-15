@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import * as path from 'node:path';
-import { getCodeGraphDir } from '../directory';
+import { CAC_CONFIG_DIR, getCodeGraphDir } from '../directory';
 import { logWarn } from '../errors';
 import { DEFAULT_ADAPTIVE_FALLBACK, type AdaptiveFallbackPolicy, type AdaptiveRuleSelection } from './adaptive-plan';
 
@@ -10,6 +10,20 @@ export const resolvedSyncPolicy: unique symbol = Symbol('resolvedSyncPolicy');
 
 export function getSyncPolicyPath(root: string, dataDir?: string): string {
   return path.resolve(dataDir ?? getCodeGraphDir(root), SYNC_POLICY_FILE);
+}
+
+export function getCacSyncPolicyPath(root: string): string {
+  return path.resolve(root, CAC_CONFIG_DIR, SYNC_POLICY_FILE);
+}
+
+/** Candidate sync policy paths in priority order: data directory first, then `.cac/`. */
+export function getSyncPolicyPaths(root: string, dataDir?: string): string[] {
+  const primary = getSyncPolicyPath(root, dataDir);
+  const fallback = getCacSyncPolicyPath(root);
+  const same = process.platform === 'win32'
+    ? primary.toLowerCase() === fallback.toLowerCase()
+    : primary === fallback;
+  return same ? [primary] : [primary, fallback];
 }
 
 export interface ResolvedSyncPolicy {
@@ -58,7 +72,8 @@ function readProjectPolicy(filename: string): unknown | undefined {
   let fd: number;
   try { fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return undefined;
     throw error;
   }
   try {
@@ -92,13 +107,19 @@ export function resolveSyncPolicy(root: string, options: SyncPolicyOptions = {},
       ? freezePolicy({ ...inherited, enabled: false, disabledReason: forcedReason }) : inherited;
   }
 
-  const filename = getSyncPolicyPath(root, dataDir);
+  const candidates = getSyncPolicyPaths(root, dataDir);
+  let activeFilename = candidates[0]!;
   const thresholds = { ...DEFAULT_ADAPTIVE_FALLBACK };
   const rules = { fileScale: true, oldNodeScale: true };
   let source: ResolvedSyncPolicy['source'] = 'default';
   let enabled = true;
   try {
-    const raw = readProjectPolicy(filename);
+    let raw: unknown | undefined;
+    for (const candidate of candidates) {
+      activeFilename = candidate;
+      raw = readProjectPolicy(candidate);
+      if (raw !== undefined) break;
+    }
     if (raw !== undefined) {
       source = 'project';
       const document = object(raw, SYNC_POLICY_FILE, ['sync']);
@@ -114,7 +135,7 @@ export function resolveSyncPolicy(root: string, options: SyncPolicyOptions = {},
       }
     }
   } catch (error) {
-    logWarn(`Invalid sync policy in ${filename}: ${error instanceof Error ? error.message : String(error)}. Automatic rebuilding is disabled for this sync.`);
+    logWarn(`Invalid sync policy in ${activeFilename}: ${error instanceof Error ? error.message : String(error)}. Automatic rebuilding is disabled for this sync.`);
     return freezePolicy({ enabled: false, thresholds, rules, source: 'project', disabledReason: 'invalid-project-config' });
   }
 

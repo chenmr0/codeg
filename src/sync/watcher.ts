@@ -41,7 +41,7 @@ import type { Ignore } from 'ignore';
 import { isSourceFile, buildDefaultIgnore } from '../extraction';
 import { logDebug, logWarn } from '../errors';
 import { normalizePath, canonicalFilePath } from '../utils';
-import { isCodeGraphDataDir } from '../directory';
+import { CAC_CONFIG_DIR, isCodeGraphDataDir } from '../directory';
 import { watchDisabledReason } from './watch-policy';
 import { withoutLanguageScope } from '../extraction/language-scope';
 
@@ -73,9 +73,12 @@ const SCOPED_SYNC_MAX_PENDING = 500;
 // Keep this filename aligned with sync-policy.ts without loading policy and
 // extraction dependencies while the watcher module is being initialized.
 const SYNC_POLICY_FILE = '.codegraphrc.json';
+const CAC_SYNC_POLICY_FILE = `${CAC_CONFIG_DIR}/${SYNC_POLICY_FILE}`;
+const CAC_IGNORE_FILE = `${CAC_CONFIG_DIR}/.codegraphignore`;
+const SYNC_POLICY_FILES = new Set([SYNC_POLICY_FILE, CAC_SYNC_POLICY_FILE]);
 // Keep aligned with adaptiveConfigFingerprint's root controls. Ignore files
 // also affect ancestor policy and are relevant at any project depth.
-const ROOT_CONTROL_FILES = new Set(['.gitignore', '.codegraphignore', '.git/info/exclude',
+const ROOT_CONTROL_FILES = new Set(['.gitignore', '.codegraphignore', CAC_IGNORE_FILE, '.git/info/exclude',
   'compile_commands.json', 'compile_flags.txt', 'tsconfig.json', 'jsconfig.json',
   'package.json', 'CMakeLists.txt']);
 
@@ -234,6 +237,8 @@ export class FileWatcher {
   // at start and refreshed on control changes. Same root-policy source of
   // truth as the indexer.
   private ignoreMatcher: Ignore | null = null;
+  /** Tracks whether `.cac/.codegraphignore` existed at the last matcher refresh. */
+  private cacIgnoreActive = false;
 
   private readonly projectRoot: string;
   private readonly debounceMs: number;
@@ -277,7 +282,7 @@ export class FileWatcher {
     }
 
     // Reuse the indexer's ignore set so the watcher and indexer agree on scope.
-    this.ignoreMatcher = buildDefaultIgnore(this.projectRoot);
+    this.refreshIgnoreMatcher();
 
     try {
       if (this.inertForTests) {
@@ -287,7 +292,7 @@ export class FileWatcher {
         this.startRecursive();
       } else {
         this.startPerDirectory();
-        this.watchGitControls();
+        this.watchControlDirs();
       }
 
       // No async crawl to wait on: as soon as the watch set is installed we
@@ -420,15 +425,43 @@ export class FileWatcher {
     }
     const full = path.join(dir, String(filename));
     const relative = normalizePath(path.relative(this.projectRoot, full));
-    if (relative === SYNC_POLICY_FILE) return;
+    if (SYNC_POLICY_FILES.has(relative)) return;
     if (relative === '.git') {
-      for (const watcher of this.controlWatchers.values()) watcher.close();
-      this.controlWatchers.clear();
+      this.unwatchControlDir(path.join(this.projectRoot, '.git'));
+      this.unwatchControlDir(path.join(this.projectRoot, '.git/info'));
       this.watchGitControls();
       this.handleChange('.git/info/exclude');
       return;
     }
     if (this.isAlwaysIgnored(relative)) return;
+    if (relative === CAC_CONFIG_DIR) {
+      if (event === 'rename') {
+        if (process.platform === 'win32') this.unwatchDir(full);
+        this.unwatchControlDir(full);
+      }
+      const wasWatched = this.dirWatchers.has(full) || this.controlWatchers.has(full);
+      try {
+        if (fs.lstatSync(full).isDirectory()) {
+          if (!this.shouldIgnoreDir(full)) {
+            this.unwatchControlDir(full);
+            this.watchTree(full, /* markExisting */ true);
+          } else {
+            this.watchCacControl();
+          }
+          if (!wasWatched && fs.existsSync(path.join(full, '.codegraphignore'))) {
+            this.handleChange(CAC_IGNORE_FILE);
+          }
+          return;
+        }
+      } catch {
+        this.unwatchDir(full);
+        this.unwatchControlDir(full);
+        if (this.cacIgnoreActive) {
+          this.handleChange(CAC_IGNORE_FILE);
+          return;
+        }
+      }
+    }
     // A directory replaced at the same path needs a fresh Windows subtree
     // handle. A queued error from the old handle cannot remove the new one.
     if (process.platform === 'win32' && event === 'rename') this.unwatchDir(full);
@@ -467,14 +500,17 @@ export class FileWatcher {
     if (rel !== null && (!rel || rel === '.' || rel.startsWith('..'))) return;
     // Strategy controls are read by the next sync. In particular, deleting the
     // file must not be mistaken for a removed directory requiring a full scan.
-    if (rel === SYNC_POLICY_FILE) return;
+    if (rel !== null && SYNC_POLICY_FILES.has(rel)) return;
+    if (rel === CAC_CONFIG_DIR && this.cacIgnoreActive && !fs.existsSync(path.join(this.projectRoot, CAC_IGNORE_FILE))) {
+      rel = CAC_IGNORE_FILE;
+    }
     // Windows can report a single named file followed by anonymous events
     // when a write burst overflows the native change buffer. The names we
     // received then describe only part of the changes, including ignore rules.
     if (rel === null || this.isControlFile(rel)) {
       const ignoreChanged = rel === null || rel === '.git/info/exclude' ||
         ['.gitignore', '.codegraphignore'].includes(path.posix.basename(rel));
-      if (ignoreChanged) this.ignoreMatcher = buildDefaultIgnore(this.projectRoot);
+      if (ignoreChanged) this.refreshIgnoreMatcher();
       if (ignoreChanged && !this.inert && !usesRecursiveRootWatch()) {
         for (const directory of this.dirWatchers.keys()) {
           if (this.shouldIgnoreDir(directory) ||
@@ -483,7 +519,7 @@ export class FileWatcher {
         // Existing watched parents must be revisited: an ignore change may
         // expose a subtree for which Linux never installed an inotify watch.
         this.watchTree(this.projectRoot, false, true);
-        this.watchGitControls();
+        this.watchControlDirs();
       }
       this.scheduleFullScan();
       return;
@@ -545,10 +581,32 @@ export class FileWatcher {
     this.scheduleSync();
   }
 
+  private refreshIgnoreMatcher(): void {
+    this.ignoreMatcher = buildDefaultIgnore(this.projectRoot);
+    this.cacIgnoreActive = fs.existsSync(path.join(this.projectRoot, CAC_IGNORE_FILE));
+  }
+
   private isControlFile(rel: string): boolean {
-    if (rel === '.git/info/exclude') return true;
+    if (rel === '.git/info/exclude' || rel === CAC_IGNORE_FILE) return true;
     if (this.isAlwaysIgnored(rel)) return false;
     return ROOT_CONTROL_FILES.has(rel) || ['.gitignore', '.codegraphignore'].includes(path.posix.basename(rel));
+  }
+
+  private watchControlDirs(): void {
+    this.watchGitControls();
+    this.watchCacControl();
+  }
+
+  private unwatchControlDir(dir: string): void {
+    const w = this.controlWatchers.get(dir);
+    if (w) {
+      try {
+        w.close();
+      } catch {
+        /* already closed */
+      }
+      this.controlWatchers.delete(dir);
+    }
   }
 
   /** .git remains excluded from the source watch tree. Only these two tiny
@@ -566,18 +624,41 @@ export class FileWatcher {
           const name = String(filename);
           if (!filename || (relative === '.git' && name === 'info') || (relative === '.git/info' && name === 'exclude')) {
             if (relative === '.git') {
-              const info = path.join(this.projectRoot, '.git/info');
-              this.controlWatchers.get(info)?.close();
-              this.controlWatchers.delete(info);
+              this.unwatchControlDir(path.join(this.projectRoot, '.git/info'));
             }
             this.watchGitControls();
             this.handleChange('.git/info/exclude');
           }
         });
-        watcher.on('error', () => { watcher.close(); this.controlWatchers.delete(directory); });
+        watcher.on('error', () => { this.unwatchControlDir(directory); });
         this.controlWatchers.set(directory, watcher);
       } catch { /* Missing/inaccessible Git metadata is not a source watch failure. */ }
     }
+  }
+
+  /** `.cac` may be excluded by `.gitignore` or a whitelist `.codegraphignore`.
+   * Keep a lightweight watch on `.cac` when the source watch tree skips it so
+   * edits/deletions of `.cac/.codegraphignore` still trigger full reconcile. */
+  private watchCacControl(): void {
+    if (this.inert || this.stopped || usesRecursiveRootWatch()) return;
+    const directory = path.join(this.projectRoot, CAC_CONFIG_DIR);
+    if (this.dirWatchers.has(directory)) {
+      this.unwatchControlDir(directory);
+      return;
+    }
+    if (this.controlWatchers.has(directory)) return;
+    try {
+      if (!fs.lstatSync(directory).isDirectory()) return;
+      const watcher = fs.watch(directory, (_event, filename) => {
+        if (this.stopped) return;
+        const name = filename ? String(filename) : '';
+        if (!filename || name === '.codegraphignore') {
+          this.handleChange(CAC_IGNORE_FILE);
+        }
+      });
+      watcher.on('error', () => { this.unwatchControlDir(directory); });
+      this.controlWatchers.set(directory, watcher);
+    } catch { /* Missing/inaccessible .cac directory is not a watch failure. */ }
   }
 
   /** Close and forget the watch for a directory that errored/was removed. */
@@ -654,6 +735,7 @@ export class FileWatcher {
     this.pendingFiles.clear();
     this.ready = false;
     this.ignoreMatcher = null;
+    this.cacIgnoreActive = false;
     if (IS_TEST_RUNTIME) liveWatchersForTests.delete(this.projectRoot);
     logDebug('File watcher stopped');
   }

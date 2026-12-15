@@ -4,6 +4,7 @@ import * as path from 'path';
 import * as crypto from 'crypto';
 import { loadWorkspacePackages } from '../resolution/workspace-packages';
 import { validatePathWithinRoot } from '../utils';
+import { CAC_CONFIG_DIR } from '../directory';
 import { getLanguageScopeKey } from '../extraction/language-scope';
 import { getPruningScopeKey, getSymbolScopeKey } from '../extraction/symbol-scope';
 
@@ -16,6 +17,9 @@ export const SEMANTIC_REINDEX_PENDING = 'index:semantic-reindex-pending-v1';
 
 const inventoryControls = ['.gitignore', '.codegraphignore', '.git/info/exclude', 'compile_commands.json',
   'compile_flags.txt', 'tsconfig.json', 'jsconfig.json', 'package.json', 'CMakeLists.txt'];
+// Only recorded when present so existing indexes without `.cac/.codegraphignore`
+// keep an identical baseline fingerprint until the file is added.
+const optionalInventoryControls = [`${CAC_CONFIG_DIR}/.codegraphignore`];
 const semanticControls = ['tsconfig.json', 'jsconfig.json', 'package.json', 'pnpm-workspace.yaml',
   'go.mod', 'Cargo.toml', 'requirements.txt', 'pyproject.toml', 'Pipfile', 'Gemfile',
   'composer.json', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'build.sbt', 'compile_commands.json', 'build/compile_commands.json',
@@ -69,12 +73,19 @@ function fingerprints(root: string, files: SourceFiles, broad: boolean, semantic
     if (inventoryInput) inventory.push([name, hash]);
     if (semantic && semanticControls.includes(name) && hash !== null) policy.push([name, hash]);
   }
+  if (broad) {
+    for (const name of optionalInventoryControls) {
+      const hash = read(name);
+      if (hash !== null) inventory.push([name, hash]);
+    }
+  }
   const nestedControls = [...(broad ? ['.gitignore', '.codegraphignore'] : []),
     ...(semantic ? ['package.json', 'Cargo.toml'] : [])];
   for (const dir of directories) {
     for (const name of nestedControls) {
       const relative = `${dir}/${name}`;
       const inventoryInput = name.startsWith('.');
+      if (inventoryInput && optionalInventoryControls.includes(relative)) continue;
       const hash = read(relative);
       if (hash !== null) (inventoryInput ? inventory : policy).push([relative, hash]);
     }
