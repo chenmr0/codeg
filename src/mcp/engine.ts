@@ -304,9 +304,10 @@ export class MCPEngine {
     // calling `cg.sync()` would silently trigger a multi-minute full-repo re-extraction on every
     // MCP launch and spam `⚠️ Index refresh is still running` on every tool call. Skip automatic
     // full rebuild unless explicitly opted in; the user can upgrade explicitly via `codegraph index`.
+    const watchDisabled = !this.opts.watch || watchDisabledReason(this.projectPath ?? process.cwd()) !== null;
     if (
       process.env.CODEGRAPH_ALLOW_STALE_CATCHUP_REBUILD !== '1' &&
-      watchDisabledReason(this.projectPath ?? process.cwd()) !== null &&
+      watchDisabled &&
       typeof cg.isIndexStale === 'function' &&
       cg.isIndexStale()
     ) {

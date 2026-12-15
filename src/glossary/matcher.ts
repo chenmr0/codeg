@@ -400,7 +400,7 @@ export function extractFuzzyEnStems(text: string, filterStopwords: boolean, expa
     if (filterStopwords && FUZZY_EN_STOPWORDS.has(stem)) continue;
     out.add(`en:${stem}`);
     if (expandSynonyms) {
-      const syns = EN_FUZZY_SYNONYMS[stem];
+      const syns = Object.hasOwn(EN_FUZZY_SYNONYMS, stem) ? EN_FUZZY_SYNONYMS[stem] : undefined;
       if (syns) {
         for (const s of syns) out.add(`en:${s}`);
       }

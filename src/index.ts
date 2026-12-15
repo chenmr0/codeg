@@ -9,7 +9,8 @@ import { openedDirectoryIdentity } from './path-identity';
 import * as path from 'path';
 import { appendAdaptiveLog, formatAdaptiveDecision } from './sync/adaptive-log';
 import { resolveSyncPolicy, resolvedSyncPolicy, type ResolvedSyncPolicy } from './sync/sync-policy';
-import { existsSync, statSync, realpathSync, lstatSync, openSync, fstatSync, readSync, closeSync, constants } from 'fs';
+import { createHash } from 'crypto';
+import { existsSync, statSync, realpathSync, lstatSync, openSync, fstatSync, readSync, closeSync, readFileSync, constants } from 'fs';
 import {
   Node,
   Edge,
@@ -56,7 +57,7 @@ import {
   extractFromSource,
   initGrammars,
 } from './extraction';
-import { loadTimeoutSkipMap } from './extraction/timeout-skip';
+import { clearTimeoutSkip, loadTimeoutSkipMap } from './extraction/timeout-skip';
 import { clearGitSyncEpoch, saveGitSyncEpoch } from './extraction/git-fast-sync';
 import {
   ReferenceResolver,
@@ -1384,6 +1385,7 @@ export class CodeGraph {
         if (result.success) {
           if (this.queries.isNameSegmentVocabEmpty()) this.queries.rebuildNameSegmentVocab();
           else if (filePaths.length > 0) this.queries.insertNameSegmentsForFiles(filePaths);
+          if (filePaths.length > 0) clearGitSyncEpoch(this.queries);
         }
         if (result.success && this.queries.getMetadata('indexed_language_scope') !== getLanguageScopeKey()) {
           this.queries.setMetadata('indexed_language_scope', getLanguageScopeKey());
@@ -1870,6 +1872,7 @@ export class CodeGraph {
             `totalMs=${Math.round(performance.now() - preflightStarted)}ms`);
         }
         options.signal?.throwIfAborted();
+        const reusableInventory = (scopeChanged || configChanged || reextract) ? undefined : prepared?.inventory;
         const result = await this.orchestrator.sync(
           options.onProgress,
           options.paths,
@@ -1881,7 +1884,7 @@ export class CodeGraph {
           walValve ? { hardCapBytes: walValve.hardCapBytes,
             getWalSizeBytes: () => this.db.getWalSizeBytes() } : undefined,
           options.forceReindexPaths,
-          { inventory: prepared?.inventory, tracked: (options.displayOnlyProgress || !options.onProgress) ? tracked : undefined,
+          { inventory: reusableInventory, tracked: (options.displayOnlyProgress || !options.onProgress) ? tracked : undefined,
             macros: verifiedMacros?.context, frameworks: frameworks?.names },
         );
         // Old unstamped edges need source re-extraction, even if their caller
@@ -1889,7 +1892,7 @@ export class CodeGraph {
         const rewireRecoveryFiles = retryState.refreshRewireRecovery();
         // Publish extraction failures before any resolution work can finish
         // (or throw), including a recovery run with an older complete baseline.
-        this.refreshSyncFileFailures(result);
+        this.refreshSyncFileFailures(result, options.paths);
         const hasSuccessfulChangedFiles = (result.changedFilePaths?.length ?? 0) > 0;
         const synthesisDiagnostics: ExtractionError[] = [];
         if (options.verbose) tailCheckpoint = performance.now();
@@ -2335,6 +2338,7 @@ export class CodeGraph {
         // both the result and persisted status, with retry work still pending.
         if (result.complete === false) {
           delete result.nextGitEpoch;
+          clearGitSyncEpoch(this.queries);
           throw new SyncIncompleteError(result);
         }
         result.errors = [...(result.errors ?? []), ...synthesisDiagnostics];
@@ -2366,11 +2370,6 @@ export class CodeGraph {
         }
         const nextGitEpoch = result.nextGitEpoch;
         delete result.nextGitEpoch;
-        if (!options.paths?.length && nextGitEpoch) {
-          saveGitSyncEpoch(this.queries, nextGitEpoch);
-        } else if (options.paths?.length && result.filesAdded > 0) {
-          clearGitSyncEpoch(this.queries);
-        }
         const completeness = this.getIndexCompleteness();
         // Metadata is stamped below. Let the CLI re-read an ambiguous legacy
         // result after the stamp; a verified complete index needs no extra open.
@@ -2385,6 +2384,17 @@ export class CodeGraph {
           }
         }
         if (result.complete === true) {
+          if (!options.paths?.length && nextGitEpoch) {
+            saveGitSyncEpoch(this.queries, nextGitEpoch);
+          } else if (
+            options.paths?.length &&
+            (result.filesAdded > 0 || result.filesModified > 0 || result.filesRemoved > 0)
+          ) {
+            // Scoped watcher edits/deletes advance DB state without updating
+            // `epoch.dirtyPaths`. Clear the epoch so a subsequent `git checkout`
+            // back to HEAD is guaranteed to be seen on the next full sync.
+            clearGitSyncEpoch(this.queries);
+          }
           const metadata = {
             indexed_language_scope: getLanguageScopeKey(),
             language_scope_pending: null,
@@ -2400,6 +2410,8 @@ export class CodeGraph {
           if (Object.entries(metadata).some(([key, value]) => this.queries.getMetadata(key) !== value)) {
             this.queries.applyMetadataChanges(metadata);
           }
+        } else {
+          clearGitSyncEpoch(this.queries);
         }
         tailMark('finalizeMs');
         finishSourceWrite(this.db.getDb(), ownership, result.complete === true);
@@ -2925,7 +2937,7 @@ export class CodeGraph {
   }
 
   /** File failure recovery is independent of the optional synthesis tail. */
-  private refreshSyncFileFailures(result: SyncResult): void {
+  private refreshSyncFileFailures(result: SyncResult, scopedPaths?: string[]): void {
     const previous = this.getIndexCompleteness();
     const oldFailures = previous.diagnostics.filter(diagnostic => diagnostic.code === 'sync_file_failed');
     const failedPaths = new Set(result.failedFilePaths ?? []);
@@ -2937,18 +2949,38 @@ export class CodeGraph {
     if (oldFailures.length === 0 && failedPaths.size === 0) return;
 
     const changedPaths = new Set(result.changedFilePaths ?? []);
+    const scopedSet = scopedPaths?.length ? new Set(scopedPaths) : null;
     const diagnostics = previous.diagnostics.filter(diagnostic => {
       if (diagnostic.code !== 'sync_file_failed' || !diagnostic.filePath) return true;
       if (failedPaths.has(diagnostic.filePath)) return false; // replace with this attempt's reason
       // An omitted path in a scoped sync is not evidence of recovery.
       if (changedPaths.has(diagnostic.filePath)) return false;
+      const fullPath = path.isAbsolute(diagnostic.filePath)
+        ? diagnostic.filePath : path.join(this.projectRoot, diagnostic.filePath);
       try {
-        statSync(path.isAbsolute(diagnostic.filePath)
-          ? diagnostic.filePath : path.join(this.projectRoot, diagnostic.filePath));
+        const st = statSync(fullPath);
+        // If a previously failed tracked file was reverted on disk back to its
+        // already-indexed contentHash (e.g. `git checkout -- <file>`), it is no
+        // longer modified and doesn't enter `changedFilePaths`. Verify the hash
+        // directly so the stale `sync_file_failed` & timeout-skip clear cleanly.
+        if (st.isFile() && (!scopedSet || scopedSet.has(diagnostic.filePath))) {
+          const tracked = this.queries.getFileByPath(diagnostic.filePath);
+          if (tracked) {
+            const diskHash = createHash('sha256').update(readFileSync(fullPath, 'utf8')).digest('hex');
+            if (diskHash === tracked.contentHash) {
+              clearTimeoutSkip(this.queries, diagnostic.filePath);
+              return false;
+            }
+          }
+        }
         return true;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        return code !== 'ENOENT' && code !== 'ENOTDIR';
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          clearTimeoutSkip(this.queries, diagnostic.filePath);
+          return false;
+        }
+        return true;
       }
     });
     for (const filePath of failedPaths) {

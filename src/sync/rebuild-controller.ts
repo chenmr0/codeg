@@ -57,6 +57,11 @@ export async function runRebuildChild(root: string, databasePath: string, option
   } finally { fs.closeSync(out); if (err !== undefined) fs.closeSync(err); }
 }
 
+const ALLOWED_REBUILD_WARNING_CODES = new Set([
+  'skipped_macro_data_header',
+  'skipped_gperf_table',
+]);
+
 /** Validate the private index itself. Its recorded files are the baseline for source catch-up. */
 export function validateRebuiltDatabase(db: SqliteDatabase, candidateId: string, portable = false): boolean {
   if (!(portable ? hasStockSchema(db) : isSourceOwned(db))) return false;
@@ -72,7 +77,7 @@ export function validateRebuiltDatabase(db: SqliteDatabase, candidateId: string,
       let diagnostics: unknown;
       try { diagnostics = JSON.parse(file.errors); } catch { return false; }
       if (!Array.isArray(diagnostics) || diagnostics.some(diagnostic => !diagnostic ||
-        diagnostic.code !== 'skipped_macro_data_header' || diagnostic.severity !== 'warning')) return false;
+        !ALLOWED_REBUILD_WARNING_CODES.has(diagnostic.code) || diagnostic.severity !== 'warning')) return false;
     }
   }
   const objects = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type IN ('index','trigger','table')").all() as Array<{name:string}>).map(row => row.name));

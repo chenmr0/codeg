@@ -1138,7 +1138,10 @@ function observeSyncFile(root: string, filePath: string, tracked: FileRecord | u
   diagnostics?: ReconcileDiagnostics, timeoutSkip?: TimeoutSkipRecord): FileObservation | undefined {
   const recovery = hasDeclarationMacroRecoverySkipped(tracked?.errors);
   if (recovery && diagnostics) diagnostics.counts.recoveryRetryFiles++;
-  if (!forced && timeoutSkip && matchesTimeoutSkip(root, filePath, timeoutSkip, nativeStat)) {
+  // Only honor persistent timeout skips for UNTRACKED files (matching indexAll):
+  // skipping a modified tracked file would freeze stale V1 symbols and lock
+  // `sync_file_failed` in `incomplete` permanently.
+  if (!forced && !tracked && timeoutSkip && matchesTimeoutSkip(root, filePath, timeoutSkip, nativeStat)) {
     if (diagnostics) diagnostics.counts.statUnchanged++;
     return undefined;
   }
@@ -3293,12 +3296,13 @@ export class ExtractionOrchestrator {
     const nativeCapture: RustScanCapture = inventory?.nativeCapture ?? {};
     let trackedFiles: FileRecord[];
     let phaseStarted = diagnostics ? performance.now() : 0;
-    if (inventory?.scope && prepared?.tracked) {
+    if (inventory?.scope) {
+      const allTracked = prepared?.tracked ?? this.queries.getAllFiles();
       currentFiles = inventory.paths;
-      trackedFiles = prepared.tracked.filter(file => inventory.scope!.has(file.path));
-      filesChecked = inventory.gitFastPath ? prepared.tracked.length : inventory.scope.size;
+      trackedFiles = allTracked.filter(file => inventory.scope!.has(file.path));
+      filesChecked = inventory.gitFastPath ? allTracked.length : inventory.scope.size;
       if (inventory.gitFastPath) {
-        allTrackedForGitFast = prepared.tracked;
+        allTrackedForGitFast = allTracked;
         if (diagnostics) diagnostics.scope = 'git-fast';
       }
     } else if (scopedPaths && scopedPaths.length > 0) {
@@ -3987,6 +3991,29 @@ export class ExtractionOrchestrator {
               );
           return { ...item, language, result, parseError: null, estBytes };
         } catch (parseError) {
+          const msg = parseError instanceof Error ? parseError.message : String(parseError);
+          if (parsePool && isRetryableParseWorkerError(msg)) {
+            try {
+              const retryResult = await parsePool.requestParse({
+                filePath: item.filePath,
+                content: item.content,
+                language,
+                frameworkNames,
+                skipDeclarationMacroRecovery: true,
+              });
+              if (retryResult.nodes.length > 0 || retryResult.errors.length === 0) {
+                retryResult.errors.push({
+                  message: `Declaration-macro recovery skipped after parse retry (${msg})`,
+                  filePath: item.filePath,
+                  severity: 'warning',
+                  code: 'declaration_macro_recovery_skipped',
+                });
+                return { ...item, language, result: retryResult, parseError: null, estBytes };
+              }
+            } catch {
+              // Fall through to report original parseError
+            }
+          }
           return { ...item, language, result: null, parseError, estBytes };
         }
       };
@@ -4009,7 +4036,7 @@ export class ExtractionOrchestrator {
           syncErrors.push(error);
           failedFilePaths.add(item.filePath);
           filesErrored++;
-          if (isParseTimeoutMessage(error.message)) {
+          if (isParseTimeoutMessage(error.message) && !trackedMap.has(item.filePath)) {
             if (item.stats && typeof item.content === 'string') {
               recordTimeoutSkip(this.queries, item.filePath, item.stats, item.content, error.message);
             } else {
@@ -4031,7 +4058,7 @@ export class ExtractionOrchestrator {
           syncErrors.push(error);
           failedFilePaths.add(item.filePath);
           filesErrored++;
-          if (isParseTimeoutMessage(error.message)) {
+          if (isParseTimeoutMessage(error.message) && !trackedMap.has(item.filePath)) {
             if (item.stats && typeof item.content === 'string') {
               recordTimeoutSkip(this.queries, item.filePath, item.stats, item.content, error.message);
             } else {

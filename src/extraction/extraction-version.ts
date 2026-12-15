@@ -33,4 +33,6 @@
 // v48: Refresh pure-C headers previously misclassified as C++ and C++ member visibility.
 // v49: Re-evaluate guarded .h declarations and C function-type aliases in existing indexes.
 // v50: Refresh headers with raw strings, multiline guards, local typedefs or attributed declarations.
-export const EXTRACTION_VERSION = 50;
+// v51: 1.1.4 graph pruning (default symbol/edge pruning, pruned import pseudo-nodes & file->X contains edges,
+//      restored mutable global variables and AST type-ref edges, gperf table fast-skip).
+export const EXTRACTION_VERSION = 51;

@@ -84,42 +84,95 @@ function wrapExecutablePath(filePath: string): ResolvedBinary {
   return { command: filePath, prefixArgs: [], useShell: false, resolvedPath: filePath };
 }
 
+const WIN_EXEC_EXTS = ['.exe', '.cmd', '.bat', '.ps1'] as const;
+
+function isExistingRegularFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function hasWinExecExt(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  return WIN_EXEC_EXTS.some((ext) => lower.endsWith(ext));
+}
+
 /**
  * Locate an executable on PATH (preferring native `.exe` over `.cmd` over `.ps1`
  * on Windows so `spawn` runs cleanly without shell-escaping pitfalls).
  */
 export function resolveCliBinary(nameOrPath: string): ResolvedBinary | null {
-  const trimmed = nameOrPath.trim();
+  const trimmed = nameOrPath.trim().replace(/^"+|"+$/g, '');
   if (!trimmed) return null;
 
-  // Explicit path (contains path separator or exists directly on disk)
+  const isWin = process.platform === 'win32';
+
+  // Explicit path (contains path separator or is absolute)
   if (trimmed.includes('/') || trimmed.includes('\\') || path.isAbsolute(trimmed)) {
     const abs = path.resolve(trimmed);
-    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+    if (isWin) {
+      // On Windows, npm global shims place an extensionless `#!/bin/sh` script
+      // alongside `.cmd`/`.ps1` — spawning the extensionless file directly with
+      // `useShell: false` fails with `spawn UNKNOWN` / `EFTYPE`.
+      if (hasWinExecExt(abs)) {
+        return isExistingRegularFile(abs) ? wrapExecutablePath(abs) : null;
+      }
+      for (const ext of WIN_EXEC_EXTS) {
+        const withExt = `${abs}${ext}`;
+        if (isExistingRegularFile(withExt)) {
+          return wrapExecutablePath(withExt);
+        }
+      }
+      return null;
+    }
+    if (isExistingRegularFile(abs)) {
       return wrapExecutablePath(abs);
     }
     return null;
   }
 
-  const isWin = process.platform === 'win32';
   const pathEnv = process.env.PATH || process.env.Path || '';
-  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  const dirs = pathEnv
+    .split(path.delimiter)
+    .map((dir) => dir.trim().replace(/^"+|"+$/g, ''))
+    .filter(Boolean);
 
   if (isWin) {
-    const exts = ['.exe', '.cmd', '.bat', '.ps1'];
+    const alreadyHasExt = hasWinExecExt(trimmed);
     for (const dir of dirs) {
-      for (const ext of exts) {
-        const candidate = path.join(dir, `${trimmed}${ext}`);
-        if (fs.existsSync(candidate)) {
+      if (alreadyHasExt) {
+        const candidate = path.join(dir, trimmed);
+        if (isExistingRegularFile(candidate)) {
           return wrapExecutablePath(candidate);
+        }
+      } else {
+        for (const ext of WIN_EXEC_EXTS) {
+          const candidate = path.join(dir, `${trimmed}${ext}`);
+          if (isExistingRegularFile(candidate)) {
+            return wrapExecutablePath(candidate);
+          }
         }
       }
     }
-    // Fallback check via `where.exe`
+    // Fallback check via `where.exe` — filter to valid Windows executable extensions
+    // (skipping extensionless npm `#!/bin/sh` shims that `where.exe` lists first).
     const probe = spawnSync('where.exe', [trimmed], { encoding: 'utf8', timeout: 3000 });
     if (probe.status === 0 && probe.stdout.trim()) {
-      const first = probe.stdout.trim().split(/\r?\n/)[0]!.trim();
-      return wrapExecutablePath(first);
+      const lines = probe.stdout
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => hasWinExecExt(line) && isExistingRegularFile(line));
+      if (lines.length > 0) {
+        lines.sort((a, b) => {
+          const ia = WIN_EXEC_EXTS.findIndex((ext) => a.toLowerCase().endsWith(ext));
+          const ib = WIN_EXEC_EXTS.findIndex((ext) => b.toLowerCase().endsWith(ext));
+          return ia - ib;
+        });
+        return wrapExecutablePath(lines[0]!);
+      }
     }
     return null;
   }
@@ -128,7 +181,9 @@ export function resolveCliBinary(nameOrPath: string): ResolvedBinary | null {
     const candidate = path.join(dir, trimmed);
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
-      return wrapExecutablePath(candidate);
+      if (isExistingRegularFile(candidate)) {
+        return wrapExecutablePath(candidate);
+      }
     } catch {
       // keep searching
     }

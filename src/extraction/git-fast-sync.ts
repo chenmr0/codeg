@@ -504,21 +504,61 @@ export function planGitSyncWithEpoch(
     const trackedSet = new Set<string>(tracked.map(f => f.path));
     const ig = buildIgnore();
     const rawDirtyLookup = new Set<string>(delta.dirtyRawPaths);
+    const checkDiskCase = process.platform === 'win32' || process.platform === 'darwin';
+    let realRootNative: string | null = null;
+    if (checkDiskCase) {
+      try {
+        realRootNative = fs.realpathSync.native(rootDir);
+      } catch {
+        realRootNative = null;
+      }
+    }
 
     for (const rawPath of candidateRawPaths) {
       const normalized = normalizePath(rawPath);
       if (!normalized || isCodeGraphDataDir(topSegment(normalized))) continue;
       const fullPath = path.join(rootDir, normalized);
       let exists = false;
+      let isSymlink = false;
       try {
         const st = fs.lstatSync(fullPath, { throwIfNoEntry: false });
         if (st) {
-          exists = st.isSymbolicLink()
+          isSymlink = st.isSymbolicLink();
+          exists = isSymlink
             ? fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()
             : st.isFile();
         }
       } catch {
         exists = false;
+      }
+
+      // On case-insensitive filesystems (Windows / macOS), a case-only rename
+      // (`git mv Foo.cpp foo.cpp`) causes `lstatSync` to succeed for BOTH the
+      // old and new spellings while `fs.realpathSync` preserves caller casing.
+      // Verify the true on-disk spelling with `fs.realpathSync.native` so the
+      // old spelling is treated as deleted instead of leaving duplicate rows.
+      if (exists && !isSymlink && realRootNative !== null) {
+        try {
+          const realFull = fs.realpathSync.native(fullPath);
+          const relNative = normalizePath(path.relative(realRootNative, realFull));
+          if (
+            relNative &&
+            !relNative.startsWith('..') &&
+            relNative !== normalized &&
+            relNative.toLowerCase() === normalized.toLowerCase()
+          ) {
+            exists = false;
+            if (!ig.ignores(relNative) && isSourceFile(relNative)) {
+              scope.add(relNative);
+              existingSet.add(relNative);
+              if (rawDirtyLookup.has(rawPath) || rawDirtyLookup.has(normalized) || rawDirtyLookup.has(relNative)) {
+                currentDirtySet.add(relNative);
+              }
+            }
+          }
+        } catch {
+          // Keep regular lstat result if native realpath is unavailable.
+        }
       }
 
       if (!exists) {

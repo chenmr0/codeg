@@ -83,14 +83,20 @@ function asBoolean(value: unknown): boolean | undefined {
   return undefined;
 }
 
+const PROTOTYPE_POLLUTION_KEYS = new Set<string>([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
 function extractExtraFields(
   obj: Record<string, unknown>,
   knownKeys: ReadonlySet<string>,
 ): Record<string, unknown> | undefined {
-  const extra: Record<string, unknown> = {};
+  const extra: Record<string, unknown> = Object.create(null);
   let count = 0;
   for (const [k, v] of Object.entries(obj)) {
-    if (knownKeys.has(k) || v === undefined) continue;
+    if (knownKeys.has(k) || PROTOTYPE_POLLUTION_KEYS.has(k) || v === undefined) continue;
     extra[k] = v;
     count++;
   }
@@ -133,7 +139,7 @@ export function serializeGlossaryYaml(doc: ScopedGlossaryDocument): string {
     }
     if (term.extraFields) {
       for (const [k, v] of Object.entries(term.extraFields)) {
-        if (!KNOWN_TERM_KEYS.has(k) && v !== undefined) {
+        if (!KNOWN_TERM_KEYS.has(k) && !PROTOTYPE_POLLUTION_KEYS.has(k) && v !== undefined) {
           entry[k] = v;
         }
       }
@@ -154,7 +160,7 @@ export function serializeGlossaryYaml(doc: ScopedGlossaryDocument): string {
   }
   if (doc.extraFields) {
     for (const [k, v] of Object.entries(doc.extraFields)) {
-      if (!KNOWN_CONTEXT_KEYS.has(k) && v !== undefined) {
+      if (!KNOWN_CONTEXT_KEYS.has(k) && !PROTOTYPE_POLLUTION_KEYS.has(k) && v !== undefined) {
         ctxObj[k] = v;
       }
     }
