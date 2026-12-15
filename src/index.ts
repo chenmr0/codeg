@@ -56,6 +56,8 @@ import {
   extractFromSource,
   initGrammars,
 } from './extraction';
+import { loadTimeoutSkipMap } from './extraction/timeout-skip';
+import { clearGitSyncEpoch, saveGitSyncEpoch } from './extraction/git-fast-sync';
 import {
   ReferenceResolver,
   createResolver,
@@ -1637,8 +1639,27 @@ export class CodeGraph {
       const tracked = this.queries.getAllFiles();
       const scoped = options.paths?.length ? [...new Set(options.paths)] : undefined;
       if (scoped && !await hasCanonicalScope(this.projectRoot, scoped, new Map(tracked.map(file => [file.path, file])))) return null;
-      const inventory = await scanSyncInventory(this.projectRoot, options.verbose, scoped);
-      const changes = await summarizeSyncCandidates(this.projectRoot, inventory, tracked);
+      const timeoutSkips = loadTimeoutSkipMap(this.queries);
+      const inventory = await scanSyncInventory(
+        this.projectRoot,
+        options.verbose,
+        scoped,
+        scoped
+          ? undefined
+          : {
+              queries: this.queries,
+              tracked,
+              timeoutSkips,
+              allowGitFastPath: !options.forceReindexPaths?.length,
+            },
+      );
+      const changes = await summarizeSyncCandidates(
+        this.projectRoot,
+        inventory,
+        tracked,
+        undefined,
+        timeoutSkips,
+      );
       options.signal?.throwIfAborted();
       // Reconcile transient I/O failures with ordinary sync's per-file error
       // handling. Incomplete observations cannot authorize a replacement.
@@ -2275,6 +2296,7 @@ export class CodeGraph {
         // synthesis failures leave a usable base index, but must be visible in
         // both the result and persisted status, with retry work still pending.
         if (result.complete === false) {
+          delete result.nextGitEpoch;
           throw new SyncIncompleteError(result);
         }
         result.errors = [...(result.errors ?? []), ...synthesisDiagnostics];
@@ -2303,6 +2325,13 @@ export class CodeGraph {
         if ((scopeChanged || reextract) && synthesisDiagnostics.length === 0 && !this.needsSynthesisRetry() &&
             this.getIndexCompleteness().diagnostics.length === 0) {
           this.queries.setMetadata('index_completeness', 'complete');
+        }
+        const nextGitEpoch = result.nextGitEpoch;
+        delete result.nextGitEpoch;
+        if (!options.paths?.length && nextGitEpoch) {
+          saveGitSyncEpoch(this.queries, nextGitEpoch);
+        } else if (options.paths?.length && result.filesAdded > 0) {
+          clearGitSyncEpoch(this.queries);
         }
         const completeness = this.getIndexCompleteness();
         // Metadata is stamped below. Let the CLI re-read an ambiguous legacy

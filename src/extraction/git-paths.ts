@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import type { Ignore } from 'ignore';
-import { createScanCanonicalizer } from '../utils';
+import { createScanCanonicalizer, symlinkDedupEnabled } from '../utils';
 import type { ScanDiagnostics } from './sync-diagnostics';
 import { runRustGitFilter } from './rust-scan';
 
@@ -25,7 +25,7 @@ export function gitIgnoreMode(candidateCount = 0, platform = process.platform): 
   if (mode === '1' || mode === 'rust') return 'rust';
   if (mode === 'verify') return 'verify';
   if (mode === undefined || mode === '' || mode === 'auto') {
-    return platform === 'linux' && candidateCount >= AUTO_RUST_GIT_CANDIDATES ? 'rust' : 'legacy';
+    return (platform === 'linux' || platform === 'win32') && candidateCount >= AUTO_RUST_GIT_CANDIDATES ? 'rust' : 'legacy';
   }
   return 'legacy';
 }
@@ -192,22 +192,29 @@ function realpathResolver(mode: GitRealpathMode, detail?: ScanDiagnostics): ((p:
 
 /** Keep Git candidates, logical ignore matching, canonical dedup and order.
  * Do not filter extensions before canonicalization: a symlink's target can
- * have a different extension. This does not supply inferred parent hints.
+ * have a different extension. When `verifiedNonSymlinks` is supplied by
+ * `separateGitDirectoryLinks`, entries already proven to be regular files
+ * inside non-symlink directory chains skip per-file `lstatSync`/`realpathSync`.
  */
 export function filterGitPaths(rootDir: string, files: Iterable<string>, ig: Pick<Ignore, 'ignores'>,
   rootRules: string[] = [], detail?: ScanDiagnostics,
-  nativeFilter: typeof runRustGitFilter = runRustGitFilter): Set<string> {
+  nativeFilter: typeof runRustGitFilter = runRustGitFilter,
+  verifiedNonSymlinks?: ReadonlyMap<string, string>): Set<string> {
   const knownCount = Array.isArray(files) ? files.length : files instanceof Set ? files.size : 0;
   const ignoreMode = gitIgnoreMode(knownCount);
   const mode = gitRealpathMode(knownCount);
   if (detail) detail.gitPathMode = mode;
+  const canUseVerified = Boolean(verifiedNonSymlinks && verifiedNonSymlinks.size > 0 && symlinkDedupEnabled());
   const canonicalize = createScanCanonicalizer(rootDir, realpathResolver(mode, detail));
   const canonical = new Set<string>();
   // Preserve the old quiet fast path exactly: no candidate-array copy and no
   // clocks when neither native filter nor verbose diagnostics is requested.
   if (!detail && ignoreMode === 'legacy') {
     for (const f of files) {
-      if (!ig.ignores(f)) canonical.add(canonicalize(f));
+      if (!ig.ignores(f)) {
+        const verified = canUseVerified ? verifiedNonSymlinks!.get(f) : undefined;
+        canonical.add(verified !== undefined ? verified : canonicalize(f));
+      }
     }
     return canonical;
   }
@@ -217,11 +224,15 @@ export function filterGitPaths(rootDir: string, files: Iterable<string>, ig: Pic
     const selected = selectCandidates(rootDir, candidates, rootRules, ig, detail, nativeFilter, ignoreMode).selected;
     for (const index of selected) {
       const f = candidates[index]!;
-      if (!detail) { canonical.add(canonicalize(f)); continue; }
+      const verified = canUseVerified ? verifiedNonSymlinks!.get(f) : undefined;
+      if (!detail) {
+        canonical.add(verified !== undefined ? verified : canonicalize(f));
+        continue;
+      }
       detail.gitCanonicalCalls++;
       let phase = performance.now();
       let target: string;
-      try { target = canonicalize(f); }
+      try { target = verified !== undefined ? verified : canonicalize(f); }
       finally { detail.gitCanonicalMs += performance.now() - phase; }
       phase = performance.now();
       const size = canonical.size;

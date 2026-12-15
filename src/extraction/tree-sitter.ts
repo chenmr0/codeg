@@ -1183,6 +1183,36 @@ export class TreeSitterExtractor {
       };
     }
 
+    // Fast path for large GNU gperf-generated lookup tables (C/C++). Large
+    // gperf outputs interleave thousands of `#line` directives with huge
+    // static initializer arrays and long ASCII-table `#if` guards, causing
+    // tree-sitter-c/cpp to exceed the per-file parse timeout (70s+). Small
+    // gperf files (<64 KiB) keep the normal parse path; large ones extract
+    // macro definitions via regex and emit a warning diagnostic.
+    // Escape hatch: CODEGRAPH_FORCE_PARSE=1 forces the normal parse.
+    if ((this.language === 'c' || this.language === 'cpp') && isLargeGperfGeneratedFile(this.source)) {
+      const { nodes: macroNodes, edges: macroEdges } = extractMacrosByRegex(
+        this.filePath,
+        this.source,
+        this.language,
+      );
+      return {
+        nodes: macroNodes,
+        edges: macroEdges,
+        unresolvedReferences: [],
+        errors: [
+          {
+            message:
+              'Skipped parse for large gperf-generated lookup table (set CODEGRAPH_FORCE_PARSE=1 to force)',
+            filePath: this.filePath,
+            severity: 'warning',
+            code: 'skipped_gperf_table',
+          },
+        ],
+        durationMs: Date.now() - startTime,
+      };
+    }
+
     try {
       // Reset per-file state
       this.nodesById.clear();
@@ -9758,6 +9788,15 @@ function isFastPathSafeDefineHeader(trimmed: string): boolean {
   const m = /^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)/.exec(trimmed);
   if (!m) return false;
   return trimmed[m[0].length] !== '\\';
+}
+
+const LARGE_GPERF_MIN_BYTES = 64 * 1024;
+const GPERF_BANNER_RE = /^\s*\/\*\s*(?:ANSI-C|C\+\+|C)\s+code\s+produced\s+by\s+gperf\b/i;
+
+function isLargeGperfGeneratedFile(source: string): boolean {
+  if (process.env.CODEGRAPH_FORCE_PARSE === '1') return false;
+  if (source.length < LARGE_GPERF_MIN_BYTES) return false;
+  return GPERF_BANNER_RE.test(source.slice(0, 512));
 }
 
 function isPureMacroDataHeader(source: string): boolean {

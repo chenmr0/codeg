@@ -1,7 +1,7 @@
 import { diagnosticPath, type RustScanDiagnostic } from './rust-scan';
 /** Verbose-only, per-invocation diagnostics. No source paths or contents. */
 export class ScanDiagnostics {
-  mode: 'unknown' | 'git' | 'hybrid' | 'rust' | 'walk' | 'scoped' = 'unknown';
+  mode: 'unknown' | 'git' | 'git-fast' | 'hybrid' | 'rust' | 'walk' | 'scoped' = 'unknown';
   fallbackReason: 'none' | 'codegraph-negation' | 'parent-gitignored' | 'git-path-error' | 'hybrid-unsafe' = 'none';
   failureStage = 'none';
   gitCommandMs = 0;
@@ -80,7 +80,7 @@ export class ScanDiagnostics {
  * enclosing phase. Construct only for verbose sync, never cache globally.
  */
 export class ReconcileDiagnostics {
-  scope: 'full' | 'scoped' | 'full-fallback' = 'full';
+  scope: 'full' | 'scoped' | 'git-fast' | 'full-fallback' = 'full';
   readonly scan = new ScanDiagnostics();
   readonly removal = new RemovalDiagnostics();
   readonly phases = {

@@ -45,15 +45,17 @@ describe('Git candidate post-processing', () => {
       vi.stubEnv('CODEGRAPH_RUST_GIT_IGNORE', setting);
       expect(gitIgnoreMode()).toBe(expected);
     });
-  it('automatically selects native Linux paths only for large Git candidate sets', () => {
+  it('automatically selects native paths only for large Git candidate sets', () => {
     vi.stubEnv('CODEGRAPH_RUST_GIT_IGNORE', undefined);
     vi.stubEnv('CODEGRAPH_GIT_REALPATH', undefined);
     expect(gitIgnoreMode(AUTO_RUST_GIT_CANDIDATES - 1, 'linux')).toBe('legacy');
     expect(gitRealpathMode(AUTO_RUST_GIT_CANDIDATES - 1, 'linux')).toBe('legacy');
     expect(gitIgnoreMode(AUTO_RUST_GIT_CANDIDATES, 'linux')).toBe('rust');
     expect(gitRealpathMode(AUTO_RUST_GIT_CANDIDATES, 'linux')).toBe('native');
-    expect(gitIgnoreMode(100_000, 'win32')).toBe('legacy');
+    expect(gitIgnoreMode(AUTO_RUST_GIT_CANDIDATES - 1, 'win32')).toBe('legacy');
+    expect(gitIgnoreMode(100_000, 'win32')).toBe('rust');
     expect(gitRealpathMode(100_000, 'win32')).toBe('legacy');
+    expect(gitIgnoreMode(100_000, 'darwin')).toBe('legacy');
   });
   it('keeps explicit rollback and force settings above the automatic threshold', () => {
     vi.stubEnv('CODEGRAPH_RUST_GIT_IGNORE', '0'); vi.stubEnv('CODEGRAPH_GIT_REALPATH', 'legacy');

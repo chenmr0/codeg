@@ -247,7 +247,7 @@ export function normalizePath(filePath: string): string {
  * environment, set `CODEGRAPH_DEDUP_SYMLINKS=0` to fall back without waiting for
  * a fix.
  */
-function symlinkDedupEnabled(): boolean {
+export function symlinkDedupEnabled(): boolean {
   const v = process.env.CODEGRAPH_DEDUP_SYMLINKS;
   if (v === undefined || v === '') return true; // default ON
   const lv = v.toLowerCase();

@@ -23,6 +23,8 @@ export interface ParserMacroContext {
 }
 export interface MacroContext extends ParserMacroContext {
   metrics: MacroScanMetrics;
+  /** Optional per-file contributions (populated when `collectPerFile: true`). */
+  perFile?: Map<string, MacroContribution>;
 }
 
 export function isMacroSource(file: string): boolean {
@@ -99,13 +101,22 @@ function emptyMetrics(files: number): MacroScanMetrics {
 }
 
 /** No persistent cache: every build observes files again, including failed reads. */
-export async function buildMacroContext(root: string, files: string[]): Promise<MacroContext> {
+export async function buildMacroContext(
+  root: string,
+  files: string[],
+  options?: { collectPerFile?: boolean },
+): Promise<MacroContext> {
   const started = performance.now();
+  const collectPerFile = options?.collectPerFile === true;
   let metrics = emptyMetrics(files.length);
   let builder = new MacroContextBuilder();
-  const add = (part: MacroContribution): void => {
+  let perFile: Map<string, MacroContribution> | undefined = collectPerFile ? new Map() : undefined;
+  const add = (part: MacroContribution, filePath?: string): void => {
     const t = performance.now();
     builder.add(part);
+    if (perFile && filePath && (part.names.length > 0 || part.bodyless.length > 0 || part.definitions.length > 0)) {
+      perFile.set(filePath, part);
+    }
     metrics.mergeMs += performance.now() - t;
   };
   const read = async (file: string): Promise<string | null> => {
@@ -119,10 +130,14 @@ export async function buildMacroContext(root: string, files: string[]): Promise<
   };
   const baseline = async (): Promise<void> => {
     for (let i = 0; i < files.length; i += 50) {
+      const batch = files.slice(i, i + 50);
       const t = performance.now();
-      const contents = await Promise.all(files.slice(i, i + 50).map(read));
+      const contents = await Promise.all(batch.map(read));
       metrics.readWallMs += performance.now() - t;
-      for (const source of contents) if (source) add(scanMacroContribution(source, metrics));
+      for (let j = 0; j < contents.length; j++) {
+        const source = contents[j];
+        if (source) add(scanMacroContribution(source, metrics), batch[j]);
+      }
     }
   };
   const requestedMode = rustMacroMode(files.length);
@@ -144,10 +159,10 @@ export async function buildMacroContext(root: string, files: string[]): Promise<
           const oracle = scanMacroContribution(source ?? '', metrics);
           if (row.status === 'fallback') metrics.fallbackFiles++;
           else if (JSON.stringify(row.contribution) !== JSON.stringify(oracle)) throw new Error('parity-mismatch');
-          add(oracle);
+          add(oracle, row.path);
         } else {
           metrics.readFiles++; metrics.bytes += row.bytes;
-          add(row.contribution!);
+          add(row.contribution!, row.path);
         }
       }
       metrics.mode = mode === 'verify' ? 'verify' : 'rust'; metrics.reason = 'none';
@@ -158,6 +173,7 @@ export async function buildMacroContext(root: string, files: string[]): Promise<
       // Never retain a partial native context after a crash or malformed stream.
       metrics = { ...emptyMetrics(files.length), mode: 'fallback', reason, nativeWallMs };
       builder = new MacroContextBuilder();
+      perFile = collectPerFile ? new Map() : undefined;
       await baseline();
     }
   } else await baseline();
@@ -165,7 +181,7 @@ export async function buildMacroContext(root: string, files: string[]): Promise<
   const context = builder.finish();
   metrics.mergeMs += performance.now() - mergeStarted;
   metrics.totalMs = performance.now() - started;
-  return { ...context, metrics };
+  return { ...context, metrics, ...(perFile ? { perFile } : {}) };
 }
 
 export function formatMacroScanMetrics(m: MacroScanMetrics): string {

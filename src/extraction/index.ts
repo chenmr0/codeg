@@ -36,7 +36,8 @@ import { orderedParallelMap, type WeightedInput, type OrderedPipelineMetrics } f
 import { estimateExtractionBytes, resolveParseBufferBudget } from './extraction-size';
 import { memoryBudgetBytes } from '../resolution/memory-budget';
 import type { CppMacroDefinition } from './declaration-macros';
-import { buildMacroContext, formatMacroScanMetrics, isMacroSource, type ParserMacroContext } from './macro-scan';
+import { buildMacroContext, formatMacroScanMetrics, isMacroSource, type MacroContribution, type ParserMacroContext } from './macro-scan';
+import { isMacroCacheEnabled, saveMacroCache, tryLoadIncrementalMacroCache, updateMacroCacheForRemovals } from './macro-cache';
 import { isRetryableParseWorkerError } from './wasm-errors';
 import { detectGeneratedFile } from '../upstream-explore/extraction/generated-detection';
 import {
@@ -68,6 +69,22 @@ import { REMOVAL_BATCH_LIMITS, addRemovalCost, canBatchRemovals, fitsRemovalBatc
   removalWalThreshold, type RemovalBatchOptions } from './removal-batch';
 import { collectHybridFiles, HybridScanFallback, planSupplementRoots } from './hybrid-scan';
 import { RUST_SCAN_PROTOCOL, RustScanFallback, formatScanFallback, safeScanReason, runRustScan, rustScanMode, automaticRustScanStatus, verifyRustSnapshot, type RustScanCapture } from './rust-scan';
+import {
+  clearTimeoutSkip,
+  isParseTimeoutMessage,
+  loadTimeoutSkipMap,
+  matchesTimeoutSkip,
+  recordTimeoutSkip,
+  recordTimeoutSkipFromDisk,
+  type TimeoutSkipRecord,
+} from './timeout-skip';
+import {
+  captureGitSyncEpoch,
+  isGitFastSyncEnabled,
+  saveGitSyncEpoch,
+  tryPlanGitFastSync,
+  type GitSyncEpoch,
+} from './git-fast-sync';
 
 /**
  * Number of files to read in parallel during indexing.
@@ -227,6 +244,8 @@ export interface SyncResult {
   failedRewireSourceFiles?: string[];
   /** Unchanged caller files whose dropped cross-file edges became pending refs. */
   resurrectedReferenceSourceFiles?: string[];
+  /** @internal Pre-scan Git epoch snapshot to persist once sync succeeds cleanly. */
+  nextGitEpoch?: GitSyncEpoch;
 }
 
 /**
@@ -822,8 +841,17 @@ function getGitVisibleFiles(rootDir: string, diagnostics?: ScanDiagnostics): Set
     failureStage = 'filter-canonical';
     if (checkedLinks) failureStage = 'supplement-links';
     const candidates = checkedLinks
-      ? separateGitDirectoryLinks(rootDir, files) : { ordinary: files, external: [] };
-    const visible = filterGitPaths(rootDir, candidates.ordinary, ig, rootRules, diagnostics);
+      ? separateGitDirectoryLinks(rootDir, files, isSourceFile)
+      : { ordinary: files, external: [], verifiedNonSymlinks: undefined };
+    const visible = filterGitPaths(
+      rootDir,
+      candidates.ordinary,
+      ig,
+      rootRules,
+      diagnostics,
+      undefined,
+      candidates.verifiedNonSymlinks,
+    );
     if (needsWalk || candidates.external.length) {
       // Git global excludes are not present in ls-files output for descendants
       // of a POSIX directory link. Apply the same policy to those new paths.
@@ -967,6 +995,10 @@ export async function scanDirectoryAsync(
 export interface SyncInventory {
   paths: string[];
   scope?: ReadonlySet<string>;
+  /** True when `scope` came from Git HEAD+status fast-path (all other tracked files proven unchanged). */
+  gitFastPath?: boolean;
+  /** Pre-scan Git epoch captured for persistence after clean sync completion. */
+  nextGitEpoch?: GitSyncEpoch;
   nativeCapture: RustScanCapture;
   diagnostics?: ReconcileDiagnostics;
   elapsedMs: number;
@@ -993,13 +1025,25 @@ type FileObservation = { kind: 'added' | 'modified' | 'retry'; size: number; def
   | { kind: 'touched'; size: number; update?: UnchangedFileStatUpdate }
   | { kind: 'missing' | 'unavailable'; error: unknown };
 
-export async function scanSyncInventory(root: string, verbose = false, scopedPaths?: readonly string[]): Promise<SyncInventory> {
+export async function scanSyncInventory(
+  root: string,
+  verbose = false,
+  scopedPaths?: readonly string[],
+  fastSync?: {
+    queries: QueryBuilder;
+    tracked: readonly FileRecord[];
+    timeoutSkips: ReadonlyMap<string, TimeoutSkipRecord>;
+    allowGitFastPath?: boolean;
+  },
+): Promise<SyncInventory> {
   clearCanonicalCache();
   const diagnostics = verbose ? new ReconcileDiagnostics() : undefined;
   const nativeCapture: RustScanCapture = {};
   const started = performance.now();
-  const scope = scopedPaths?.length ? new Set(scopedPaths) : undefined;
+  let scope = scopedPaths?.length ? new Set(scopedPaths) : undefined;
   let paths: string[];
+  let gitFastPath = false;
+  let nextGitEpoch: GitSyncEpoch | undefined;
   if (scope) {
     // Only the checked scope is authoritative. An invalid path requires the
     // caller to obtain a full inventory before using it for a decision.
@@ -1015,11 +1059,35 @@ export async function scanSyncInventory(root: string, verbose = false, scopedPat
       diagnostics.scan.sourceFiles = paths.length;
     }
   } else {
-    paths = await scanDirectoryAsync(root, undefined, diagnostics?.scan, nativeCapture);
+    const plan = fastSync && fastSync.allowGitFastPath !== false
+      ? withLanguageScope(() => tryPlanGitFastSync(
+          root,
+          fastSync.queries,
+          fastSync.tracked,
+          fastSync.timeoutSkips,
+          hasCodegraphIgnoreNegation(root),
+          () => buildDefaultIgnore(root),
+          diagnostics?.scan,
+        ))
+      : null;
+    if (plan) {
+      gitFastPath = true;
+      scope = plan.scope;
+      paths = plan.existingPaths;
+      nextGitEpoch = plan.nextEpoch;
+      if (diagnostics) diagnostics.scope = 'git-fast';
+    } else {
+      if (fastSync && isGitFastSyncEnabled(fastSync.tracked.length)) {
+        nextGitEpoch = withLanguageScope(() =>
+          captureGitSyncEpoch(root, hasCodegraphIgnoreNegation(root), () => buildDefaultIgnore(root)),
+        ) ?? undefined;
+      }
+      paths = await scanDirectoryAsync(root, undefined, diagnostics?.scan, nativeCapture);
+    }
   }
   const elapsedMs = performance.now() - started;
   if (diagnostics) diagnostics.phases.enumerateMs = elapsedMs;
-  return { paths, scope, nativeCapture, diagnostics, elapsedMs };
+  return { paths, scope, gitFastPath, nextGitEpoch, nativeCapture, diagnostics, elapsedMs };
 }
 
 function matchesTrackedStat(stat: { size: number; mtimeMs: number }, tracked: FileRecord): boolean {
@@ -1043,9 +1111,13 @@ function unreadableSource(error: unknown): FileObservation {
  * touches. A touch only carries metadata proven to bracket the bytes read. */
 function observeSyncFile(root: string, filePath: string, tracked: FileRecord | undefined,
   nativeStat: { size: number; mtimeMs: number } | undefined, forced: boolean,
-  diagnostics?: ReconcileDiagnostics): FileObservation | undefined {
+  diagnostics?: ReconcileDiagnostics, timeoutSkip?: TimeoutSkipRecord): FileObservation | undefined {
   const recovery = hasDeclarationMacroRecoverySkipped(tracked?.errors);
   if (recovery && diagnostics) diagnostics.counts.recoveryRetryFiles++;
+  if (!forced && timeoutSkip && matchesTimeoutSkip(root, filePath, timeoutSkip, nativeStat)) {
+    if (diagnostics) diagnostics.counts.statUnchanged++;
+    return undefined;
+  }
   const checkStat = tracked && !recovery && !forced;
   if (checkStat && nativeStat) {
     if (diagnostics) diagnostics.counts.snapshotStats++;
@@ -1113,7 +1185,8 @@ function observeSyncFile(root: string, filePath: string, tracked: FileRecord | u
  * For a scoped event, rows outside the reported scope remain in the totals.
  * An access failure makes the decision inconclusive, never an inferred delete. */
 export async function summarizeSyncCandidates(root: string, inventory: SyncInventory, tracked: readonly FileRecord[],
-  forceReindexPaths?: ReadonlySet<string> | 'all'): Promise<SyncChanges | null> {
+  forceReindexPaths?: ReadonlySet<string> | 'all',
+  timeoutSkips?: ReadonlyMap<string, TimeoutSkipRecord>): Promise<SyncChanges | null> {
   const started = performance.now();
   const { diagnostics, scope } = inventory;
   const remaining = new Map<string, FileRecord>();
@@ -1138,7 +1211,8 @@ export async function summarizeSyncCandidates(root: string, inventory: SyncInven
       const prior = remaining.get(relative);
       remaining.delete(relative);
       const observed = observeSyncFile(root, relative, prior, inventory.nativeCapture.snapshot?.stats.get(relative),
-        forceReindexPaths === 'all' || forceReindexPaths?.has(relative) === true, diagnostics);
+        forceReindexPaths === 'all' || forceReindexPaths?.has(relative) === true, diagnostics,
+        timeoutSkips?.get(relative));
       if (!observed) continue;
       observations.set(relative, observed);
       switch (observed.kind) {
@@ -1187,15 +1261,16 @@ export function finishUnchangedSyncInventory(inventory: SyncInventory, trackedCo
     try { onScanFallback(formatScanFallback(inventory.nativeCapture.fallback)); } catch { /* Diagnostics only. */ }
   }
   const diagnostics = inventory.diagnostics;
+  const reportedChecked = inventory.gitFastPath ? trackedCount : inventory.paths.length;
   if (diagnostics) {
     diagnostics.counts.trackedFiles = trackedCount;
-    diagnostics.counts.currentFiles = inventory.paths.length;
+    diagnostics.counts.currentFiles = reportedChecked;
     if (inventory.nativeCapture.snapshot) diagnostics.counts.snapshotPresence = trackedCount;
     diagnostics.log(message => console.log('[sync] ' + message), inventory.elapsedMs);
     console.log('[sync] phases reconcile=' + Math.round(inventory.elapsedMs) +
       'ms framework=0ms macroScan=0ms workerSetup=0ms read=0ms parseWall=0ms store=0ms');
   }
-  return { complete: true, filesChecked: inventory.paths.length, filesAdded: 0, filesModified: 0,
+  return { complete: true, filesChecked: reportedChecked, filesAdded: 0, filesModified: 0,
     filesRemoved: 0, filesErrored: 0, nodesUpdated: 0, durationMs: inventory.elapsedMs, errors: [] };
 }
 
@@ -1506,6 +1581,7 @@ export class ExtractionOrchestrator {
    * (via #include). Cached on the orchestrator; reset each indexAll run.
    */
   private globalMacroNames: Set<string> | null = null;
+  private globalMacroPerFile: Map<string, MacroContribution> | null = null;
   // Project-wide bodyless object-like macro names (`#define NAME` with empty
   // body, NOT function-like). Collected in the same pre-scan as
   // globalMacroNames and passed to extractFromSource so the C/C++ preParse
@@ -1553,6 +1629,7 @@ export class ExtractionOrchestrator {
     this.globalMacroNames = null;
     this.globalBodylessMacroNames = null;
     this.globalMacroDefinitions = null;
+    this.globalMacroPerFile = null;
   }
 
   private invalidateMacroContext(filePath: string, definesMacro = true): void {
@@ -1567,6 +1644,7 @@ export class ExtractionOrchestrator {
       this.globalMacroNames = null;
       this.globalBodylessMacroNames = null;
       this.globalMacroDefinitions = null;
+      this.globalMacroPerFile = null;
     }
   }
 
@@ -1667,9 +1745,40 @@ export class ExtractionOrchestrator {
    * Cached on the orchestrator for the lifetime of the run. Call with
    * the scanned file list to avoid re-scanning the directory.
    */
-  private async ensureGlobalMacroNames(files?: string[], log?: (message: string) => void,
-    onBuilt?: (context: ParserMacroContext) => void): Promise<Set<string>> {
+  private async ensureGlobalMacroNames(
+    files?: string[],
+    log?: (message: string) => void,
+    onBuilt?: (context: ParserMacroContext) => void,
+    incrementalCache?: {
+      priorTrackedFiles: readonly FileRecord[];
+      changedFiles: readonly string[];
+      removedFiles: readonly string[];
+    },
+  ): Promise<Set<string>> {
     if (this.globalMacroNames !== null) return this.globalMacroNames;
+
+    if (incrementalCache && !onBuilt) {
+      const cached = await tryLoadIncrementalMacroCache(
+        this.rootDir,
+        incrementalCache.priorTrackedFiles,
+        incrementalCache.changedFiles,
+        incrementalCache.removedFiles,
+      );
+      if (cached) {
+        log?.(
+          `macro-detail mode=cache files=${cached.fileCount} scanned=${cached.scannedFiles} ` +
+          `changed=${cached.contributionChanged} loadMs=${Math.round(cached.cacheLoadMs)}ms ` +
+          `deltaScanMs=${Math.round(cached.deltaScanMs)}ms deltaMergeMs=${Math.round(cached.deltaMergeMs)}ms ` +
+          `names=${cached.context.names.size} bodyless=${cached.context.bodyless.size} ` +
+          `definitions=${cached.context.definitions.length}`,
+        );
+        this.globalMacroNames = cached.context.names;
+        this.globalBodylessMacroNames = cached.context.bodyless;
+        this.globalMacroDefinitions = cached.context.definitions;
+        this.globalMacroPerFile = cached.perFile;
+        return cached.context.names;
+      }
+    }
 
     const fileList = files ?? scanDirectory(this.rootDir);
     // Filter to C/C++/ObjC files — only these have the preprocessor and
@@ -1679,12 +1788,14 @@ export class ExtractionOrchestrator {
     // retain the last spelling encountered by the project macro scanner.
     if (onBuilt) cLikeFiles.sort();
 
-    const context = await buildMacroContext(this.rootDir, cLikeFiles);
+    const collectPerFile = !onBuilt && isMacroCacheEnabled(cLikeFiles.length);
+    const context = await buildMacroContext(this.rootDir, cLikeFiles, { collectPerFile });
     log?.(`macro-detail ${formatMacroScanMetrics(context.metrics)} names=${context.names.size} ` +
       `bodyless=${context.bodyless.size} definitions=${context.definitions.length}`);
     this.globalMacroNames = context.names;
     this.globalBodylessMacroNames = context.bodyless;
     this.globalMacroDefinitions = context.definitions;
+    this.globalMacroPerFile = context.perFile ?? null;
     if (cLikeFiles.length) onBuilt?.(context);
     return context.names;
   }
@@ -1765,6 +1876,12 @@ export class ExtractionOrchestrator {
     const scanMs = performance.now() - scanStarted;
     options?.rebuild?.onInventory(files);
 
+    // Capture a pre-read Git epoch on large Git repos so the first post-init
+    // sync can use the O(changed) Git fast path immediately.
+    const preIndexGitEpoch = !signal?.aborted && isGitFastSyncEnabled(files.length)
+      ? captureGitSyncEpoch(this.rootDir, hasCodegraphIgnoreNegation(this.rootDir), () => buildDefaultIgnore(this.rootDir))
+      : null;
+
     // Detect frameworks once per indexAll run using the scanned file list.
     // Names are passed to each parse call so framework-specific extractors
     // (route nodes, middleware, etc.) run after the tree-sitter pass.
@@ -1786,6 +1903,7 @@ export class ExtractionOrchestrator {
     this.globalMacroNames = null;
     this.globalBodylessMacroNames = null;
     this.globalMacroDefinitions = null;
+    this.globalMacroPerFile = null;
     const globalMacroNames = await this.ensureGlobalMacroNames(files, verbose ? log : undefined, options?.rebuild?.onMacroContext);
     const globalBodylessMacroNames = this.globalBodylessMacroNames!;
     const globalMacroDefinitions = this.globalMacroDefinitions!;
@@ -2523,6 +2641,36 @@ export class ExtractionOrchestrator {
       }
     }
 
+    // Persist deterministic parse-timeout records so subsequent unchanged syncs
+    // skip re-hanging on the exact same unparseable file until it is edited.
+    if (!signal?.aborted) {
+      const recordedTimeouts = new Set<string>();
+      for (const err of errors) {
+        if (err.filePath && err.severity === 'error' && isParseTimeoutMessage(err.message)) {
+          if (!recordedTimeouts.has(err.filePath) && !this.queries.getFileByPath(err.filePath)) {
+            recordedTimeouts.add(err.filePath);
+            recordTimeoutSkipFromDisk(this.queries, this.rootDir, err.filePath, err.message);
+          }
+        }
+      }
+      if (filesErrored === 0 && preIndexGitEpoch) {
+        saveGitSyncEpoch(this.queries, preIndexGitEpoch);
+      }
+      if (
+        filesErrored === 0 &&
+        this.globalMacroPerFile &&
+        this.globalMacroNames &&
+        this.globalBodylessMacroNames &&
+        this.globalMacroDefinitions
+      ) {
+        saveMacroCache(this.rootDir, this.queries.getAllFiles(), this.globalMacroPerFile, {
+          names: this.globalMacroNames,
+          bodyless: this.globalBodylessMacroNames,
+          definitions: this.globalMacroDefinitions,
+        });
+      }
+    }
+
     return {
       success: filesIndexed > 0 || errors.filter((e) => e.severity === 'error').length === 0,
       filesIndexed,
@@ -3115,13 +3263,17 @@ export class ExtractionOrchestrator {
     // watcher paths must never masquerade as the complete macro/framework list.
     // Keep this snapshot local to this sync, not on the orchestrator.
     let fullProjectFiles: string[] | undefined;
+    let allTrackedForGitFast: FileRecord[] | undefined;
+    let nextGitEpoch: GitSyncEpoch | undefined = inventory?.nextGitEpoch;
+    const timeoutSkips = loadTimeoutSkipMap(this.queries);
     const nativeCapture: RustScanCapture = inventory?.nativeCapture ?? {};
     let trackedFiles: FileRecord[];
     let phaseStarted = diagnostics ? performance.now() : 0;
     if (inventory?.scope && prepared?.tracked) {
       currentFiles = inventory.paths;
       trackedFiles = prepared.tracked.filter(file => inventory.scope!.has(file.path));
-      filesChecked = inventory.scope.size;
+      filesChecked = inventory.gitFastPath ? prepared.tracked.length : inventory.scope.size;
+      if (inventory.gitFastPath) allTrackedForGitFast = prepared.tracked;
     } else if (scopedPaths && scopedPaths.length > 0) {
       // Watcher paths are already filtered and canonicalized. Validate again
       // at this API boundary so a direct caller cannot make the pre-hash read
@@ -3176,15 +3328,53 @@ export class ExtractionOrchestrator {
         trackedFiles = this.queries.getAllFiles();
         filesChecked = currentFiles.length;
       }
-    } else {
-      currentFiles = inventory?.paths ?? await scanDirectoryAsync(this.rootDir, undefined, diagnostics?.scan, nativeCapture);
+    } else if (inventory) {
+      currentFiles = inventory.paths;
       fullProjectFiles = currentFiles;
-      if (diagnostics) {
-        if (!inventory) diagnostics.phases.enumerateMs = performance.now() - phaseStarted;
-        phaseStarted = performance.now();
-      }
+      if (diagnostics) phaseStarted = performance.now();
       trackedFiles = prepared?.tracked ?? this.queries.getAllFiles();
       filesChecked = currentFiles.length;
+    } else {
+      const allTracked = prepared?.tracked ?? this.queries.getAllFiles();
+      const gitPlan = forced.size === 0
+        ? tryPlanGitFastSync(
+            this.rootDir,
+            this.queries,
+            allTracked,
+            timeoutSkips,
+            hasCodegraphIgnoreNegation(this.rootDir),
+            () => buildDefaultIgnore(this.rootDir),
+            diagnostics?.scan,
+          )
+        : null;
+      if (gitPlan) {
+        currentFiles = gitPlan.existingPaths;
+        trackedFiles = allTracked.filter(file => gitPlan.scope.has(file.path));
+        filesChecked = allTracked.length;
+        allTrackedForGitFast = allTracked;
+        nextGitEpoch = gitPlan.nextEpoch;
+        if (diagnostics) {
+          diagnostics.scope = 'git-fast';
+          diagnostics.phases.enumerateMs = performance.now() - phaseStarted;
+          phaseStarted = performance.now();
+        }
+      } else {
+        if (isGitFastSyncEnabled(allTracked.length)) {
+          nextGitEpoch = captureGitSyncEpoch(
+            this.rootDir,
+            hasCodegraphIgnoreNegation(this.rootDir),
+            () => buildDefaultIgnore(this.rootDir),
+          ) ?? undefined;
+        }
+        currentFiles = await scanDirectoryAsync(this.rootDir, undefined, diagnostics?.scan, nativeCapture);
+        fullProjectFiles = currentFiles;
+        if (diagnostics) {
+          diagnostics.phases.enumerateMs = performance.now() - phaseStarted;
+          phaseStarted = performance.now();
+        }
+        trackedFiles = allTracked;
+        filesChecked = currentFiles.length;
+      }
     }
     if (nativeCapture.fallback && onScanFallback) {
       try { onScanFallback(formatScanFallback(nativeCapture.fallback)); } catch { /* Diagnostics never fail sync. */ }
@@ -3196,6 +3386,11 @@ export class ExtractionOrchestrator {
       phaseStarted = performance.now();
     }
     const currentSet = new Set(currentFiles);
+    const isFullSyncScope = !(scopedPaths && scopedPaths.length > 0) && (!inventory?.scope || inventory.gitFastPath === true);
+    const priorTrackedForMacroCache: FileRecord[] | undefined = isFullSyncScope
+      ? (allTrackedForGitFast ?? trackedFiles)
+      : undefined;
+    const removedMacroPaths: string[] = [];
 
     const trackedMap = new Map<string, FileRecord>();
     let knownRemovalTotal = 0;
@@ -3250,6 +3445,7 @@ export class ExtractionOrchestrator {
             : this.removeStoredFile(tracked.path);
         }
         for (const file of sourceFiles) resurrectedReferenceSourceFiles.add(file);
+        removedMacroPaths.push(tracked.path);
         filesRemoved++;
         if (removal) removal.committed++;
         // Report only committed index removals, including while the WAL waits.
@@ -3337,7 +3533,8 @@ export class ExtractionOrchestrator {
           });
           if (removal) removal.measure('batchMs', storeBatch);
           else storeBatch();
-          pendingDeletes.splice(0, completed);
+          const removedBatch = pendingDeletes.splice(0, completed);
+          for (const item of removedBatch) removedMacroPaths.push(item.tracked.path);
           for (const file of sourceFiles) resurrectedReferenceSourceFiles.add(file);
           filesRemoved += completed;
           if (removal) removal.committed += completed;
@@ -3414,6 +3611,14 @@ export class ExtractionOrchestrator {
       };
 
       // Adds / modifications.
+      if (timeoutSkips.size > 0 && (!inventory?.scope || inventory.gitFastPath) && !(scopedPaths && scopedPaths.length > 0)) {
+        for (const skippedPath of timeoutSkips.keys()) {
+          if (!currentSet.has(skippedPath) && !fs.existsSync(path.join(this.rootDir, skippedPath))) {
+            clearTimeoutSkip(this.queries, skippedPath);
+            timeoutSkips.delete(skippedPath);
+          }
+        }
+      }
       for (const filePath of currentFiles) {
         // Keep the unchanged-file fast path cooperative too: most entries leave
         // through `continue` after stat, so the yield must happen at loop entry.
@@ -3427,7 +3632,7 @@ export class ExtractionOrchestrator {
         let observation = saved?.get(filePath);
         if (!saved || (forced.has(filePath) && observation?.kind !== 'modified')) {
           observation = observeSyncFile(this.rootDir, filePath, tracked, nativeCapture.snapshot?.stats.get(filePath),
-            forced.has(filePath), diagnostics);
+            forced.has(filePath), diagnostics, timeoutSkips.get(filePath));
         }
         if (!observation) continue;
         switch (observation.kind) {
@@ -3488,6 +3693,16 @@ export class ExtractionOrchestrator {
     let appendDelta: AppendDeltaState | undefined;
 
     if (total > 0) {
+      if (fullProjectFiles === undefined && allTrackedForGitFast !== undefined) {
+        const merged = new Set<string>();
+        for (const f of allTrackedForGitFast) {
+          if (!trackedMap.has(f.path) || currentSet.has(f.path)) {
+            merged.add(f.path);
+          }
+        }
+        for (const f of currentFiles) merged.add(f);
+        fullProjectFiles = [...merged];
+      }
       const hasReconcileFileList = fullProjectFiles !== undefined;
       let contextFileListReuses = 0;
       let contextFileListScans = 0;
@@ -3541,10 +3756,19 @@ export class ExtractionOrchestrator {
           this.globalMacroNames = prepared.macros.names;
           this.globalBodylessMacroNames = prepared.macros.bodyless;
           this.globalMacroDefinitions = prepared.macros.definitions;
+          this.globalMacroPerFile = null;
         }
         const macros = this.ensureGlobalMacroNames(
           this.globalMacroNames === null ? getContextFiles() : undefined,
           verbose ? log : undefined,
+          undefined,
+          this.globalMacroNames === null && priorTrackedForMacroCache !== undefined
+            ? {
+                priorTrackedFiles: priorTrackedForMacroCache,
+                changedFiles: filesToIndex,
+                removedFiles: removedMacroPaths,
+              }
+            : undefined,
         );
         // Append comparison needs the parser later, not during macro discovery.
         // The independent native scan can read headers while WASM initializes.
@@ -3701,6 +3925,13 @@ export class ExtractionOrchestrator {
           syncErrors.push(error);
           failedFilePaths.add(item.filePath);
           filesErrored++;
+          if (isParseTimeoutMessage(error.message)) {
+            if (item.stats && typeof item.content === 'string') {
+              recordTimeoutSkip(this.queries, item.filePath, item.stats, item.content, error.message);
+            } else {
+              recordTimeoutSkipFromDisk(this.queries, this.rootDir, item.filePath, error.message);
+            }
+          }
           log(`skipped ${item.filePath}: ${error.message}`);
           return;
         }
@@ -3716,6 +3947,13 @@ export class ExtractionOrchestrator {
           syncErrors.push(error);
           failedFilePaths.add(item.filePath);
           filesErrored++;
+          if (isParseTimeoutMessage(error.message)) {
+            if (item.stats && typeof item.content === 'string') {
+              recordTimeoutSkip(this.queries, item.filePath, item.stats, item.content, error.message);
+            } else {
+              recordTimeoutSkipFromDisk(this.queries, this.rootDir, item.filePath, error.message);
+            }
+          }
           log(`skipped ${item.filePath}: ${error.message}`);
           return;
         }
@@ -3756,6 +3994,10 @@ export class ExtractionOrchestrator {
             );
           }
           changedFilePaths.push(item.filePath);
+          if (timeoutSkips.has(item.filePath)) {
+            clearTimeoutSkip(this.queries, item.filePath);
+            timeoutSkips.delete(item.filePath);
+          }
           // Keep this outside parse handling: an exhausted WAL valve must
           // abort the run, not become a recoverable file parse failure.
           const wait = afterWrite?.();
@@ -3884,6 +4126,36 @@ export class ExtractionOrchestrator {
       } finally {
         if (parsePool) await parsePool.destroy();
       }
+
+      if (
+        needsCppMacroContext &&
+        filesErrored === 0 &&
+        failedFilePaths.size === 0 &&
+        priorTrackedForMacroCache !== undefined &&
+        this.globalMacroPerFile &&
+        this.globalMacroNames &&
+        this.globalBodylessMacroNames &&
+        this.globalMacroDefinitions
+      ) {
+        saveMacroCache(this.rootDir, this.queries.getAllFiles(), this.globalMacroPerFile, {
+          names: this.globalMacroNames,
+          bodyless: this.globalBodylessMacroNames,
+          definitions: this.globalMacroDefinitions,
+        });
+      }
+    } else if (
+      filesRemoved > 0 &&
+      filesErrored === 0 &&
+      failedFilePaths.size === 0 &&
+      priorTrackedForMacroCache !== undefined &&
+      removedMacroPaths.some(isMacroSource)
+    ) {
+      await updateMacroCacheForRemovals(
+        this.rootDir,
+        priorTrackedForMacroCache,
+        this.queries.getAllFiles(),
+        removedMacroPaths,
+      );
     }
 
     if (appendDelta) {
@@ -3929,6 +4201,7 @@ export class ExtractionOrchestrator {
         resurrectedReferenceSourceFiles.size > 0
           ? [...resurrectedReferenceSourceFiles]
           : undefined,
+      nextGitEpoch,
     };
   }
 
