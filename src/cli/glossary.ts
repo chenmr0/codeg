@@ -49,6 +49,7 @@ export interface GlossaryGenerateCliOptions {
   exportPrompts?: string;
   importResponses?: string;
   json?: boolean;
+  onSnapshotExtracted?: () => Promise<void> | void;
 }
 
 const VALID_PROVIDERS = new Set<GlossaryLLMProviderName>([
@@ -123,6 +124,7 @@ export async function runGlossaryGenerate(
     exportPromptsPath: opts.exportPrompts,
     importResponsesPath: opts.importResponses,
     onProgress: log,
+    onSnapshotExtracted: opts.onSnapshotExtracted,
   });
 
   if (opts.json) {

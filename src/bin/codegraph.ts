@@ -2403,13 +2403,22 @@ glossaryCmd
       const { default: CodeGraph } = await loadCodeGraph();
       const { runGlossaryGenerate } = await import('../cli/glossary');
       const cg = await openQueryGraph(CodeGraph, projectPath);
-      try {
-        const db = cg.getExploreQueryConnection();
-        const exitCode = await runGlossaryGenerate(db, cg.getProjectRoot(), cg.getDataDirectory(), options as any);
-        process.exitCode = exitCode;
-      } finally {
+      let graphClosed = false;
+      const closeGraph = async () => {
+        if (graphClosed) return;
+        graphClosed = true;
         cg.close();
         await cg.whenIdle();
+      };
+      try {
+        const db = cg.getExploreQueryConnection();
+        const exitCode = await runGlossaryGenerate(db, cg.getProjectRoot(), cg.getDataDirectory(), {
+          ...(options as any),
+          onSnapshotExtracted: closeGraph,
+        });
+        process.exitCode = exitCode;
+      } finally {
+        await closeGraph();
       }
     } catch (err) {
       error(`Glossary generation failed: ${err instanceof Error ? err.message : String(err)}`);

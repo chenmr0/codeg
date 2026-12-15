@@ -7,8 +7,10 @@ import * as path from 'path';
 import CodeGraph from '../src/index';
 import { getCodeGraphDir } from '../src/directory';
 import { EXTRACTION_VERSION } from '../src/extraction/extraction-version';
+import { readGitSyncEpoch } from '../src/extraction/git-fast-sync';
 import { loadTimeoutSkipMap, recordTimeoutSkip } from '../src/extraction/timeout-skip';
-import { extractFuzzyEnStems } from '../src/glossary/matcher';
+import { expandQueryWithGlossary, extractFuzzyEnStems, loadRepoGlossary } from '../src/glossary/matcher';
+import { generateRepoGlossary } from '../src/glossary/generator';
 import { parseGlossaryYaml, serializeGlossaryYaml } from '../src/glossary/yaml-format';
 import { resolveCliBinary } from '../src/glossary/llm-provider';
 import { validateRebuiltDatabase } from '../src/sync/rebuild-controller';
@@ -320,4 +322,255 @@ describe('1.1.4 P0 release audit regression fixes', () => {
       expect(byName!.resolvedPath.toLowerCase()).toBe(path.join(dir, 'claude.cmd').toLowerCase());
     },
   );
+
+  it('P0-2: retains sync:git-epoch-v1 and git-fast across syncs even when historical timeout-skip keeps completeness incomplete', async () => {
+    vi.stubEnv('CODEGRAPH_GIT_FAST_SYNC', '1');
+    const dir = makeTempDir('cg-p02-incomplete-epoch-');
+    git(dir, 'init', '-q');
+    git(dir, 'config', 'user.email', 'test@example.com');
+    git(dir, 'config', 'user.name', 'Test');
+    fs.writeFileSync(path.join(dir, 'a.c'), 'int alpha(void) { return 1; }\n');
+    fs.writeFileSync(path.join(dir, 'bad_timeout.c'), 'int huge_bad(void) { return 0; }\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'init');
+
+    const facade = CodeGraph.initSync(dir);
+    await facade.indexAll();
+    await facade.resolveReferences();
+    facade.close();
+    await facade.whenIdle();
+
+    const raw = openRawForTest(dir);
+    try {
+      const q = getQueries(raw);
+      // Simulate historical timeout-skip left from indexAll on an untracked-in-DB file
+      q.deleteFile('bad_timeout.c');
+      const stBad = fs.statSync(path.join(dir, 'bad_timeout.c'));
+      recordTimeoutSkip(q, 'bad_timeout.c', stBad, 'int huge_bad(void) { return 0; }\n', 'Parse timed out after 30000ms');
+      q.applyMetadataChanges({
+        index_completeness: 'incomplete',
+        index_diagnostics: JSON.stringify([
+          { code: 'parse_error', severity: 'error', filePath: 'bad_timeout.c', message: 'Parse timed out after 30000ms' },
+        ]),
+      });
+      expect(readGitSyncEpoch(q)).not.toBeNull();
+
+      // 1st sync (edit a.c): succeeds cleanly for a.c; historical completeness stays incomplete,
+      // but sync:git-epoch-v1 MUST be preserved (not cleared!).
+      const logs: string[] = [];
+      const spy = vi.spyOn(console, 'log').mockImplementation((...args) => logs.push(args.join(' ')));
+      fs.writeFileSync(path.join(dir, 'a.c'), 'int alpha(void) { return 2; }\n');
+      const s1 = await raw.sync({ verbose: true, adaptive: false });
+      expect(s1.filesModified).toBe(1);
+      expect(logs.some((l) => l.includes('scan-detail mode=git-fast'))).toBe(true);
+      expect(readGitSyncEpoch(q)).not.toBeNull();
+
+      // 2nd sync (edit a.c again): MUST still hit git-fast!
+      logs.length = 0;
+      fs.writeFileSync(path.join(dir, 'a.c'), 'int alpha(void) { return 3; }\n');
+      const s2 = await raw.sync({ verbose: true, adaptive: false });
+      spy.mockRestore();
+      expect(s2.filesModified).toBe(1);
+      expect(logs.some((l) => l.includes('scan-detail mode=git-fast'))).toBe(true);
+      expect(readGitSyncEpoch(q)).not.toBeNull();
+    } finally {
+      raw.close();
+      await raw.whenIdle();
+    }
+  });
+
+  it('P1-1: configChanged forces a full scan instead of re-entering git-fast when nested .gitignore changes', async () => {
+    vi.stubEnv('CODEGRAPH_GIT_FAST_SYNC', '1');
+    const dir = makeTempDir('cg-p11-nested-cfg-');
+    git(dir, 'init', '-q');
+    git(dir, 'config', 'user.email', 'test@example.com');
+    git(dir, 'config', 'user.name', 'Test');
+    fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'sub', 'keep.c'), 'int keep_fn(void) { return 1; }\n');
+    fs.writeFileSync(path.join(dir, 'sub', 'drop.c'), 'int drop_fn(void) { return 2; }\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'init');
+
+    const cg = CodeGraph.initSync(dir);
+    try {
+      await cg.indexAll();
+      await cg.resolveReferences();
+
+      // Commit a nested sub/.gitignore (root ignoreFingerprint stays unchanged, while
+      // configFingerprint changes!). `disallowGitFast` must ensure a full scan runs.
+      fs.writeFileSync(path.join(dir, 'sub', '.gitignore'), 'drop.c\n');
+      git(dir, 'add', 'sub/.gitignore');
+      git(dir, 'commit', '-q', '-m', 'add nested gitignore');
+
+      const logs: string[] = [];
+      const spy = vi.spyOn(console, 'log').mockImplementation((...args) => logs.push(args.join(' ')));
+      await cg.sync({ displayOnlyProgress: true, verbose: true });
+      spy.mockRestore();
+
+      expect(logs.some((l) => l.includes('scan-detail mode=git '))).toBe(true);
+      expect(logs.some((l) => l.includes('scan-detail mode=git-fast'))).toBe(false);
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  });
+
+  it('P1-2a: single-file incremental sync of an Objective-C .h header preloads objc grammar cleanly', async () => {
+    const dir = makeTempDir('cg-p12a-objc-hdr-');
+    fs.writeFileSync(
+      path.join(dir, 'Widget.h'),
+      '@interface ObjcWidget : NSObject\n- (void)render;\n@end\n',
+    );
+    const cg = CodeGraph.initSync(dir);
+    try {
+      await cg.indexAll();
+      expect(cg.getNodesByName('ObjcWidget').length).toBeGreaterThan(0);
+
+      fs.writeFileSync(
+        path.join(dir, 'Widget.h'),
+        '@interface ObjcWidget : NSObject\n- (void)render;\n@end\n@interface ObjcWidgetTwo : NSObject\n@end\n',
+      );
+      const res = await cg.sync({ displayOnlyProgress: true });
+      expect(res.complete).toBe(true);
+      expect(res.filesModified).toBe(1);
+      expect(cg.getNodesByName('ObjcWidgetTwo').length).toBeGreaterThan(0);
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  });
+
+  it('P1-3: glossary Step B2 recalls out-of-line C++ .cpp methods and generateRepoGlossary invokes onSnapshotExtracted before finishing', async () => {
+    const dir = makeTempDir('cg-p13-glossary-');
+    fs.mkdirSync(path.join(dir, 'src', 'palf'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'src', 'palf', 'palf_handle.h'),
+      'namespace palf {\nclass ObPalfHandle {\npublic:\n  int flush_entry(int x);\n};\n}\n',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'src', 'palf', 'palf_handle.cpp'),
+      '#include "palf_handle.h"\nnamespace palf {\nint ObPalfHandle::flush_entry(int x) { return x + 1; }\n}\n',
+    );
+
+    const cg = CodeGraph.initSync(dir);
+    let closed = false;
+    const closeCg = async () => {
+      if (closed) return;
+      closed = true;
+      cg.close();
+      await cg.whenIdle();
+    };
+    try {
+      await cg.indexAll();
+      await cg.resolveReferences();
+      const db = cg.getExploreQueryConnection();
+
+      // Confirm out-of-line .cpp definition exists without a cross-file contains edge from .h class
+      const clsRow = db
+        .prepare("SELECT id, qualified_name FROM nodes WHERE name = 'ObPalfHandle' AND kind = 'class' AND is_declaration = 0")
+        .get() as { id: string; qualified_name: string } | undefined;
+      const cppDef = db
+        .prepare("SELECT id, qualified_name FROM nodes WHERE name = 'flush_entry' AND is_declaration = 0 AND file_path LIKE '%.cpp'")
+        .get() as { id: string; qualified_name: string } | undefined;
+      expect(clsRow).toBeDefined();
+      expect(cppDef).toBeDefined();
+      const crossFileContains = db
+        .prepare("SELECT COUNT(*) AS cnt FROM edges WHERE source = ? AND target = ? AND kind = 'contains'")
+        .get(clsRow!.id, cppDef!.id) as { cnt: number };
+      expect(crossFileContains.cnt).toBe(0);
+
+      const glossaryDir = path.join(getCodeGraphDir(dir), 'glossaries');
+      fs.mkdirSync(glossaryDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(glossaryDir, 'palf.glossary.yml'),
+        [
+          'contexts:',
+          '  - name: PALF',
+          '    scope: src/palf',
+          '    domainVisionStatement: Paxos Append-Only Log Framework',
+          '    paths:',
+          '      - "src/palf/**"',
+          '    scopeAliases:',
+          '      - palf',
+          '      - 日志流',
+          '    terms:',
+          '      - name: PALF',
+          '        stem: palf',
+          '        english: Paxos Append-Only Log Framework',
+          '        zh: 日志流框架',
+          '        category: domain',
+          '        verification: verified',
+          '        definition: PALF log append framework',
+          '        aliases:',
+          '          - palf',
+          '          - 日志流框架',
+        ].join('\n'),
+        'utf8',
+      );
+      const loaded = loadRepoGlossary(getCodeGraphDir(dir))!;
+      expect(loaded).not.toBeNull();
+      // `flush` is an unmatched low-weight query token (below Step A single-stem threshold),
+      // so `ObPalfHandle::flush_entry` in `.cpp` must be rescued by Step B2's qualified_name range scan.
+      const expansion = expandQueryWithGlossary(loaded, db, 'PALF 日志流框架 flush');
+      const recalledFiles = expansion.seedCandidates.map((n) => n.filePath);
+      expect(recalledFiles.some((p) => p.endsWith('palf_handle.cpp'))).toBe(true);
+
+      // P1-3b: onSnapshotExtracted fires immediately after DB read; closing DB inside it must succeed
+      let callbackFired = false;
+      const genRes = await generateRepoGlossary(db, {
+        projectRoot: dir,
+        dataDir: getCodeGraphDir(dir),
+        providerConfig: { provider: 'none' },
+        dryRun: true,
+        minFreq: 1,
+        onSnapshotExtracted: async () => {
+          callbackFired = true;
+          await closeCg();
+        },
+      });
+      expect(callbackFired).toBe(true);
+      expect(closed).toBe(true);
+      expect(genRes.snapshot.scopes.length).toBeGreaterThanOrEqual(0);
+    } finally {
+      await closeCg();
+    }
+  });
+
+  it('P1-4a: deleting the last #define from a header invalidates in-memory macro context even when macro nodes are pruned', async () => {
+    vi.stubEnv('CODEGRAPH_MACRO_CACHE', '1');
+    vi.stubEnv('CODEGRAPH_INDEX_OPTIONAL_SYMBOLS', '0');
+    const dir = makeTempDir('cg-p14a-macro-inval-');
+    fs.writeFileSync(path.join(dir, 'defs.h'), '#define TEMP_EXPORT_TAG\nint keep_decl(void);\n');
+    fs.writeFileSync(path.join(dir, 'main.c'), '#include "defs.h"\nTEMP_EXPORT_TAG int main_entry(void) { return 1; }\n');
+
+    const facade = CodeGraph.initSync(dir);
+    await facade.indexAll();
+    facade.close();
+    await facade.whenIdle();
+
+    const cg = openRawForTest(dir);
+    try {
+      const orch = (cg as unknown as {
+        orchestrator: {
+          globalMacroNames: Set<string> | null;
+          globalMacroPerFile: Map<string, unknown> | null;
+        };
+      }).orchestrator;
+      // Warm in-memory macro context via a benign edit
+      fs.writeFileSync(path.join(dir, 'main.c'), '#include "defs.h"\nTEMP_EXPORT_TAG int main_entry(void) { return 2; }\n');
+      await cg.sync({ adaptive: false });
+      expect(orch.globalMacroNames?.has('TEMP_EXPORT_TAG')).toBe(true);
+      expect(orch.globalMacroPerFile?.has('defs.h')).toBe(true);
+      // Confirm macro nodes are absent (hasMacrosInFile is false)
+      expect(getQueries(cg).hasMacrosInFile('defs.h')).toBe(false);
+
+      // Remove the ONLY #define from defs.h — invalidateMacroContext must STILL drop TEMP_EXPORT_TAG!
+      fs.writeFileSync(path.join(dir, 'defs.h'), 'int keep_decl(void);\n');
+      await cg.sync({ adaptive: false });
+      expect(orch.globalMacroNames?.has('TEMP_EXPORT_TAG')).toBe(false);
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  });
 });

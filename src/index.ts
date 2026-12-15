@@ -1872,7 +1872,8 @@ export class CodeGraph {
             `totalMs=${Math.round(performance.now() - preflightStarted)}ms`);
         }
         options.signal?.throwIfAborted();
-        const reusableInventory = (scopeChanged || configChanged || reextract) ? undefined : prepared?.inventory;
+        const disallowGitFast = scopeChanged || configChanged || reextract;
+        const reusableInventory = disallowGitFast ? undefined : prepared?.inventory;
         const result = await this.orchestrator.sync(
           options.onProgress,
           options.paths,
@@ -1885,7 +1886,7 @@ export class CodeGraph {
             getWalSizeBytes: () => this.db.getWalSizeBytes() } : undefined,
           options.forceReindexPaths,
           { inventory: reusableInventory, tracked: (options.displayOnlyProgress || !options.onProgress) ? tracked : undefined,
-            macros: verifiedMacros?.context, frameworks: frameworks?.names },
+            macros: verifiedMacros?.context, frameworks: frameworks?.names, disallowGitFast },
         );
         // Old unstamped edges need source re-extraction, even if their caller
         // was unchanged (or was stored before a later target replacement).
@@ -2370,6 +2371,22 @@ export class CodeGraph {
         }
         const nextGitEpoch = result.nextGitEpoch;
         delete result.nextGitEpoch;
+        // All file-level extraction failures already threw SyncIncompleteError above
+        // (clearing the epoch) and config drift already threw above. Reaching here
+        // means every on-disk delta in this sync reconciled cleanly — persist the
+        // new epoch even if historical timeout-skip diagnostics keep `completeness`
+        // as `incomplete`, so large repos (e.g. Chromium) retain `git-fast`.
+        if (!options.paths?.length && nextGitEpoch) {
+          saveGitSyncEpoch(this.queries, nextGitEpoch);
+        } else if (
+          options.paths?.length &&
+          (result.filesAdded > 0 || result.filesModified > 0 || result.filesRemoved > 0)
+        ) {
+          // Scoped watcher edits/deletes advance DB state without updating
+          // `epoch.dirtyPaths`. Clear the epoch so a subsequent `git checkout`
+          // back to HEAD is guaranteed to be seen on the next full sync.
+          clearGitSyncEpoch(this.queries);
+        }
         const completeness = this.getIndexCompleteness();
         // Metadata is stamped below. Let the CLI re-read an ambiguous legacy
         // result after the stamp; a verified complete index needs no extra open.
@@ -2384,17 +2401,6 @@ export class CodeGraph {
           }
         }
         if (result.complete === true) {
-          if (!options.paths?.length && nextGitEpoch) {
-            saveGitSyncEpoch(this.queries, nextGitEpoch);
-          } else if (
-            options.paths?.length &&
-            (result.filesAdded > 0 || result.filesModified > 0 || result.filesRemoved > 0)
-          ) {
-            // Scoped watcher edits/deletes advance DB state without updating
-            // `epoch.dirtyPaths`. Clear the epoch so a subsequent `git checkout`
-            // back to HEAD is guaranteed to be seen on the next full sync.
-            clearGitSyncEpoch(this.queries);
-          }
           const metadata = {
             indexed_language_scope: getLanguageScopeKey(),
             language_scope_pending: null,
@@ -2410,8 +2416,6 @@ export class CodeGraph {
           if (Object.entries(metadata).some(([key, value]) => this.queries.getMetadata(key) !== value)) {
             this.queries.applyMetadataChanges(metadata);
           }
-        } else {
-          clearGitSyncEpoch(this.queries);
         }
         tailMark('finalizeMs');
         finishSourceWrite(this.db.getDb(), ownership, result.complete === true);

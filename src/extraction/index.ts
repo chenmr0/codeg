@@ -55,6 +55,7 @@ import {
 import {
   filterPersistedExtractionEdges,
   filterPersistedExtractionNodes,
+  isSymbolKindEnabled,
 } from './symbol-scope';
 import { ReconcileDiagnostics, type ScanDiagnostics } from './sync-diagnostics';
 import { StoreDiagnostics, measureStore } from './store-diagnostics';
@@ -187,6 +188,8 @@ interface PreparedExtraction {
   tracked?: FileRecord[];
   macros?: ParserMacroContext;
   frameworks?: string[];
+  /** Force a full reconciliation scan (e.g. configChanged/scopeChanged) instead of re-entering git-fast. */
+  disallowGitFast?: boolean;
 }
 
 /** Result of an indexing operation. */
@@ -1666,8 +1669,14 @@ export class ExtractionOrchestrator {
     // A removed file or a changed macro owner can invalidate names, bodyless
     // macros and expanded declarations together. Ordinary consumers retain
     // warm context without another project scan. Check the old graph too:
-    // deleting the last #define leaves no directive in the new source.
-    if (definesMacro || this.queries.hasMacrosInFile(filePath)) {
+    // deleting the last #define leaves no directive in the new source. When
+    // macro nodes are omitted (e.g. via optional symbol pruning),
+    // `hasMacrosInFile` is always false, so consult `globalMacroPerFile` (or
+    // invalidate conservatively if per-file tracking is unavailable).
+    const mayHaveHadMacros = this.globalMacroPerFile !== null
+      ? this.globalMacroPerFile.has(filePath)
+      : (this.queries.hasMacrosInFile(filePath) || !isSymbolKindEnabled('macro'));
+    if (definesMacro || mayHaveHadMacros) {
       this.globalMacroNames = null;
       this.globalBodylessMacroNames = null;
       this.globalMacroDefinitions = null;
@@ -1965,9 +1974,10 @@ export class ExtractionOrchestrator {
 
     // Detect needed languages and load grammars in the parse worker
     const neededLanguages = [...new Set(files.map((f) => detectLanguage(f)))];
-    // .h files default to 'c' but may be C++ — ensure cpp grammar is loaded when c is needed
-    if (neededLanguages.includes('c') && !neededLanguages.includes('cpp')) {
-      neededLanguages.push('cpp');
+    // .h files default to 'c' but may be C++ or Objective-C — ensure both grammars are loaded when c is needed
+    if (neededLanguages.includes('c')) {
+      if (!neededLanguages.includes('cpp')) neededLanguages.push('cpp');
+      if (!neededLanguages.includes('objc') && isLanguageEnabled('objc')) neededLanguages.push('objc');
     }
 
     // Try to use a worker thread for parsing (keeps main thread unblocked for UI).
@@ -3375,7 +3385,7 @@ export class ExtractionOrchestrator {
         hasCodegraphIgnoreNegation(this.rootDir),
         () => buildDefaultIgnore(this.rootDir),
         diagnostics?.scan,
-        forced.size === 0,
+        forced.size === 0 && !prepared?.disallowGitFast,
       );
       if (planning.plan) {
         currentFiles = planning.plan.existingPaths;
@@ -3766,8 +3776,9 @@ export class ExtractionOrchestrator {
         return fullProjectFiles;
       };
       const neededLanguages = [...new Set(filesToIndex.map((filePath) => detectLanguage(filePath)))];
-      if (neededLanguages.includes('c') && !neededLanguages.includes('cpp')) {
-        neededLanguages.push('cpp');
+      if (neededLanguages.includes('c')) {
+        if (!neededLanguages.includes('cpp')) neededLanguages.push('cpp');
+        if (!neededLanguages.includes('objc') && isLanguageEnabled('objc')) neededLanguages.push('objc');
       }
 
       const frameworkStarted = performance.now();

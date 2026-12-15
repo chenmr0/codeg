@@ -2199,7 +2199,7 @@ export function expandQueryWithGlossary(
 
   if (nodeRowsById.size > 0) {
     const routedLowerTmp = matched.routedPathPrefixes.map(p => p.toLowerCase());
-    const classCandidates: Array<{ id: string; score: number }> = [];
+    const classCandidates: Array<{ id: string; name: string; qualifiedName: string; score: number }> = [];
     for (const row of nodeRowsById.values()) {
       if (row.kind !== 'class' && row.kind !== 'struct') continue;
       if (row.is_declaration) continue;
@@ -2213,11 +2213,30 @@ export function expandQueryWithGlossary(
         if (segs.has(st)) s += w;
       }
       if (s < 3.0) continue;
-      classCandidates.push({ id: row.id, score: inScope ? s * 1.8 : s });
+      classCandidates.push({ id: row.id, name: row.name, qualifiedName: row.qualified_name, score: inScope ? s * 1.8 : s });
     }
     classCandidates.sort((a, b) => b.score - a.score);
-    const topClassIds = classCandidates.slice(0, 16).map(c => c.id);
+    const topClasses = classCandidates.slice(0, 16);
+    const topClassIds = topClasses.map(c => c.id);
     if (topClassIds.length > 0) {
+      const addMatchingMethods = (rows: CandidateNodeRow[]) => {
+        for (const mr of rows) {
+          if (nodeRowsById.has(mr.id)) continue;
+          const mSegs = splitIdentifierSegments(mr.name);
+          const mLower = mr.name.toLowerCase();
+          let hitsAnyQueryStem = false;
+          for (const [st] of stemWeights) {
+            if (mSegs.has(st) || (st.length >= 5 && mLower.includes(st))) {
+              hitsAnyQueryStem = true;
+              break;
+            }
+          }
+          if (hitsAnyQueryStem) {
+            nodeRowsById.set(mr.id, mr);
+          }
+        }
+      };
+
       try {
         const ph = topClassIds.map(() => '?').join(',');
         const methodRows = db.prepare(
@@ -2232,19 +2251,39 @@ export function expandQueryWithGlossary(
              AND n.is_declaration = 0
            LIMIT 500`,
         ).all(...topClassIds) as CandidateNodeRow[];
-        for (const mr of methodRows) {
-          if (nodeRowsById.has(mr.id)) continue;
-          const mSegs = splitIdentifierSegments(mr.name);
-          const mLower = mr.name.toLowerCase();
-          let hitsAnyQueryStem = false;
-          for (const [st] of stemWeights) {
-            if (mSegs.has(st) || (st.length >= 5 && mLower.includes(st))) {
-              hitsAnyQueryStem = true;
-              break;
+        addMatchingMethods(methodRows);
+
+        // C++ out-of-line method definitions in `.cpp` files do not have a cross-file
+        // `contains` edge from the `.h` class node; look them up via the B-tree index
+        // `idx_nodes_qualified_name` using an exact ASCII prefix range (`Class::` .. `Class:;`).
+        const seenPrefixes = new Set<string>();
+        const qnStmt = db.prepare(
+          `SELECT n.id, n.kind, n.name, n.qualified_name, n.file_path, n.start_line, n.end_line,
+                  n.is_declaration, ${genSelect}
+           FROM nodes n
+           LEFT JOIN files f ON f.path = n.file_path
+           WHERE n.qualified_name >= ?
+             AND n.qualified_name < ?
+             AND n.kind = 'method'
+             AND n.is_declaration = 0
+           LIMIT 100`,
+        );
+        for (const cls of topClasses) {
+          let foundForClass = false;
+          if (cls.qualifiedName && !seenPrefixes.has(cls.qualifiedName)) {
+            seenPrefixes.add(cls.qualifiedName);
+            const outOfLineRows = qnStmt.all(`${cls.qualifiedName}::`, `${cls.qualifiedName}:;`) as CandidateNodeRow[];
+            if (outOfLineRows.length > 0) {
+              foundForClass = true;
+              addMatchingMethods(outOfLineRows);
             }
           }
-          if (hitsAnyQueryStem) {
-            nodeRowsById.set(mr.id, mr);
+          // Fallback for `.cpp` files using `using namespace ...;` where tree-sitter
+          // records `Class::method` without the enclosing namespace prefix.
+          if (!foundForClass && cls.name && cls.name !== cls.qualifiedName && cls.name.length >= 4 && !seenPrefixes.has(cls.name)) {
+            seenPrefixes.add(cls.name);
+            const shortRows = qnStmt.all(`${cls.name}::`, `${cls.name}:;`) as CandidateNodeRow[];
+            addMatchingMethods(shortRows);
           }
         }
       } catch {

@@ -244,6 +244,8 @@ export interface GlossaryGenerationOptions {
   exportPromptsPath?: string;
   importResponsesPath?: string;
   onProgress?: (message: string) => void;
+  /** Invoked immediately after candidate extraction finishes reading SQLite so callers can release DB read pins before long-running LLM calls. */
+  onSnapshotExtracted?: () => Promise<void> | void;
 }
 
 export type GlossaryMatchSource = 'exact_alias' | 'fuzzy_alias' | 'fuzzy_definition';

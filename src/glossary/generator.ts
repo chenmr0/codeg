@@ -712,6 +712,10 @@ export async function generateRepoGlossary(
     onProgress,
   });
 
+  // DB is no longer needed after Step 1; allow callers to close the read pin
+  // before multi-minute LLM batches so background rebuilds and WAL truncation aren't blocked.
+  await options.onSnapshotExtracted?.();
+
   // Load cache unless --refresh
   const cache = refreshCache
     ? { expansions: new Map<string, CachedExpansionRecord>(), scopeMeta: new Map<string, ScopeMetaCacheRecord>() }
