@@ -81,8 +81,8 @@ import {
 import {
   captureGitSyncEpoch,
   isGitFastSyncEnabled,
+  planGitSyncWithEpoch,
   saveGitSyncEpoch,
-  tryPlanGitFastSync,
   type GitSyncEpoch,
 } from './git-fast-sync';
 
@@ -498,7 +498,10 @@ function readGitignorePatterns(giPath: string, explicitGitConfig = false): strin
  *   gitignore semantics, which is exactly what makes the expansion override
  *   the `/*` above it). Empty when there is nothing to expand.
  */
-export function expandAnchoredNegations(patterns: string): string[] {
+export function expandAnchoredNegations(
+  patterns: string,
+  baseMatcher?: Pick<Ignore, 'ignores'>,
+): string[] {
   interface PrefixNode {
     children: Map<string, PrefixNode>;
     terminal: boolean;
@@ -542,23 +545,31 @@ export function expandAnchoredNegations(patterns: string): string[] {
     if (!isDir) node.bare = true;
   }
 
-  // Emit per-level: re-include the directory itself, then — only for
-  // INTERMEDIATE levels — exclude its contents so the chain keeps
-  // descending instead of re-including the whole parent subtree. Terminal
-  // levels get no `/<path>/*`: the target subtree re-includes wholesale.
+  // Emit per-level: re-include an EXCLUDED directory itself, then — only for
+  // INTERMEDIATE levels that were actually excluded (by `baseMatcher` or an
+  // ancestor `/<parent>/*` we emitted) — exclude its siblings so the chain
+  // keeps descending without re-including the whole parent subtree or wiping
+  // out siblings under a non-excluded parent (e.g. `!/src/sub/file.cpp`
+  // without `/*` must never inject `/src/*`). When `baseMatcher` is omitted,
+  // every level is treated as excluded to preserve standalone whitelist calls.
   const out: string[] = [];
-  const dfs = (node: PrefixNode, prefix: string[]): void => {
+  const dfs = (node: PrefixNode, prefix: string[], ancestorExcluded: boolean): void => {
     for (const [seg, child] of node.children) {
       const rel = [...prefix, seg].join('/');
-      out.push(`!/${rel}/`);
-      if (child.bare) out.push(`!/${rel}`); // also match a bare FILE at this level
-      if (!child.terminal) {
-        out.push(`/${rel}/*`);
-        dfs(child, [...prefix, seg]);
+      if (child.terminal) {
+        out.push(`!/${rel}/`);
+        if (child.bare) out.push(`!/${rel}`); // also match a bare FILE at this level
+        continue;
       }
+      const excludedHere = ancestorExcluded || !baseMatcher || baseMatcher.ignores(`${rel}/`);
+      if (excludedHere) {
+        out.push(`!/${rel}/`);
+        out.push(`/${rel}/*`);
+      }
+      dfs(child, [...prefix, seg], excludedHere);
     }
   };
-  dfs(root, []);
+  dfs(root, [], false);
   return out;
 }
 
@@ -632,9 +643,14 @@ function rootIgnoreGroups(rootDir: string): string[] {
   if (cgIgnore) {
     const cgPatterns = readGitignorePatterns(cgIgnore);
     groups.push(cgPatterns);
-    // Preserve CodeGraph's expanded whitelist dialect and its precedence.
-    const expanded = expandAnchoredNegations(cgPatterns);
-    if (expanded.length > 0) groups.push(expanded.join('\n'));
+    // Preserve CodeGraph's expanded whitelist dialect and its precedence, while
+    // guarding against emitting `/<dir>/*` for ancestors that were never excluded.
+    if (/^\s*!\/[^\r\n]+/m.test(cgPatterns)) {
+      const baseMatcher = ignore();
+      for (const group of groups) baseMatcher.add(group);
+      const expanded = expandAnchoredNegations(cgPatterns, baseMatcher);
+      if (expanded.length > 0) groups.push(expanded.join('\n'));
+    }
   }
   return groups;
 }
@@ -750,12 +766,19 @@ function gitWalkIgnore(rootDir: string, diagnostics?: ScanDiagnostics): Ignore {
   }, diagnostics).trim();
   const cgIgnore = resolveCodegraphIgnorePath(rootDir);
   const cgPatterns = cgIgnore ? readGitignorePatterns(cgIgnore) : '';
-  return buildDefaultIgnore(rootDir, diagnostics, [
+  const groups = [
     DEFAULT_IGNORE_PATTERNS.join('\n'), ...globalRules,
     readGitignorePatterns(path.resolve(rootDir, excludePath)),
     readGitignorePatterns(path.join(rootDir, '.gitignore')),
-    cgPatterns, expandAnchoredNegations(cgPatterns).join('\n'),
-  ]);
+    cgPatterns,
+  ];
+  if (/^\s*!\/[^\r\n]+/m.test(cgPatterns)) {
+    const baseMatcher = ignore();
+    for (const group of groups) baseMatcher.add(group);
+    const expanded = expandAnchoredNegations(cgPatterns, baseMatcher);
+    if (expanded.length > 0) groups.push(expanded.join('\n'));
+  }
+  return buildDefaultIgnore(rootDir, diagnostics, groups);
 }
 
 /**
@@ -1063,8 +1086,8 @@ export async function scanSyncInventory(
       diagnostics.scan.sourceFiles = paths.length;
     }
   } else {
-    const plan = fastSync && fastSync.allowGitFastPath !== false
-      ? withLanguageScope(() => tryPlanGitFastSync(
+    const planning = fastSync
+      ? withLanguageScope(() => planGitSyncWithEpoch(
           root,
           fastSync.queries,
           fastSync.tracked,
@@ -1072,20 +1095,17 @@ export async function scanSyncInventory(
           hasCodegraphIgnoreNegation(root),
           () => buildDefaultIgnore(root),
           diagnostics?.scan,
+          fastSync.allowGitFastPath !== false,
         ))
-      : null;
-    if (plan) {
+      : { plan: null };
+    if (planning.plan) {
       gitFastPath = true;
-      scope = plan.scope;
-      paths = plan.existingPaths;
-      nextGitEpoch = plan.nextEpoch;
+      scope = planning.plan.scope;
+      paths = planning.plan.existingPaths;
+      nextGitEpoch = planning.plan.nextEpoch;
       if (diagnostics) diagnostics.scope = 'git-fast';
     } else {
-      if (fastSync && isGitFastSyncEnabled(fastSync.tracked.length)) {
-        nextGitEpoch = withLanguageScope(() =>
-          captureGitSyncEpoch(root, hasCodegraphIgnoreNegation(root), () => buildDefaultIgnore(root)),
-        ) ?? undefined;
-      }
+      nextGitEpoch = planning.fallbackEpoch;
       paths = await scanDirectoryAsync(root, undefined, diagnostics?.scan, nativeCapture);
     }
   }
@@ -2657,7 +2677,7 @@ export class ExtractionOrchestrator {
           }
         }
       }
-      if (filesErrored === 0 && preIndexGitEpoch) {
+      if (filesErrored <= recordedTimeouts.size && preIndexGitEpoch) {
         saveGitSyncEpoch(this.queries, preIndexGitEpoch);
       }
       if (
@@ -3343,36 +3363,29 @@ export class ExtractionOrchestrator {
       filesChecked = currentFiles.length;
     } else {
       const allTracked = prepared?.tracked ?? this.queries.getAllFiles();
-      const gitPlan = forced.size === 0
-        ? tryPlanGitFastSync(
-            this.rootDir,
-            this.queries,
-            allTracked,
-            timeoutSkips,
-            hasCodegraphIgnoreNegation(this.rootDir),
-            () => buildDefaultIgnore(this.rootDir),
-            diagnostics?.scan,
-          )
-        : null;
-      if (gitPlan) {
-        currentFiles = gitPlan.existingPaths;
-        trackedFiles = allTracked.filter(file => gitPlan.scope.has(file.path));
+      const planning = planGitSyncWithEpoch(
+        this.rootDir,
+        this.queries,
+        allTracked,
+        timeoutSkips,
+        hasCodegraphIgnoreNegation(this.rootDir),
+        () => buildDefaultIgnore(this.rootDir),
+        diagnostics?.scan,
+        forced.size === 0,
+      );
+      if (planning.plan) {
+        currentFiles = planning.plan.existingPaths;
+        trackedFiles = allTracked.filter(file => planning.plan!.scope.has(file.path));
         filesChecked = allTracked.length;
         allTrackedForGitFast = allTracked;
-        nextGitEpoch = gitPlan.nextEpoch;
+        nextGitEpoch = planning.plan.nextEpoch;
         if (diagnostics) {
           diagnostics.scope = 'git-fast';
           diagnostics.phases.enumerateMs = performance.now() - phaseStarted;
           phaseStarted = performance.now();
         }
       } else {
-        if (isGitFastSyncEnabled(allTracked.length)) {
-          nextGitEpoch = captureGitSyncEpoch(
-            this.rootDir,
-            hasCodegraphIgnoreNegation(this.rootDir),
-            () => buildDefaultIgnore(this.rootDir),
-          ) ?? undefined;
-        }
+        nextGitEpoch = planning.fallbackEpoch;
         currentFiles = await scanDirectoryAsync(this.rootDir, undefined, diagnostics?.scan, nativeCapture);
         fullProjectFiles = currentFiles;
         if (diagnostics) {

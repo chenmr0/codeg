@@ -41,6 +41,21 @@ const CONTROL_BASENAMES = new Set([
   '.codegraphrc.json',
   '.gitmodules',
 ]);
+/**
+ * Root-scoped control files whose bytes are already SHA-256 hashed in
+ * `computeIgnoreFingerprint`. When one of these files is untracked (`??`) or
+ * locally modified (`M`) as a regular file, its content is already verified
+ * against the persisted epoch fingerprint — no need to disable `git-fast` on
+ * every subsequent sync once the epoch matches. Nested control files (e.g.
+ * `sub/.gitignore`) and `.gitmodules` are NOT in this set and still fall back.
+ */
+const FINGERPRINTED_ROOT_CONTROL_PATHS = new Set([
+  '.gitignore',
+  '.codegraphignore',
+  `${CAC_CONFIG_DIR}/.codegraphignore`,
+  '.codegraphrc.json',
+  `${CAC_CONFIG_DIR}/.codegraphrc.json`,
+]);
 
 export interface GitSyncEpoch {
   version: 1;
@@ -185,6 +200,20 @@ function isControlFilePath(relPath: string): boolean {
   return CONTROL_BASENAMES.has(base);
 }
 
+function isFingerprintedRootControl(rootDir: string, relPath: string): boolean {
+  const normalized = normalizePath(relPath).replace(/\/+$/, '');
+  if (!FINGERPRINTED_ROOT_CONTROL_PATHS.has(normalized)) return false;
+  try {
+    const st = fs.lstatSync(path.join(rootDir, normalized));
+    // Symlinks/directories fall back conservatively to full scan.
+    return st.isFile();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    // Deleted root control files are hashed as `<missing>` in `computeIgnoreFingerprint`.
+    return code === 'ENOENT' || code === 'ENOTDIR';
+  }
+}
+
 function topSegment(relPath: string): string {
   const normalized = normalizePath(relPath);
   const slash = normalized.indexOf('/');
@@ -196,6 +225,7 @@ function walkUntrackedDir(
   relDir: string,
   ig: Pick<Ignore, 'ignores'>,
   out: string[],
+  budget: { walked: number },
 ): boolean {
   const cleanDir = normalizePath(relDir).replace(/\/+$/, '');
   if (!cleanDir) return true;
@@ -214,13 +244,23 @@ function walkUntrackedDir(
   }
 
   for (const ent of entries) {
-    if (ent.name === '.git' || isControlFilePath(ent.name)) return false;
-    if (ent.isSymbolicLink()) return false;
+    if (ent.name === '.git') return false;
     const childRel = `${cleanDir}/${ent.name}`;
+    if (isControlFilePath(childRel)) {
+      // Allow regular root-fingerprinted files inside `.cac/` (e.g.
+      // `.cac/.codegraphignore`, `.cac/.codegraphrc.json`); any symlink or
+      // nested `.gitignore`/`.gitmodules` still falls back conservatively.
+      if (!ent.isSymbolicLink() && ent.isFile() && FINGERPRINTED_ROOT_CONTROL_PATHS.has(childRel)) {
+        continue;
+      }
+      return false;
+    }
+    if (ent.isSymbolicLink()) return false;
     if (ent.isDirectory()) {
-      if (!walkUntrackedDir(rootDir, childRel, ig, out)) return false;
+      if (!walkUntrackedDir(rootDir, childRel, ig, out, budget)) return false;
     } else if (ent.isFile()) {
-      if (out.length >= MAX_UNTRACKED_WALK_FILES) return false;
+      if (budget.walked >= MAX_UNTRACKED_WALK_FILES) return false;
+      budget.walked++;
       out.push(childRel);
     }
   }
@@ -246,6 +286,7 @@ function collectGitStatusDelta(
   if (raw === null) return null;
 
   const dirtyRawPaths: string[] = [];
+  const untrackedWalkBudget = { walked: 0 };
   let lazyIgnore: Pick<Ignore, 'ignores'> | undefined;
   const entries = raw.split('\0');
   for (const entry of entries) {
@@ -258,11 +299,14 @@ function collectGitStatusDelta(
     const rawPath = normalizePath(entry.slice(3));
     if (!rawPath) continue;
     if (isCodeGraphDataDir(topSegment(rawPath))) continue;
-    if (isControlFilePath(rawPath)) return null;
+    if (isControlFilePath(rawPath)) {
+      if (isFingerprintedRootControl(rootDir, rawPath)) continue;
+      return null;
+    }
 
     if (rawPath.endsWith('/')) {
       lazyIgnore ??= buildIgnore();
-      if (!walkUntrackedDir(rootDir, rawPath, lazyIgnore, dirtyRawPaths)) {
+      if (!walkUntrackedDir(rootDir, rawPath, lazyIgnore, dirtyRawPaths, untrackedWalkBudget)) {
         return null;
       }
       continue;
@@ -313,6 +357,46 @@ export function clearGitSyncEpoch(queries: QueryBuilder): void {
   queries.applyMetadataChanges({ [GIT_SYNC_EPOCH_KEY]: null });
 }
 
+function buildEpochFromDelta(
+  rootDir: string,
+  head: string,
+  ignoreFingerprint: string,
+  delta: StatusDelta,
+  buildIgnore: () => Pick<Ignore, 'ignores'>,
+): GitSyncEpoch {
+  const dirtySet = new Set<string>();
+  if (delta.dirtyRawPaths.length > 0) {
+    const ig = buildIgnore();
+    for (const rawPath of delta.dirtyRawPaths) {
+      if (ig.ignores(rawPath)) continue;
+      let st: fs.Stats | undefined;
+      try {
+        st = fs.lstatSync(path.join(rootDir, rawPath), { throwIfNoEntry: false });
+      } catch {
+        st = undefined;
+      }
+      if (!st) {
+        if (isSourceFile(rawPath)) dirtySet.add(rawPath);
+        continue;
+      }
+      const canon = canonicalFilePath(rootDir, rawPath);
+      if (isSourceFile(canon) || isSourceFile(rawPath)) {
+        dirtySet.add(canon);
+        if (canon !== rawPath && isSourceFile(rawPath)) dirtySet.add(rawPath);
+      }
+    }
+  }
+
+  return {
+    version: 1,
+    extractionVersion: String(EXTRACTION_VERSION),
+    languageScopeKey: getLanguageScopeKey(),
+    head,
+    ignoreFingerprint,
+    dirtyPaths: [...dirtySet].sort(),
+  };
+}
+
 /**
  * Capture a clean pre-scan Git snapshot suitable for persisting once a full
  * index or full sync completes without errors. Returns null if the repo is
@@ -329,36 +413,23 @@ export function captureGitSyncEpoch(
   const ignoreFingerprint = computeIgnoreFingerprint(rootDir, probe.gitDir);
   const delta = collectGitStatusDelta(rootDir, buildIgnore);
   if (!delta) return null;
+  return buildEpochFromDelta(rootDir, probe.head, ignoreFingerprint, delta, buildIgnore);
+}
 
-  const dirtySet = new Set<string>();
-  if (delta.dirtyRawPaths.length > 0) {
-    const ig = buildIgnore();
-    for (const rawPath of delta.dirtyRawPaths) {
-      if (ig.ignores(rawPath)) continue;
-      const canon = canonicalFilePath(rootDir, rawPath);
-      if (isSourceFile(canon) || isSourceFile(rawPath)) {
-        dirtySet.add(canon);
-        if (canon !== rawPath && isSourceFile(rawPath)) dirtySet.add(rawPath);
-      }
-    }
-  }
-
-  return {
-    version: 1,
-    extractionVersion: String(EXTRACTION_VERSION),
-    languageScopeKey: getLanguageScopeKey(),
-    head: probe.head,
-    ignoreFingerprint,
-    dirtyPaths: [...dirtySet].sort(),
-  };
+export interface GitSyncPlanningResult {
+  plan: GitFastSyncPlan | null;
+  /** Pre-scan epoch captured from the SAME `git status` when fast-sync falls back. */
+  fallbackEpoch?: GitSyncEpoch;
 }
 
 /**
- * Attempt to narrow a full sync down to only Git-changed paths using the
- * persisted `sync:git-epoch-v1` baseline. Returns `null` on any uncertainty so
- * callers fall back cleanly to full-tree reconciliation.
+ * Single-pass Git fast-sync planner. Executes `git rev-parse` and
+ * `git status --porcelain` at most ONCE: if fast-sync succeeds, returns `plan`;
+ * if it must fall back (missing/stale epoch, changed ignore fingerprint, large
+ * HEAD diff, etc.), returns a reusable `fallbackEpoch` built from the same
+ * status snapshot so callers never run a second `git status`.
  */
-export function tryPlanGitFastSync(
+export function planGitSyncWithEpoch(
   rootDir: string,
   queries: QueryBuilder,
   tracked: readonly FileRecord[],
@@ -366,27 +437,34 @@ export function tryPlanGitFastSync(
   hasNegation: boolean,
   buildIgnore: () => Pick<Ignore, 'ignores'>,
   diagnostics?: ScanDiagnostics,
-): GitFastSyncPlan | null {
-  if (!isGitFastSyncEnabled(tracked.length)) return null;
-
-  const epoch = readGitSyncEpoch(queries);
-  if (!epoch) return null;
-  if (
-    epoch.extractionVersion !== String(EXTRACTION_VERSION) ||
-    epoch.languageScopeKey !== getLanguageScopeKey()
-  ) {
-    return null;
-  }
+  allowFastPlan = true,
+): GitSyncPlanningResult {
+  if (!isGitFastSyncEnabled(tracked.length)) return { plan: null };
 
   const timing = { commands: 0, ms: 0 };
   const probe = probeGitRepo(rootDir, hasNegation, timing);
-  if (!probe) return null;
+  if (!probe) return { plan: null };
 
   const ignoreFingerprint = computeIgnoreFingerprint(rootDir, probe.gitDir);
-  if (ignoreFingerprint !== epoch.ignoreFingerprint) return null;
-
   const delta = collectGitStatusDelta(rootDir, buildIgnore, timing);
-  if (!delta) return null;
+  if (!delta) return { plan: null };
+
+  const makeFallback = (): GitSyncPlanningResult => ({
+    plan: null,
+    fallbackEpoch: buildEpochFromDelta(rootDir, probe.head, ignoreFingerprint, delta, buildIgnore),
+  });
+
+  if (!allowFastPlan) return makeFallback();
+
+  const epoch = readGitSyncEpoch(queries);
+  if (
+    !epoch ||
+    epoch.extractionVersion !== String(EXTRACTION_VERSION) ||
+    epoch.languageScopeKey !== getLanguageScopeKey() ||
+    ignoreFingerprint !== epoch.ignoreFingerprint
+  ) {
+    return makeFallback();
+  }
 
   const candidateRawPaths = new Set<string>(epoch.dirtyPaths);
   for (const p of delta.dirtyRawPaths) candidateRawPaths.add(p);
@@ -398,12 +476,12 @@ export function tryPlanGitFastSync(
       20_000,
       timing,
     );
-    if (diffOut === null) return null;
+    if (diffOut === null) return makeFallback();
     let diffCount = 0;
     for (const rawPath of diffOut.split('\0')) {
       if (!rawPath) continue;
-      if (isControlFilePath(rawPath)) return null;
-      if (++diffCount > MAX_DIFF_PATHS) return null;
+      if (isControlFilePath(rawPath)) return makeFallback();
+      if (++diffCount > MAX_DIFF_PATHS) return makeFallback();
       candidateRawPaths.add(normalizePath(rawPath));
     }
   }
@@ -432,11 +510,13 @@ export function tryPlanGitFastSync(
       if (!normalized || isCodeGraphDataDir(topSegment(normalized))) continue;
       const fullPath = path.join(rootDir, normalized);
       let exists = false;
-      let isSymlink = false;
       try {
-        const st = fs.lstatSync(fullPath);
-        isSymlink = st.isSymbolicLink();
-        exists = isSymlink ? fs.existsSync(fullPath) && fs.statSync(fullPath).isFile() : st.isFile();
+        const st = fs.lstatSync(fullPath, { throwIfNoEntry: false });
+        if (st) {
+          exists = st.isSymbolicLink()
+            ? fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()
+            : st.isFile();
+        }
       } catch {
         exists = false;
       }
@@ -444,6 +524,16 @@ export function tryPlanGitFastSync(
       if (!exists) {
         if (trackedSet.has(normalized) || timeoutSkips.has(normalized) || isSourceFile(normalized)) {
           scope.add(normalized);
+        }
+        // Retain currently-deleted source files in `nextEpoch.dirtyPaths` so a
+        // subsequent `git checkout -- <file>` (which disappears from `git status`)
+        // is still re-checked and re-indexed.
+        if (
+          (rawDirtyLookup.has(rawPath) || rawDirtyLookup.has(normalized)) &&
+          isSourceFile(normalized) &&
+          !ig.ignores(normalized)
+        ) {
+          currentDirtySet.add(normalized);
         }
         continue;
       }
@@ -460,7 +550,9 @@ export function tryPlanGitFastSync(
       if (isSourceFile(canon)) {
         scope.add(canon);
         existingSet.add(canon);
-        if (rawDirtyLookup.has(rawPath)) currentDirtySet.add(canon);
+        if (rawDirtyLookup.has(rawPath) || rawDirtyLookup.has(normalized)) {
+          currentDirtySet.add(canon);
+        }
         if (canon !== normalized && trackedSet.has(normalized)) {
           scope.add(normalized);
         }
@@ -488,10 +580,38 @@ export function tryPlanGitFastSync(
   }
 
   return {
-    scope,
-    existingPaths: [...existingSet],
-    nextEpoch,
-    gitCommands: timing.commands,
-    gitCommandMs: timing.ms,
+    plan: {
+      scope,
+      existingPaths: [...existingSet],
+      nextEpoch,
+      gitCommands: timing.commands,
+      gitCommandMs: timing.ms,
+    },
   };
+}
+
+/**
+ * Attempt to narrow a full sync down to only Git-changed paths using the
+ * persisted `sync:git-epoch-v1` baseline. Returns `null` on any uncertainty so
+ * callers fall back cleanly to full-tree reconciliation.
+ */
+export function tryPlanGitFastSync(
+  rootDir: string,
+  queries: QueryBuilder,
+  tracked: readonly FileRecord[],
+  timeoutSkips: ReadonlyMap<string, TimeoutSkipRecord>,
+  hasNegation: boolean,
+  buildIgnore: () => Pick<Ignore, 'ignores'>,
+  diagnostics?: ScanDiagnostics,
+): GitFastSyncPlan | null {
+  return planGitSyncWithEpoch(
+    rootDir,
+    queries,
+    tracked,
+    timeoutSkips,
+    hasNegation,
+    buildIgnore,
+    diagnostics,
+    true,
+  ).plan;
 }

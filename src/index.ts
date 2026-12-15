@@ -1692,6 +1692,22 @@ export class CodeGraph {
       const reusable = options.displayOnlyProgress || (!options.onProgress && !options.onScanFallback);
       const finalizeStarted = options.verbose ? performance.now() : 0;
       if (!scoped && reusable && changes.changedFiles === 0 && !changes.hasStatChanges && !changes.needsRecovery && this.canFinishWithoutWriting()) {
+        // When an unchanged full sync missed `git-fast` (e.g. legacy DB or prior
+        // epoch miss) and captured a clean `nextGitEpoch`, persist that single
+        // metadata key under the writer lease so the next sync hits `git-fast`
+        // instead of staying trapped in full-scan read-only mode forever.
+        const seedEpoch = !inventory.gitFastPath ? inventory.nextGitEpoch : undefined;
+        if (seedEpoch) {
+          return async writer => {
+            const result = finishUnchangedSyncInventory(inventory, tracked.length, options.onProgress, options.onScanFallback);
+            result.coverageVerified = true; // canFinishWithoutWriting requires proven coverage.
+            saveGitSyncEpoch(writer.queries, seedEpoch);
+            options.signal?.throwIfAborted();
+            if (options.verbose) console.log(`[sync] tail-detail mode=epoch-seed prepareAndWalMs=0ms finalizeMs=${Math.round(performance.now() - finalizeStarted)}ms`);
+            result.durationMs = Math.round(performance.now() - startedAt);
+            return result;
+          };
+        }
         const result = finishUnchangedSyncInventory(inventory, tracked.length, options.onProgress, options.onScanFallback);
         result.coverageVerified = true; // canFinishWithoutWriting requires proven coverage.
         options.signal?.throwIfAborted();

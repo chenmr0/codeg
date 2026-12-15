@@ -18,7 +18,9 @@ import {
   loadTimeoutSkipMap,
   recordTimeoutSkip,
 } from '../src/extraction/timeout-skip';
+import { buildDefaultIgnore } from '../src/extraction';
 import {
+  clearGitSyncEpoch,
   GIT_SYNC_EPOCH_KEY,
   readGitSyncEpoch,
 } from '../src/extraction/git-fast-sync';
@@ -710,5 +712,203 @@ describe('R1 + R4 + R6: git-fast inventory reuse, type_alias point lookup, and s
       cg.close();
       await cg.whenIdle();
     }
+  });
+});
+
+describe('git-fast & .codegraphignore regression fixes', () => {
+  it('Fix 1: keeps git-fast with >5000 deleted tracked files plus a small untracked dir, and catches git checkout restore', async () => {
+    vi.stubEnv('CODEGRAPH_GIT_FAST_SYNC', '1');
+    const dir = makeTempDir('cg-many-del-untracked-');
+    git(dir, 'init', '-q');
+    git(dir, 'config', 'user.email', 'test@example.com');
+    git(dir, 'config', 'user.name', 'Test');
+
+    // Commit 5,020 tiny non-source files plus 2 C files so indexAll stays fast
+    const bulkDir = path.join(dir, 'aa_deleted');
+    fs.mkdirSync(bulkDir, { recursive: true });
+    for (let i = 0; i < 5020; i++) {
+      fs.writeFileSync(path.join(bulkDir, `f_${String(i).padStart(4, '0')}.txt`), 'x');
+    }
+    fs.writeFileSync(path.join(dir, 'a.c'), 'int alpha_fn(void) { return 1; }\n');
+    fs.writeFileSync(path.join(dir, 'b.c'), 'int beta_fn(void) { return 2; }\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'init bulk');
+
+    // Delete all 5,020 tracked .txt files (' D') and create a 1-file untracked dir
+    // sorting AFTER 'aa_deleted/*' in `git status --porcelain`.
+    fs.rmSync(bulkDir, { recursive: true, force: true });
+    fs.mkdirSync(path.join(dir, 'zz_5g'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'zz_5g', 'one.c'), 'int fiveg_fn(void) { return 5; }\n');
+
+    const cg = CodeGraph.initSync(dir);
+    try {
+      await cg.indexAll();
+
+      // 1. Clean unchanged sync MUST hit git-fast (not fall back to scan=git)
+      const logs: string[] = [];
+      const spy = vi.spyOn(console, 'log').mockImplementation((...args) => logs.push(args.join(' ')));
+      const s0 = await cg.sync({ displayOnlyProgress: true, verbose: true });
+      expect(s0).toMatchObject({ filesAdded: 0, filesModified: 0, filesRemoved: 0 });
+      expect(logs.some((l) => l.includes('scan-detail mode=git-fast'))).toBe(true);
+      expect(cg.getNodesByName('fiveg_fn').length).toBeGreaterThan(0);
+
+      // 2. Delete tracked b.c (' D'), sync via git-fast -> removed; then restore via
+      // `git checkout -- b.c` (disappears from git status) -> MUST be re-added via git-fast!
+      logs.length = 0;
+      fs.unlinkSync(path.join(dir, 'b.c'));
+      const sDel = await cg.sync({ displayOnlyProgress: true, verbose: true });
+      expect(sDel.filesRemoved).toBe(1);
+      expect(logs.some((l) => l.includes('scan-detail mode=git-fast'))).toBe(true);
+      expect(cg.getNodesByName('beta_fn').length).toBe(0);
+
+      logs.length = 0;
+      git(dir, 'checkout', '--', 'b.c');
+      const sRestore = await cg.sync({ displayOnlyProgress: true, verbose: true });
+      expect(sRestore.filesAdded).toBe(1);
+      expect(logs.some((l) => l.includes('scan-detail mode=git-fast'))).toBe(true);
+      expect(cg.getNodesByName('beta_fn').length).toBeGreaterThan(0);
+      spy.mockRestore();
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  }, 30_000);
+
+  it('Fix 2: keeps git-fast with untracked/dirty root control files while falling back on nested .gitignore', async () => {
+    vi.stubEnv('CODEGRAPH_GIT_FAST_SYNC', '1');
+    const dir = makeTempDir('cg-untracked-ctrl-');
+    git(dir, 'init', '-q');
+    git(dir, 'config', 'user.email', 'test@example.com');
+    git(dir, 'config', 'user.name', 'Test');
+    fs.mkdirSync(path.join(dir, 'tools'), { recursive: true });
+    fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.gitignore'), '*.log\n');
+    fs.writeFileSync(path.join(dir, 'a.c'), 'int alpha(void) { return 1; }\n');
+    fs.writeFileSync(path.join(dir, 'tools', 't.c'), 'int tool_fn(void) { return 2; }\n');
+    fs.writeFileSync(path.join(dir, 'sub', 's.c'), 'int sub_fn(void) { return 3; }\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'init');
+
+    const cg = CodeGraph.initSync(dir);
+    try {
+      await cg.indexAll();
+
+      // Add untracked .codegraphignore + dirty .gitignore + untracked .cac/.codegraphrc.json
+      fs.writeFileSync(path.join(dir, '.codegraphignore'), 'tools/\n');
+      fs.writeFileSync(path.join(dir, '.gitignore'), '*.log\n*.tmp\n');
+      fs.mkdirSync(path.join(dir, '.cac'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, '.cac', '.codegraphrc.json'),
+        JSON.stringify({ sync: { adaptive: { enabled: true } } }),
+      );
+
+      const logs: string[] = [];
+      const spy = vi.spyOn(console, 'log').mockImplementation((...args) => logs.push(args.join(' ')));
+
+      // Transition sync falls back once (ignoreFingerprint changed) and removes tools/t.c
+      const s1 = await cg.sync({ displayOnlyProgress: true, verbose: true });
+      expect(s1.filesRemoved).toBe(1);
+      expect(logs.some((l) => l.includes('scan-detail mode=git '))).toBe(true);
+      expect(cg.getNodesByName('tool_fn').length).toBe(0);
+
+      // Next unchanged sync MUST hit git-fast despite ?? .codegraphignore, M .gitignore, ?? .cac/
+      logs.length = 0;
+      const s2 = await cg.sync({ displayOnlyProgress: true, verbose: true });
+      expect(s2).toMatchObject({ filesAdded: 0, filesModified: 0, filesRemoved: 0 });
+      expect(logs.some((l) => l.includes('scan-detail mode=git-fast'))).toBe(true);
+
+      // Editing a.c ALSO hits git-fast
+      logs.length = 0;
+      fs.writeFileSync(path.join(dir, 'a.c'), 'int alpha(void) { return 42; }\n');
+      const s3 = await cg.sync({ displayOnlyProgress: true, verbose: true });
+      expect(s3.filesModified).toBe(1);
+      expect(logs.some((l) => l.includes('scan-detail mode=git-fast'))).toBe(true);
+
+      // Nested sub/.gitignore is NOT root-fingerprinted -> must still fall back conservatively
+      logs.length = 0;
+      fs.writeFileSync(path.join(dir, 'sub', '.gitignore'), 'ignored_nested.c\n');
+      await cg.sync({ displayOnlyProgress: true, verbose: true });
+      expect(logs.some((l) => l.includes('scan-detail mode=git '))).toBe(true);
+      spy.mockRestore();
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  });
+
+  it('Fix 3: auto-seeds missing sync:git-epoch-v1 on an unchanged portable sync so the next sync uses git-fast', async () => {
+    vi.stubEnv('CODEGRAPH_GIT_FAST_SYNC', '1');
+    const dir = makeTempDir('cg-epoch-seed-');
+    git(dir, 'init', '-q');
+    git(dir, 'config', 'user.email', 'test@example.com');
+    git(dir, 'config', 'user.name', 'Test');
+    fs.writeFileSync(path.join(dir, 'a.c'), 'int alpha(void) { return 1; }\n');
+    git(dir, 'add', '-A');
+    git(dir, 'commit', '-q', '-m', 'init');
+
+    let cg = CodeGraph.initSync(dir);
+    await cg.indexAll();
+    await cg.resolveReferences();
+    // Run one sync first so read-only prerequisites (macro evidence + completion proof) are clean
+    await cg.sync({ displayOnlyProgress: true });
+    cg.close();
+    await cg.whenIdle();
+
+    // Simulate a legacy DB missing sync:git-epoch-v1
+    const raw = openRawForTest(dir);
+    clearGitSyncEpoch(getQueries(raw));
+    expect(readGitSyncEpoch(getQueries(raw))).toBeNull();
+    raw.close();
+    await raw.whenIdle();
+
+    cg = CodeGraph.openSync(dir);
+    try {
+      const logs: string[] = [];
+      const spy = vi.spyOn(console, 'log').mockImplementation((...args) => logs.push(args.join(' ')));
+
+      // 1st unchanged sync: full scan + seeds epoch in place (no re-init required)
+      const s1 = await cg.sync({ displayOnlyProgress: true, verbose: true });
+      expect(s1).toMatchObject({ filesAdded: 0, filesModified: 0, filesRemoved: 0 });
+      expect(logs.some((l) => l.includes('scan-detail mode=git '))).toBe(true);
+      expect(logs.some((l) => l.includes('tail-detail mode=epoch-seed'))).toBe(true);
+
+      // 2nd unchanged sync: immediately hits git-fast + pure read-only!
+      logs.length = 0;
+      const s2 = await cg.sync({ displayOnlyProgress: true, verbose: true });
+      expect(s2).toMatchObject({ filesAdded: 0, filesModified: 0, filesRemoved: 0 });
+      expect(logs.some((l) => l.includes('scan-detail mode=git-fast'))).toBe(true);
+      expect(logs.some((l) => l.includes('tail-detail mode=read-only'))).toBe(true);
+      spy.mockRestore();
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  });
+
+  it('Fix 4: non-whitelist anchored negation in .codegraphignore does not wipe sibling directories', () => {
+    const dir = makeTempDir('cg-neg-non-whitelist-');
+    fs.writeFileSync(path.join(dir, '.gitignore'), 'build/\n*.gen.cc\n');
+
+    // A: Non-whitelist multi-level negation under non-ignored /src/
+    fs.writeFileSync(path.join(dir, '.codegraphignore'), '!/src/objit/probe.gen.cc\n');
+    const igA = buildDefaultIgnore(dir);
+    expect(igA.ignores('src/observer/main.cc')).toBe(false);
+    expect(igA.ignores('src/objit/other.cc')).toBe(false);
+    expect(igA.ignores('src/objit/probe.gen.cc')).toBe(false);
+    expect(igA.ignores('src/objit/other.gen.cc')).toBe(true);
+
+    // B: Re-including a nested subtree inside gitignored build/ keeps build siblings ignored & /src/ intact
+    fs.writeFileSync(path.join(dir, '.codegraphignore'), '!/build/gen/api/\n');
+    const igB = buildDefaultIgnore(dir);
+    expect(igB.ignores('src/observer/main.cc')).toBe(false);
+    expect(igB.ignores('build/junk/a.cc')).toBe(true);
+    expect(igB.ignores('build/gen/other.cc')).toBe(true);
+    expect(igB.ignores('build/gen/api/keep.cc')).toBe(false);
+
+    // C: Classic whitelist mode (/* + !/src/objit/) still works identically
+    fs.writeFileSync(path.join(dir, '.codegraphignore'), '/*\n!/src/objit/\n');
+    const igC = buildDefaultIgnore(dir);
+    expect(igC.ignores('src/observer/main.cc')).toBe(true);
+    expect(igC.ignores('src/objit/other.cc')).toBe(false);
   });
 });
