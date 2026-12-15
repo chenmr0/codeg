@@ -7,6 +7,7 @@
 import { SqliteDatabase, SqliteStatement } from './sqlite-adapter';
 import picomatch from 'picomatch';
 import { createHash, randomUUID } from 'crypto';
+import { gzipSync, gunzipSync } from 'zlib';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
@@ -43,6 +44,11 @@ import {
 } from '../search/symbol-match';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { detectGeneratedFile } from '../upstream-explore/extraction/generated-detection';
+import {
+  isCppOverloadGroupEligible,
+  isFunctionLikeMacro,
+  type CppOverloadEligibilityNode,
+} from '../resolution/cpp-overload';
 import { splitIdentifierSegments } from '../upstream-explore/search/identifier-segments';
 
 /**
@@ -3434,6 +3440,105 @@ WHERE e.kind = 'imports'
     return out;
   }
 
+  /** Indexed point-lookup counterpart of `getCppFunctionMacroNames()` for incremental sync. */
+  hasCppFunctionMacroNameExact(name: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM nodes
+         WHERE name = ? AND language IN ('c', 'cpp')
+           AND (kind = 'macro' OR (kind = 'constant' AND signature LIKE '%define%'))
+         LIMIT 1`
+      )
+      .get(name);
+    return row !== undefined;
+  }
+
+  /** Indexed point-lookup counterpart of `getCppClassQualifiedNames()` for incremental sync. */
+  hasCppClassQualifiedNameExact(qualifiedName: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM nodes
+         WHERE qualified_name = ? AND language IN ('c', 'cpp')
+           AND kind IN ('class', 'struct', 'union')
+         LIMIT 1`
+      )
+      .get(qualifiedName);
+    return row !== undefined;
+  }
+
+  /** Indexed point-lookup counterpart of `getCppNamespaceQualifiedNames()` for incremental sync. */
+  hasCppNamespaceQualifiedNameExact(qualifiedName: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM nodes
+         WHERE qualified_name = ? AND language IN ('c', 'cpp')
+           AND kind = 'namespace'
+         LIMIT 1`
+      )
+      .get(qualifiedName);
+    return row !== undefined;
+  }
+
+  /** Indexed point-lookup counterpart of `getCppPureHeaderNamespaces().names` for incremental sync. */
+  isCppPureNamespaceNameExact(name: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT (
+           EXISTS(
+             SELECT 1 FROM nodes
+             WHERE name = ? AND language IN ('c', 'cpp') AND kind = 'namespace'
+           )
+           AND NOT EXISTS(
+             SELECT 1 FROM nodes
+             WHERE name = ? AND language IN ('c', 'cpp')
+               AND kind IN ('class', 'struct', 'union', 'enum', 'interface', 'module', 'type_alias')
+           )
+         ) AS ok`
+      )
+      .get(name, name) as { ok: number } | undefined;
+    return row?.ok === 1;
+  }
+
+  /** Indexed point-lookup counterpart of `getCppPureHeaderNamespaces().headerQualifiedNames` for incremental sync. */
+  isCppHeaderNamespaceQualifiedExact(qualifiedName: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM nodes
+         WHERE qualified_name = ? AND language IN ('c', 'cpp')
+           AND kind = 'namespace'
+           AND lower(file_path) NOT LIKE '%.cpp'
+           AND lower(file_path) NOT LIKE '%.cc'
+           AND lower(file_path) NOT LIKE '%.cxx'
+           AND lower(file_path) NOT LIKE '%.c'
+           AND lower(file_path) NOT LIKE '%.c++'
+           AND lower(file_path) NOT LIKE '%.cu'
+           AND lower(file_path) NOT LIKE '%.metal'
+         LIMIT 1`
+      )
+      .get(qualifiedName);
+    return row !== undefined;
+  }
+
+  /** Indexed point-lookup counterpart of `getCppPureMacroNames()` for incremental sync. */
+  isCppPureMacroNameExact(name: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT (
+           (
+             EXISTS(SELECT 1 FROM nodes WHERE name = ? AND kind = 'macro' AND language IN ('c', 'cpp'))
+             OR EXISTS(SELECT 1 FROM nodes WHERE name = ? AND kind = 'constant' AND language IN ('c', 'cpp') AND signature LIKE '%define%')
+           )
+           AND NOT EXISTS(
+             SELECT 1 FROM nodes
+             WHERE name = ? AND language IN ('c', 'cpp', 'objc')
+               AND kind IN ('function', 'method', 'class', 'struct', 'union', 'type_alias')
+           )
+         ) AS ok`
+      )
+      .get(name, name, name) as { ok: number } | undefined;
+    return row?.ok === 1;
+  }
+
   /**
    * Distinct `qualified_name` values of C/C++ class/struct/union declarations.
    * Lets C++ type-alias and supertype helpers skip namespace scopes (such as
@@ -3791,6 +3896,66 @@ WHERE e.kind = 'imports'
   }
 
   /**
+   * Build the 2-bit macro-kind map for C++ overload guard monotonicity:
+   * - bit 1: object-like macro definition (`!isFunctionLikeMacro`)
+   * - bit 2: function-like macro definition (`isFunctionLikeMacro`)
+   *
+   * `hasPossibleMacroExpansion` blocks a token iff it has bit 1 (anywhere) or
+   * any bit when followed by `(`. Adding bits can never unblock a `failed` ref;
+   * only removing a previously set bit can make a `failed` ref resolvable.
+   */
+  private buildCppMacroKindMap(
+    macros: ReadonlyArray<{ name: string; signature: string | null }>,
+  ): Map<string, number> {
+    const kinds = new Map<string, number>();
+    for (const m of macros) {
+      const bit = isFunctionLikeMacro(m.signature ?? '', m.name) ? 2 : 1;
+      kinds.set(m.name, (kinds.get(m.name) ?? 0) | bit);
+    }
+    return kinds;
+  }
+
+  private encodeCppMacroKinds(kinds: Map<string, number>): string {
+    const payload = JSON.stringify([...kinds.entries()]);
+    return `g1:${gzipSync(Buffer.from(payload, 'utf8'), { level: 1 }).toString('base64')}`;
+  }
+
+  private decodeCppMacroKinds(raw: string | null): Map<string, number> | null {
+    if (!raw || !raw.startsWith('g1:')) return null;
+    try {
+      const json = gunzipSync(Buffer.from(raw.slice(3), 'base64')).toString('utf8');
+      const parsed = JSON.parse(json) as unknown;
+      if (!Array.isArray(parsed)) return null;
+      const map = new Map<string, number>();
+      for (const entry of parsed) {
+        if (
+          !Array.isArray(entry) ||
+          entry.length !== 2 ||
+          typeof entry[0] !== 'string' ||
+          typeof entry[1] !== 'number'
+        ) {
+          return null;
+        }
+        map.set(entry[0], entry[1]);
+      }
+      return map;
+    } catch {
+      return null;
+    }
+  }
+
+  private hasAnyCppMacroKindRemoved(
+    prevKinds: Map<string, number>,
+    currKinds: Map<string, number>,
+  ): boolean {
+    for (const [name, prevMask] of prevKinds) {
+      const currMask = currKinds.get(name) ?? 0;
+      if ((prevMask & ~currMask) !== 0) return true;
+    }
+    return false;
+  }
+
+  /**
    * The C++ macro-overload guard consults macro names/signatures across the
    * graph, including headers which have no edge to a resolved call. Requeue
    * its calls when that evidence changes, even outside a scoped sync's paths.
@@ -3801,6 +3966,8 @@ WHERE e.kind = 'imports'
   async invalidateCppMacroCalls(options: { baselineOnly?: boolean } = {}): Promise<string[]> {
     const key = 'resolution:cpp-macro-evidence-v1';
     const cleanKey = 'resolution:cpp-macro-evidence-clean-v1';
+    const kindsKey = 'resolution:cpp-macro-kinds-v1';
+    const SMALL_MACRO_KIND_PERSIST_LIMIT = 20_000;
     const previous = this.getMetadata(key);
     if (previous !== null && this.getMetadata(cleanKey) === previous) return [];
 
@@ -3811,11 +3978,14 @@ WHERE e.kind = 'imports'
     const token = `checking:${randomUUID()}`;
     this.setMetadata(cleanKey, token);
     const macros = this.db.prepare(`SELECT DISTINCT name,signature FROM nodes
-      WHERE kind='macro' ORDER BY name,signature`).all();
+      WHERE kind='macro' ORDER BY name,signature`).all() as Array<{ name: string; signature: string | null }>;
     const fingerprint = createHash('sha256').update(JSON.stringify(macros)).digest('hex');
     const publishClean = (): void => {
       this.db.prepare(`UPDATE project_metadata SET value=?, updated_at=? WHERE key=? AND value=?`)
         .run(fingerprint, Date.now(), cleanKey, token);
+    };
+    const clearKinds = (): void => {
+      this.db.prepare('DELETE FROM project_metadata WHERE key = ?').run(kindsKey);
     };
     if (previous === fingerprint) {
       publishClean();
@@ -3826,19 +3996,24 @@ WHERE e.kind = 'imports'
       // database has no previously resolved `calls` edges to invalidate, and
       // scanning `edges` before `idx_edges_kind` is built would full-scan all
       // parse-time `contains` edges for zero matches.
+      const encodedKinds = macros.length <= SMALL_MACRO_KIND_PERSIST_LIMIT
+        ? this.encodeCppMacroKinds(this.buildCppMacroKindMap(macros))
+        : null;
       this.db.transaction(() => {
         this.setMetadata(key, fingerprint);
+        if (encodedKinds !== null) this.setMetadata(kindsKey, encodedKinds);
+        else clearKinds();
         publishClean();
       })();
       return [];
     }
 
     // Match refineCppOverload's exact scope: multiple C++ callables at one anchor
-    // containing NO non-static methods (refineCppOverload unconditionally returns
-    // null for any group with a non-static method, independent of macros).
-    // Pre-filtering to functions + static methods avoids grouping 450K+ non-static
-    // C++ methods on large repos; the second lookup excludes mixed static/non-static
-    // anchors for exact equivalence.
+    // containing NO non-static methods, where every member passes `callable(node)`
+    // and at least one member has syntactically eligible scalar/callback parameters.
+    // Groups failing this necessary condition unconditionally return `null` from
+    // `refineCppOverload` regardless of active macros, so invalidating them or
+    // re-queueing their `status='failed'` refs can never change any resolution result.
     const candidateGroups = this.db.prepare(`
       SELECT qualified_name, file_path, start_line, start_column, name
       FROM nodes
@@ -3853,36 +4028,55 @@ WHERE e.kind = 'imports'
       name: string;
     }>;
 
-    const hasNonStatic = this.db.prepare(`
-      SELECT 1 FROM nodes
-      WHERE language='cpp' AND kind='method' AND COALESCE(is_static,0)=0
-        AND qualified_name=? AND file_path=? AND start_line=? AND start_column=?
-      LIMIT 1
-    `);
-    const eligibleGroups = candidateGroups.filter(
-      (g) => !hasNonStatic.get(g.qualified_name, g.file_path, g.start_line, g.start_column),
-    );
-
-    if (eligibleGroups.length === 0) {
-      this.db.transaction(() => {
-        this.setMetadata(key, fingerprint);
-        publishClean();
-      })();
-      return [];
-    }
-
-    const findTargetIds = this.db.prepare(`
-      SELECT id FROM nodes
+    const findGroupNodes = this.db.prepare(`
+      SELECT id, name, qualified_name, signature, is_declaration, type_parameters, kind, is_static
+      FROM nodes
       WHERE language='cpp' AND kind IN ('function','method')
         AND qualified_name=? AND file_path=? AND start_line=? AND start_column=?
     `);
     const targetIds: string[] = [];
     const groupNames = new Set<string>();
-    for (const g of eligibleGroups) {
+    for (const g of candidateGroups) {
+      const rawNodes = findGroupNodes.all(
+        g.qualified_name,
+        g.file_path,
+        g.start_line,
+        g.start_column,
+      ) as Array<{
+        id: string;
+        name: string;
+        qualified_name: string;
+        signature: string | null;
+        is_declaration: number | null;
+        type_parameters: string | null;
+        kind: string;
+        is_static: number | null;
+      }>;
+      const eligibilityNodes: CppOverloadEligibilityNode[] = rawNodes.map((r) => ({
+        name: r.name,
+        qualifiedName: r.qualified_name,
+        signature: r.signature ?? undefined,
+        isDeclaration: Boolean(r.is_declaration),
+        typeParameters: r.type_parameters ? safeJsonParse<string[] | undefined>(r.type_parameters, undefined) : undefined,
+        kind: r.kind as NodeKind,
+        isStatic: Boolean(r.is_static),
+      }));
+      if (!isCppOverloadGroupEligible(eligibilityNodes)) continue;
       groupNames.add(g.name);
-      for (const r of findTargetIds.all(g.qualified_name, g.file_path, g.start_line, g.start_column) as Array<{ id: string }>) {
-        targetIds.push(r.id);
-      }
+      for (const r of rawNodes) targetIds.push(r.id);
+    }
+
+    if (targetIds.length === 0) {
+      const encodedKinds = macros.length <= SMALL_MACRO_KIND_PERSIST_LIMIT
+        ? this.encodeCppMacroKinds(this.buildCppMacroKindMap(macros))
+        : null;
+      this.db.transaction(() => {
+        this.setMetadata(key, fingerprint);
+        if (encodedKinds !== null) this.setMetadata(kindsKey, encodedKinds);
+        else clearKinds();
+        publishClean();
+      })();
+      return [];
     }
 
     const insert = this.db.prepare(`INSERT INTO unresolved_refs
@@ -3894,7 +4088,8 @@ WHERE e.kind = 'imports'
     const files = new Set<string>();
 
     // Drive incoming `calls` edges via idx_edges_target_kind instead of scanning
-    // every `calls` edge in the database.
+    // every `calls` edge in the database. Always invalidate incoming edges for
+    // eligible groups because macro additions or body edits can retract them.
     for (let offset = 0; offset < targetIds.length; offset += SQLITE_PARAM_CHUNK_SIZE) {
       const chunk = targetIds.slice(offset, offset + SQLITE_PARAM_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(',');
@@ -3925,24 +4120,36 @@ WHERE e.kind = 'imports'
       }
     }
 
+    // Re-queueing `status='failed'` refs is only useful when a macro lost its
+    // object-like or function-like kind bit (monotone additions cannot unblock
+    // `hasPossibleMacroExpansion`). Fall back conservatively when no prior kind
+    // snapshot exists (e.g. upgraded DB or first eligible group on a huge repo).
+    const prevKinds = this.decodeCppMacroKinds(this.getMetadata(kindsKey));
+    const currKinds = this.buildCppMacroKindMap(macros);
+    const shouldRequeueFailed = prevKinds === null || this.hasAnyCppMacroKindRemoved(prevKinds, currKinds);
+    const encodedKinds = this.encodeCppMacroKinds(currKinds);
+
     const eligibleNames = [...groupNames];
     this.db.transaction(() => {
-      for (let offset = 0; offset < eligibleNames.length; offset += SQLITE_PARAM_CHUNK_SIZE) {
-        const chunk = eligibleNames.slice(offset, offset + SQLITE_PARAM_CHUNK_SIZE);
-        const placeholders = chunk.map(() => '?').join(',');
-        const rows = this.db.prepare(`
-          SELECT DISTINCT file_path FROM unresolved_refs
-          WHERE status='failed' AND name_tail IN (${placeholders})
-            AND language='cpp' AND reference_kind='calls'
-        `).all(...chunk) as Array<{ file_path: string }>;
-        for (const row of rows) files.add(row.file_path);
-        this.db.prepare(`
-          UPDATE unresolved_refs SET status='pending', name_tail=''
-          WHERE status='failed' AND name_tail IN (${placeholders})
-            AND language='cpp' AND reference_kind='calls'
-        `).run(...chunk);
+      if (shouldRequeueFailed) {
+        for (let offset = 0; offset < eligibleNames.length; offset += SQLITE_PARAM_CHUNK_SIZE) {
+          const chunk = eligibleNames.slice(offset, offset + SQLITE_PARAM_CHUNK_SIZE);
+          const placeholders = chunk.map(() => '?').join(',');
+          const rows = this.db.prepare(`
+            SELECT DISTINCT file_path FROM unresolved_refs
+            WHERE status='failed' AND name_tail IN (${placeholders})
+              AND language='cpp' AND reference_kind='calls'
+          `).all(...chunk) as Array<{ file_path: string }>;
+          for (const row of rows) files.add(row.file_path);
+          this.db.prepare(`
+            UPDATE unresolved_refs SET status='pending', name_tail=''
+            WHERE status='failed' AND name_tail IN (${placeholders})
+              AND language='cpp' AND reference_kind='calls'
+          `).run(...chunk);
+        }
       }
       this.setMetadata(key, fingerprint);
+      this.setMetadata(kindsKey, encodedKinds);
       publishClean();
     })();
     return [...files];
@@ -4386,6 +4593,108 @@ WHERE e.kind = 'imports'
   }
 
   /**
+   * Covering-index point lookup for direct file->file `#include` targets of one
+   * C/C++ file (`idx_edges_identity(source, kind, target, ...)`), avoiding
+   * loading all 1M+ `imports` edges during small incremental syncs.
+   */
+  getCppDirectIncludeTargetsForFile(filePath: string): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT target
+         FROM edges
+         WHERE source = ? AND kind = 'imports'`
+      )
+      .all(`file:${filePath}`) as Array<{ target: string }>;
+    const out: string[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const target = rows[i]!.target;
+      if (target.startsWith('file:')) {
+        out.push(target.slice(5));
+      }
+    }
+    return out;
+  }
+
+  /** Pending C/C++ `#include` rows for a single file (uses `idx_unresolved_file_path`). */
+  getCppPendingIncludesForFile(filePath: string): Array<{
+    id: string;
+    name: string;
+    filePath: string;
+    language: Language;
+    startLine: number;
+    startColumn: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, reference_name, file_path, language, line, col
+         FROM unresolved_refs
+         WHERE file_path = ? AND status = 'pending' AND reference_kind = 'imports'
+           AND language IN ('c', 'cpp')`
+      )
+      .all(filePath) as Array<{
+        id: number;
+        reference_name: string;
+        file_path: string;
+        language: Language;
+        line: number;
+        col: number;
+      }>;
+    return rows.map((r) => ({
+      id: `pending-import:${r.id}`,
+      name: r.reference_name,
+      filePath: r.file_path,
+      language: r.language,
+      startLine: r.line,
+      startColumn: r.col,
+    }));
+  }
+
+  /** Whether any legacy/opt-out C/C++ `import` pseudo-nodes exist in `nodes`. */
+  hasAnyCppImportNodes(): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM nodes
+         WHERE kind = 'import' AND language IN ('c', 'cpp')
+         LIMIT 1`
+      )
+      .get();
+    return row !== undefined;
+  }
+
+  /** Legacy C/C++ `import` pseudo-nodes in a single file (`idx_nodes_file_path`). */
+  getCppImportNodesForFile(filePath: string): Array<{
+    id: string;
+    name: string;
+    filePath: string;
+    language: Language;
+    startLine: number;
+    startColumn: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, name, file_path, language, start_line, start_column
+         FROM nodes
+         WHERE file_path = ? AND kind = 'import' AND language IN ('c', 'cpp')`
+      )
+      .all(filePath) as Array<{
+        id: string;
+        name: string;
+        file_path: string;
+        language: Language;
+        start_line: number;
+        start_column: number;
+      }>;
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      filePath: r.file_path,
+      language: r.language,
+      startLine: r.start_line,
+      startColumn: r.start_column,
+    }));
+  }
+
+  /**
    * Failed C++ references (`calls` / `instantiates` / `function_ref`) in `files`,
    * read chunked through `idx_unresolved_file_path` so non-template files are skipped.
    */
@@ -4616,6 +4925,47 @@ WHERE e.kind = 'imports'
       added = this.insertPersistentNameSegments(names);
     })();
     return added;
+  }
+
+  /**
+   * Collect distinct vocabulary-eligible symbol names currently indexed for one
+   * file (called right before deleting the file during small incremental syncs).
+   */
+  getVocabNamesForFile(filePath: string): string[] {
+    if (!this.hasPersistentNameSegmentVocab()) return [];
+    const rows = this.db
+      .prepare("SELECT DISTINCT name FROM nodes WHERE file_path = ? AND kind NOT IN ('file', 'import')")
+      .all(filePath) as Array<{ name: string }>;
+    return rows.map((row) => row.name).filter((name) => name.length > 0);
+  }
+
+  /**
+   * Incrementally remove `(segment, name)` entries from `main.name_segment_vocab`
+   * for candidate symbol names that no longer appear in any remaining node.
+   * Preserves exact equivalence with `rebuildNameSegmentVocab()` for small file
+   * deletions without scanning the full `nodes` table.
+   */
+  pruneOrphanNameSegments(candidateNames: readonly string[]): number {
+    if (!this.hasPersistentNameSegmentVocab() || candidateNames.length === 0) return 0;
+    const uniqueNames = [...new Set(candidateNames)].filter((n) => n.length > 0);
+    if (uniqueNames.length === 0) return 0;
+
+    const existsStmt = this.db.prepare(
+      "SELECT 1 FROM nodes WHERE name = ? AND kind NOT IN ('file', 'import') LIMIT 1"
+    );
+    const deleteStmt = this.db.prepare(
+      'DELETE FROM main.name_segment_vocab WHERE segment = ? AND name = ?'
+    );
+    let removed = 0;
+    this.db.transaction(() => {
+      for (const name of uniqueNames) {
+        if (existsStmt.get(name) !== undefined) continue;
+        for (const seg of splitIdentifierSegments(name)) {
+          removed += Number(deleteStmt.run(seg, name).changes);
+        }
+      }
+    })();
+    return removed;
   }
 
   hasNullGeneratedFiles(): boolean {

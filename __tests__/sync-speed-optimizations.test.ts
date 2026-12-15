@@ -30,6 +30,7 @@ import {
   macroCacheFilePath,
   tryLoadIncrementalMacroCache,
 } from '../src/extraction/macro-cache';
+import { isCppOverloadGroupEligible } from '../src/resolution/cpp-overload';
 
 const tempDirs: string[] = [];
 
@@ -312,6 +313,271 @@ describe('P2: persistent incremental macroScan cache', () => {
       expect(res3.filesModified).toBe(1);
       expect(logs.some(l => l.includes('macro-detail mode=cache'))).toBe(false);
       spy.mockRestore();
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  });
+});
+
+describe('Tail-1: sync-mode C++ point lookups & on-demand include BFS', () => {
+  it('matches full-table C++ queries 1:1 and avoids all 6 full-table scans on a 1-file sync', async () => {
+    const dir = makeTempDir('cg-tail1-');
+    fs.writeFileSync(
+      path.join(dir, 'leaf.h'),
+      [
+        '#pragma once',
+        '#define PURE_VAL 42',
+        '#define FN_MACRO(x) ((x) + 1)',
+        'namespace alpha {',
+        '  class Widget { public: int ping(); };',
+        '  int leaf_helper(int v);',
+        '}',
+        'namespace shared_name { int s_fn(); }',
+        'class shared_name_cls {};',
+      ].join('\n') + '\n',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'mid.h'),
+      '#pragma once\n#include "leaf.h"\nnamespace alpha { int mid_helper(int v); }\n',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'app.cc'),
+      [
+        '#include "mid.h"',
+        'using namespace alpha;',
+        'int app_entry() {',
+        '  Widget w;',
+        '  return leaf_helper(PURE_VAL) + mid_helper(FN_MACRO(1)) + w.ping();',
+        '}',
+      ].join('\n') + '\n',
+    );
+
+    const facade = CodeGraph.initSync(dir);
+    facade.close();
+    await facade.whenIdle();
+    const cg = openRawForTest(dir);
+    try {
+      await cg.indexAll();
+      const q = getQueries(cg);
+
+      // 1. Exact parity between new indexed point lookups and full-table loaders.
+      const fullFnMacros = q.getCppFunctionMacroNames();
+      const fullPureMacros = q.getCppPureMacroNames();
+      const fullClasses = q.getCppClassQualifiedNames();
+      const fullNamespaces = q.getCppNamespaceQualifiedNames();
+      const fullPureHeaderNs = q.getCppPureHeaderNamespaces();
+
+      for (const name of ['FN_MACRO', 'PURE_VAL', 'leaf_helper', 'NO_SUCH']) {
+        expect(q.hasCppFunctionMacroNameExact(name)).toBe(fullFnMacros.has(name));
+        expect(q.isCppPureMacroNameExact(name)).toBe(fullPureMacros.has(name));
+      }
+      for (const qn of ['alpha::Widget', 'shared_name_cls', 'alpha', 'NO_SUCH']) {
+        expect(q.hasCppClassQualifiedNameExact(qn)).toBe(fullClasses.has(qn));
+        expect(q.hasCppNamespaceQualifiedNameExact(qn)).toBe(fullNamespaces.has(qn));
+        expect(q.isCppHeaderNamespaceQualifiedExact(qn)).toBe(fullPureHeaderNs.headerQualifiedNames.has(qn));
+      }
+      for (const ns of ['alpha', 'shared_name', 'Widget', 'NO_SUCH']) {
+        expect(q.isCppPureNamespaceNameExact(ns)).toBe(fullPureHeaderNs.names.has(ns));
+      }
+
+      // 2. Edit app.cc and spy on all 6 full-table C++ loaders during sync.
+      const spies = [
+        vi.spyOn(q, 'getCppIncludeEdges'),
+        vi.spyOn(q, 'getCppClassQualifiedNames'),
+        vi.spyOn(q, 'getCppNamespaceQualifiedNames'),
+        vi.spyOn(q, 'getCppPureHeaderNamespaces'),
+        vi.spyOn(q, 'getCppPureMacroNames'),
+        vi.spyOn(q, 'getCppFunctionMacroNames'),
+      ];
+      fs.writeFileSync(
+        path.join(dir, 'app.cc'),
+        [
+          '#include "mid.h"',
+          'using namespace alpha;',
+          'int app_entry() {',
+          '  Widget w;',
+          '  // minor comment edit',
+          '  return leaf_helper(PURE_VAL) + mid_helper(FN_MACRO(2)) + w.ping();',
+          '}',
+        ].join('\n') + '\n',
+      );
+      const syncRes = await cg.sync({ adaptive: false });
+      expect(syncRes.filesModified).toBe(1);
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+        spy.mockRestore();
+      }
+
+      // 3. Transitive include resolution (app.cc -> mid.h -> leaf.h) still resolves calls.
+      const appNode = cg.getNodesByName('app_entry')[0];
+      expect(appNode).toBeDefined();
+      const callees = cg.getCallees(appNode!.id).map((e) => e.node.name);
+      expect(callees).toContain('leaf_helper');
+      expect(callees).toContain('mid_helper');
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  });
+});
+
+describe('Tail-2: C++ overload eligibility filter & 2-bit macro-kind monotonicity', () => {
+  it('filters ineligible overload groups and gates failed-ref re-queueing on macro kind removal', async () => {
+    const dir = makeTempDir('cg-tail2-');
+    fs.writeFileSync(path.join(dir, 'dummy.cc'), 'int dummy() { return 0; }\n');
+
+    const facade = CodeGraph.initSync(dir);
+    facade.close();
+    await facade.whenIdle();
+    const cg = openRawForTest(dir);
+    try {
+      await cg.indexAll();
+      const q = getQueries(cg);
+      const db = (cg as unknown as { db: { getDb: () => { prepare: (s: string) => any } } }).db.getDb();
+
+      // Unit checks on isCppOverloadGroupEligible
+      expect(
+        isCppOverloadGroupEligible([
+          { name: 'Get', qualifiedName: 'Foo::Get', signature: 'static Foo* Get()', kind: 'method', isStatic: true },
+          { name: 'Get', qualifiedName: 'Foo::Get', signature: 'static Foo* Get(int)', kind: 'method', isStatic: true },
+        ]),
+      ).toBe(false);
+      expect(
+        isCppOverloadGroupEligible([
+          { name: 'Log', qualifiedName: 'Log', signature: 'void Log(const std::string& msg)', kind: 'function' },
+          { name: 'Log', qualifiedName: 'Log', signature: 'void Log(const char* msg)', kind: 'function' },
+        ]),
+      ).toBe(false);
+      expect(
+        isCppOverloadGroupEligible([
+          { name: 'run', qualifiedName: 'run', signature: 'int run(int)', kind: 'function' },
+          { name: 'run', qualifiedName: 'run', signature: 'int run(double)', kind: 'function' },
+        ]),
+      ).toBe(true);
+      expect(
+        isCppOverloadGroupEligible([
+          { name: 'cb', qualifiedName: 'cb', signature: 'int cb(int (*p)(int))', kind: 'function' },
+          { name: 'cb', qualifiedName: 'cb', signature: 'int cb(int (C::*p)(int))', kind: 'function' },
+        ]),
+      ).toBe(true);
+
+      // Seed:
+      // 1) Ineligible macro-generated static Get() group returning Foo*
+      // 2) Eligible scalar run(int) / run(double) group
+      // 3) Existing blocking macro BLOCK_VAL + failed refs to both Get and run
+      const baseNode = {
+        filePath: 'api.h',
+        startLine: 1,
+        endLine: 1,
+        startColumn: 0,
+        endColumn: 20,
+        language: 'cpp' as const,
+        updatedAt: Date.now(),
+      };
+      q.insertNodes([
+        { ...baseNode, id: 'macro_block', kind: 'macro', name: 'BLOCK_VAL', qualifiedName: 'BLOCK_VAL', signature: '#define BLOCK_VAL 1' },
+        { ...baseNode, id: 'get_1', kind: 'method', name: 'Get', qualifiedName: 'Foo::Get', signature: 'static Foo* Get()', isStatic: true, startLine: 5, endLine: 5 },
+        { ...baseNode, id: 'get_2', kind: 'method', name: 'Get', qualifiedName: 'Foo::Get', signature: 'static Foo* Get(int)', isStatic: true, startLine: 5, endLine: 5 },
+        { ...baseNode, id: 'run_1', kind: 'function', name: 'run', qualifiedName: 'run', signature: 'int run(int)', startLine: 10, endLine: 10 },
+        { ...baseNode, id: 'run_2', kind: 'function', name: 'run', qualifiedName: 'run', signature: 'int run(double)', startLine: 10, endLine: 10 },
+        { ...baseNode, id: 'caller_fn', kind: 'function', name: 'caller', qualifiedName: 'caller', filePath: 'caller.cc', startLine: 1, endLine: 5 },
+      ]);
+      // Establish baseline (persists both evidence hash & 2-bit macro-kind snapshot)
+      await q.invalidateCppMacroCalls({ baselineOnly: true });
+
+      db.prepare(
+        `INSERT INTO unresolved_refs (from_node_id, reference_name, reference_kind, line, col, file_path, language, status, name_tail)
+         VALUES ('caller_fn', 'Get', 'calls', 2, 2, 'caller.cc', 'cpp', 'failed', 'Get'),
+                ('caller_fn', 'run', 'calls', 3, 2, 'caller.cc', 'cpp', 'failed', 'run')`,
+      ).run();
+
+      // Monotone macro addition: adds a new macro without removing any existing macro kind bit.
+      // Neither `Get` (ineligible) nor `run` (no macro bit removed) should flip from failed -> pending.
+      q.insertNode({
+        ...baseNode,
+        id: 'macro_added',
+        kind: 'macro',
+        name: 'UNRELATED_FLAG',
+        qualifiedName: 'UNRELATED_FLAG',
+        signature: '#define UNRELATED_FLAG 99',
+        startLine: 2,
+        endLine: 2,
+      });
+      const filesOnAdd = await q.invalidateCppMacroCalls();
+      expect(filesOnAdd).toEqual([]);
+      const statusesAfterAdd = db
+        .prepare(`SELECT reference_name, status FROM unresolved_refs WHERE from_node_id='caller_fn' ORDER BY reference_name`)
+        .all() as Array<{ reference_name: string; status: string }>;
+      expect(statusesAfterAdd).toEqual([
+        { reference_name: 'Get', status: 'failed' },
+        { reference_name: 'run', status: 'failed' },
+      ]);
+
+      // Macro removal: delete BLOCK_VAL -> bit 1 removed -> eligible `run` flips to pending,
+      // while ineligible `Get` STILL stays failed!
+      db.prepare(`DELETE FROM nodes WHERE id='macro_block'`).run();
+      const filesOnRemove = await q.invalidateCppMacroCalls();
+      expect(filesOnRemove).toEqual(['caller.cc']);
+      const statusesAfterRemove = db
+        .prepare(`SELECT reference_name, status FROM unresolved_refs WHERE from_node_id='caller_fn' ORDER BY reference_name`)
+        .all() as Array<{ reference_name: string; status: string }>;
+      expect(statusesAfterRemove).toEqual([
+        { reference_name: 'Get', status: 'failed' },
+        { reference_name: 'run', status: 'pending' },
+      ]);
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  });
+});
+
+describe('Tail-3: incremental name_segment_vocab pruning on small deletions', () => {
+  it('prunes orphan segments without full rebuild while preserving shared symbol names', async () => {
+    const dir = makeTempDir('cg-tail3-');
+    fs.writeFileSync(
+      path.join(dir, 'keep.cc'),
+      'int SharedKeepWidget() { return 1; }\nint SurvivorOnlyThing() { return 2; }\n',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'drop.cc'),
+      'int SharedKeepWidget() { return 3; }\nint UniqueDeletedWidget() { return 4; }\n',
+    );
+
+    const facade = CodeGraph.initSync(dir);
+    facade.close();
+    await facade.whenIdle();
+    const cg = openRawForTest(dir);
+    try {
+      await cg.indexAll();
+      const q = getQueries(cg);
+      const db = (cg as unknown as { db: { getDb: () => { prepare: (s: string) => any } } }).db.getDb();
+
+      const hasVocabName = (name: string): boolean =>
+        db.prepare('SELECT 1 FROM main.name_segment_vocab WHERE name = ? LIMIT 1').get(name) !== undefined;
+      expect(hasVocabName('UniqueDeletedWidget')).toBe(true);
+      expect(hasVocabName('SharedKeepWidget')).toBe(true);
+
+      // Simulate a large repo (>= 20,000 nodes) so small deletions take the incremental vocab path.
+      const hasAtLeastSpy = vi.spyOn(q, 'hasAtLeastNodes').mockReturnValue(true);
+      const fullRebuildSpy = vi.spyOn(q, 'rebuildNameSegmentVocab');
+      const pruneSpy = vi.spyOn(q, 'pruneOrphanNameSegments');
+
+      fs.unlinkSync(path.join(dir, 'drop.cc'));
+      const res = await cg.sync({ adaptive: false });
+      expect(res.filesRemoved).toBe(1);
+      expect(fullRebuildSpy).not.toHaveBeenCalled();
+      expect(pruneSpy).toHaveBeenCalledTimes(1);
+
+      // UniqueDeletedWidget must be gone from vocab; SharedKeepWidget and SurvivorOnlyThing must remain.
+      expect(hasVocabName('UniqueDeletedWidget')).toBe(false);
+      expect(hasVocabName('SharedKeepWidget')).toBe(true);
+      expect(hasVocabName('SurvivorOnlyThing')).toBe(true);
+
+      hasAtLeastSpy.mockRestore();
+      fullRebuildSpy.mockRestore();
+      pruneSpy.mockRestore();
     } finally {
       cg.close();
       await cg.whenIdle();

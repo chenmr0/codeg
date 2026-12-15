@@ -507,19 +507,35 @@ function lookupUnqualified(
   context: ResolutionContext,
   visible?: Visible,
 ): Declared {
-  if ((!visible || !visible.hasSees) && context.getCppPureHeaderNamespaces) {
-    const pureNs = context.getCppPureHeaderNamespaces();
-    if (pureNs.names.has(name)) {
-      for (const scope of scopes) {
-        const qualified = scope ? `${scope}::${name}` : name;
-        if (pureNs.headerQualifiedNames.has(qualified)) return 'other';
+  if (!visible || !visible.hasSees) {
+    if (context.isCppPureNamespaceName && context.isCppHeaderNamespaceQualified) {
+      if (context.isCppPureNamespaceName(name)) {
+        for (const scope of scopes) {
+          const qualified = scope ? `${scope}::${name}` : name;
+          if (context.isCppHeaderNamespaceQualified(qualified)) return 'other';
+        }
+        if (
+          !scopes.some((s) =>
+            context.hasCppNamespaceQualifiedName?.(s ? `${s}::${name}` : name),
+          )
+        ) {
+          return undefined;
+        }
       }
-      if (
-        !scopes.some((s) =>
-          context.hasCppNamespaceQualifiedName?.(s ? `${s}::${name}` : name),
-        )
-      ) {
-        return undefined;
+    } else if (context.getCppPureHeaderNamespaces) {
+      const pureNs = context.getCppPureHeaderNamespaces();
+      if (pureNs.names.has(name)) {
+        for (const scope of scopes) {
+          const qualified = scope ? `${scope}::${name}` : name;
+          if (pureNs.headerQualifiedNames.has(qualified)) return 'other';
+        }
+        if (
+          !scopes.some((s) =>
+            context.hasCppNamespaceQualifiedName?.(s ? `${s}::${name}` : name),
+          )
+        ) {
+          return undefined;
+        }
       }
     }
   }

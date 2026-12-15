@@ -246,6 +246,10 @@ export interface SyncResult {
   resurrectedReferenceSourceFiles?: string[];
   /** @internal Pre-scan Git epoch snapshot to persist once sync succeeds cleanly. */
   nextGitEpoch?: GitSyncEpoch;
+  /** @internal Distinct vocabulary-eligible symbol names collected before small file deletions. */
+  removedSymbolNames?: string[];
+  /** @internal True when file deletions exceeded the incremental vocab pruning cap. */
+  removedSymbolNamesTruncated?: boolean;
 }
 
 /**
@@ -3403,6 +3407,27 @@ export class ExtractionOrchestrator {
       phaseStarted = performance.now();
     }
 
+    const REMOVED_VOCAB_FILE_LIMIT = 200;
+    const REMOVED_VOCAB_NAME_LIMIT = 20_000;
+    const removedSymbolNames = new Set<string>();
+    let removedSymbolNamesTruncated = knownRemovalTotal > REMOVED_VOCAB_FILE_LIMIT;
+    const recordRemovedVocabNames = (filePath: string, pendingCount = 0): void => {
+      if (removedSymbolNamesTruncated) return;
+      if (filesRemoved + pendingCount >= REMOVED_VOCAB_FILE_LIMIT) {
+        removedSymbolNames.clear();
+        removedSymbolNamesTruncated = true;
+        return;
+      }
+      for (const name of this.queries.getVocabNamesForFile(filePath)) {
+        removedSymbolNames.add(name);
+        if (removedSymbolNames.size > REMOVED_VOCAB_NAME_LIMIT) {
+          removedSymbolNames.clear();
+          removedSymbolNamesTruncated = true;
+          return;
+        }
+      }
+    };
+
     // Keep deletion lifecycle in one place. Scan omissions are removed first;
     // Git-listed disk deletions are discovered by the just-in-time stat below.
     // All removals still finish before queued extraction and resolution start.
@@ -3427,6 +3452,7 @@ export class ExtractionOrchestrator {
         // later symbol-driven retry.
         if (removal) removal.measure('proofMs', () => this.syncRetryState?.beforeDelete(tracked.path));
         else this.syncRetryState?.beforeDelete(tracked.path);
+        recordRemovedVocabNames(tracked.path);
         let sourceFiles: string[];
         const useWorker = replaceFileStore && (removal
           ? removal.measure('probeMs', () => this.queries.hasManyIncomingEdges(tracked.path))
@@ -3521,6 +3547,7 @@ export class ExtractionOrchestrator {
               }
               this.invalidateMacroContext(tracked.path);
               this.syncRetryState?.beforeDelete(tracked.path);
+              recordRemovedVocabNames(tracked.path, completed);
               // Do not skip callers queued for a later deletion: an interruption
               // can leave their graph alive, and their source can reappear.
               for (const file of this.removeStoredFile(tracked.path)) sourceFiles.add(file);
@@ -4202,6 +4229,11 @@ export class ExtractionOrchestrator {
           ? [...resurrectedReferenceSourceFiles]
           : undefined,
       nextGitEpoch,
+      removedSymbolNames:
+        filesRemoved > 0 && !removedSymbolNamesTruncated
+          ? [...removedSymbolNames]
+          : undefined,
+      removedSymbolNamesTruncated: removedSymbolNamesTruncated || undefined,
     };
   }
 

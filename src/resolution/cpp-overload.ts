@@ -68,7 +68,9 @@ function suffix(ts: string[]): {qualifiers:string; noexcept:boolean} | null {
   return {qualifiers:qualifiers.sort().join(' '),noexcept};
 }
 
-function callable(node: Node): Callable | null {
+function callable(
+  node: Pick<Node, 'name' | 'signature' | 'isDeclaration' | 'typeParameters'>,
+): Callable | null {
   if(!node.signature || node.typeParameters?.length) return null;
   const ts=tokens(node.signature);
   // A declaration terminator is not part of its function type. Remove only
@@ -154,10 +156,84 @@ function sourceAt(ref: UnresolvedRef, context: ResolutionContext): {args:string[
   return null;
 }
 
+export type CppOverloadEligibilityNode = Pick<
+  Node,
+  'name' | 'qualifiedName' | 'signature' | 'isDeclaration' | 'typeParameters' | 'kind' | 'isStatic'
+>;
+
+function isNominalOwnerSyntax(raw: string[], scope: Pick<Node, 'name' | 'qualifiedName'>): boolean {
+  const absolute = raw[0] === '::';
+  const ts = absolute ? raw.slice(1) : raw;
+  if (!ts.length || ts.length % 2 !== 1 || !ts.every((t, i) => (i % 2 ? t === '::' : identifier(t)))) return false;
+  if (!absolute && scope.qualifiedName !== scope.name) return false;
+  return true;
+}
+
+function isParameterSyntacticallyEligible(raw: string[], node: Pick<Node, 'name' | 'qualifiedName'>): boolean {
+  let ts = raw;
+  for (let i = 0; i < ts.length; i++) {
+    if (['(', '[', '{', '<'].includes(ts[i]!)) {
+      const end = closeAt(ts, i);
+      if (end < 0) return false;
+      i = end;
+    } else if (ts[i] === '=') {
+      ts = ts.slice(0, i);
+      break;
+    }
+  }
+  if (scalar(ts, true) !== null) return true;
+  const open = ts.indexOf('(');
+  const end = open < 0 ? -1 : closeAt(ts, open);
+  if (open < 0 || end < 0 || ts[end + 1] !== '(') return false;
+  const result = scalar(ts.slice(0, open), false);
+  const pointer = ts.slice(open + 1, end);
+  const star = pointer.indexOf('*');
+  if (!result || star < 0) return false;
+  let hasOwner = false;
+  if (star > 0) {
+    if (pointer[star - 1] !== '::') return false;
+    if (!isNominalOwnerSyntax(pointer.slice(0, star - 1), node)) return false;
+    hasOwner = true;
+  }
+  const after = pointer.slice(star + 1).filter((t) => !CV.has(t));
+  if (after.length > 1 || (after.length === 1 && !identifier(after[0]!))) return false;
+  const close = closeAt(ts, end + 1);
+  if (close < 0) return false;
+  const nested = parameters(ts.slice(end + 2, close));
+  const tail = suffix(ts.slice(close + 1));
+  if (!nested || !tail || (!hasOwner && tail.qualifiers)) return false;
+  return nested.every((p) => scalar(p, true) !== null);
+}
+
+/**
+ * Sound, context-free necessary condition for `refineCppOverload` to EVER
+ * return a resolved edge for an overload anchor group.
+ *
+ * Mirrors `refineCppOverload` exactly:
+ * - Requires >= 2 functions/static methods and zero non-static methods.
+ * - Every member must pass `callable(node)` (otherwise `viable` receives
+ *   `ranks: null` and `refineCppOverload` unconditionally returns `null`).
+ * - At least one member must have all parameters syntactically accepted by
+ *   `parameter()` (builtin scalar or callback pointer).
+ */
+export function isCppOverloadGroupEligible(group: readonly CppOverloadEligibilityNode[]): boolean {
+  if (group.length < 2) return false;
+  if (group.some((n) => n.kind === 'method' && !n.isStatic)) return false;
+  let hasWinnerCandidate = false;
+  for (const node of group) {
+    const fn = callable(node);
+    if (!fn) return false;
+    if (!hasWinnerCandidate && fn.parameters.every((p) => isParameterSyntacticallyEligible(p, node))) {
+      hasWinnerCandidate = true;
+    }
+  }
+  return hasWinnerCandidate;
+}
+
 /** Read only the header of a source-spelled macro. Line splices disappear
  * before tokenization. The opening parenthesis must immediately follow the
  * name. An intervening comment counts as whitespace. */
-function isFunctionLikeMacro(signature: string, name: string): boolean {
+export function isFunctionLikeMacro(signature: string, name: string): boolean {
   let offset = 0;
   const next = (): string => {
     while (signature[offset] === '\\') {

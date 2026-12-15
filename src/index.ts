@@ -2239,22 +2239,35 @@ export class CodeGraph {
           }
         }
         // Refresh persistent name_segment_vocab so read-only Explore never needs
-        // a cold-start TEMP scan. Small edits append only changed files; deletions,
-        // large batches, or an unpopulated v10 table trigger a full rebuild.
+        // a cold-start TEMP scan. Small edits/deletions update vocab incrementally;
+        // large batches, scope/reextract changes, or an unpopulated table rebuild.
         if (
           result.complete !== false &&
           (hasSuccessfulChangedFiles || result.filesRemoved > 0 || scopeChanged || reextract || this.queries.isNameSegmentVocabEmpty())
         ) {
           const changed = result.changedFilePaths ?? [];
+          const canIncrementalRemove =
+            result.filesRemoved === 0 ||
+            (result.filesRemoved <= 200 &&
+              !result.removedSymbolNamesTruncated &&
+              result.removedSymbolNames !== undefined);
           const shouldFullRebuild =
-            result.filesRemoved > 0 ||
+            !canIncrementalRemove ||
             scopeChanged ||
             reextract ||
             this.queries.isNameSegmentVocabEmpty() ||
             changed.length > 200 ||
             !this.queries.hasAtLeastNodes(20_000);
-          if (shouldFullRebuild) this.queries.rebuildNameSegmentVocab();
-          else if (changed.length > 0) this.queries.insertNameSegmentsForFiles(changed);
+          if (shouldFullRebuild) {
+            this.queries.rebuildNameSegmentVocab();
+          } else {
+            if (result.removedSymbolNames && result.removedSymbolNames.length > 0) {
+              this.queries.pruneOrphanNameSegments(result.removedSymbolNames);
+            }
+            if (changed.length > 0) {
+              this.queries.insertNameSegmentsForFiles(changed);
+            }
+          }
           if (this.queries.hasNullGeneratedFiles()) this.queries.backfillGeneratedFlags(this.projectRoot);
         } else {
           // Even if a few unparseable files made sync incomplete, keep

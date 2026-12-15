@@ -26,6 +26,7 @@ const TRANSITIVE_INCLUDED_MIN_CAP = 512;
 const TRANSITIVE_INCLUDED_BUDGET_BYTES = 32 * 1024 * 1024;
 const INCLUDER_CACHE_CAP = 8_192;
 const SAME_STEM_CACHE_CAP = 32_768;
+const ON_DEMAND_PROMOTE_LIMIT = 256;
 /** Sentinel in `specTargets` for ambiguous specs (multiple matching paths) so we skip rescanning `byName`. */
 const AMBIGUOUS_SPEC = '\0ambiguous';
 
@@ -37,6 +38,12 @@ interface Memo {
   specTargets: Map<string, string | null>;
   /** `${language}\0${dir}\0${spec}` -> resolved indexed file path (or null) for relative/ambiguous `#include`s. */
   targets: LRUCache<string, string | null>;
+  /** Per-file on-demand direct includes (small sync mode — avoids loading 1M+ `imports` edges). */
+  onDemandDirect: Map<string, string[]>;
+  /** Per-file on-demand transitive closures (small sync mode). */
+  onDemandTransitive: Map<string, ReadonlySet<string>>;
+  /** Set true once distinct on-demand roots exceed ON_DEMAND_PROMOTE_LIMIT to switch to full bitset graph. */
+  onDemandPromoted: boolean;
   /** Pre-resolved forward adjacency: file -> direct included files. */
   directIncluded: Map<string, string[]> | null;
   /**
@@ -148,6 +155,9 @@ function memoFor(context: ResolutionContext): Memo {
       filesByLowerName: null,
       specTargets: new Map(),
       targets: new LRUCache(TARGET_CACHE_CAP),
+      onDemandDirect: new Map(),
+      onDemandTransitive: new Map(),
+      onDemandPromoted: false,
       directIncluded: null,
       targetsByDirStem: null,
       transitiveIncluded: null,
@@ -404,9 +414,54 @@ function ensureReverseGraph(context: ResolutionContext, memo: Memo): Map<string,
   return directIncluders;
 }
 
+function canUseOnDemandIncludes(context: ResolutionContext, memo: Memo): boolean {
+  return (
+    memo.directIncluded === null &&
+    !memo.onDemandPromoted &&
+    typeof context.getCppDirectIncludeTargetsForFile === 'function' &&
+    context.preferFullCppIncludeGraph?.() !== true
+  );
+}
+
+function directIncludesOnDemand(
+  filePath: string,
+  context: ResolutionContext,
+  memo: Memo,
+): readonly string[] {
+  const cached = memo.onDemandDirect.get(filePath);
+  if (cached !== undefined) return cached;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (target: string | null | undefined): void => {
+    if (!target || target === filePath || seen.has(target)) return;
+    seen.add(target);
+    out.push(target);
+  };
+  for (const target of context.getCppDirectIncludeTargetsForFile!(filePath)) {
+    add(target);
+  }
+  if (context.getCppPendingIncludesForFile) {
+    for (const n of context.getCppPendingIncludesForFile(filePath)) {
+      if (!isCFamily(n.language)) continue;
+      add(includedFile(toInclude(n), context, memo));
+    }
+  }
+  if (context.getCppImportNodesForFile) {
+    for (const n of context.getCppImportNodesForFile(filePath)) {
+      if (!isCFamily(n.language)) continue;
+      add(includedFile(toInclude(n), context, memo));
+    }
+  }
+  memo.onDemandDirect.set(filePath, out);
+  return out;
+}
+
 /** Direct indexed files that `filePath` `#include`s (uses pre-resolved adjacency list). */
 export function cppDirectIncludedFiles(filePath: string, context: ResolutionContext): readonly string[] {
   const memo = memoFor(context);
+  if (canUseOnDemandIncludes(context, memo)) {
+    return directIncludesOnDemand(filePath, context, memo);
+  }
   return ensureIncludeGraph(context, memo).directIncluded.get(filePath) ?? EMPTY_LIST;
 }
 
@@ -419,6 +474,50 @@ export function cppDirectIncludedFiles(filePath: string, context: ResolutionCont
  */
 export function cppTransitiveIncludes(filePath: string, context: ResolutionContext): ReadonlySet<string> {
   const memo = memoFor(context);
+  if (canUseOnDemandIncludes(context, memo)) {
+    const hitOnDemand = memo.onDemandTransitive.get(filePath);
+    if (hitOnDemand !== undefined) return hitOnDemand;
+    if (memo.onDemandTransitive.size < ON_DEMAND_PROMOTE_LIMIT) {
+      const direct = directIncludesOnDemand(filePath, context, memo);
+      if (direct.length === 0) {
+        memo.onDemandTransitive.set(filePath, EMPTY_SET);
+        return EMPTY_SET;
+      }
+      const visited = new Set<string>();
+      const queue: string[] = [];
+      for (let i = 0; i < direct.length; i++) {
+        const next = direct[i]!;
+        if (next !== filePath && !visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+      for (let i = 0; i < queue.length; i++) {
+        const cur = queue[i]!;
+        const cachedClosure = memo.onDemandTransitive.get(cur);
+        if (cachedClosure !== undefined) {
+          for (const h of cachedClosure) {
+            if (h !== filePath) visited.add(h);
+          }
+          continue;
+        }
+        const kids = directIncludesOnDemand(cur, context, memo);
+        for (let j = 0; j < kids.length; j++) {
+          const next = kids[j]!;
+          if (next !== filePath && !visited.has(next)) {
+            visited.add(next);
+            queue.push(next);
+          }
+        }
+      }
+      const result: ReadonlySet<string> = visited.size > 0 ? visited : EMPTY_SET;
+      memo.onDemandTransitive.set(filePath, result);
+      return result;
+    }
+    memo.onDemandPromoted = true;
+    memo.onDemandDirect.clear();
+    memo.onDemandTransitive.clear();
+  }
   const hit = memo.transitiveIncluded?.get(filePath);
   if (hit) return hit;
   const { directIncluded } = ensureIncludeGraph(context, memo);
@@ -484,6 +583,19 @@ export function cppTransitiveIncludes(filePath: string, context: ResolutionConte
 /** Headers in `filePath`'s folder with the same stem that `filePath` includes. */
 export function cppIncludedHeadersBeside(filePath: string, context: ResolutionContext): string[] {
   const memo = memoFor(context);
+  if (canUseOnDemandIncludes(context, memo)) {
+    const includes = cppTransitiveIncludes(filePath, context);
+    if (includes === EMPTY_SET) return [];
+    const dir = dirOf(filePath);
+    const stem = stemOf(fileName(filePath));
+    const found: string[] = [];
+    for (const target of includes) {
+      if (target !== filePath && dirOf(target) === dir && stemOf(fileName(target)) === stem) {
+        found.push(target);
+      }
+    }
+    return found;
+  }
   const { targetsByDirStem } = ensureIncludeGraph(context, memo);
   const candidates = targetsByDirStem.get(`${dirOf(filePath)}\0${stemOf(fileName(filePath))}`);
   if (!candidates || candidates.length === 0) return [];
@@ -581,21 +693,29 @@ export function cppSameStemHeaders(filePath: string, context: ResolutionContext)
   if (hit) return hit;
   const stem = stemOf(fileName(filePath));
   const found: string[] = [];
-  const { directIncluded } = ensureIncludeGraph(context, memo);
-  if (directIncluded.size > 0) {
-    // Fast path: read from the pre-resolved in-memory adjacency list instead of
-    // hitting SQLite `getNodesInFile` and thrashing the worker's `nodeCache` LRU.
-    for (const header of directIncluded.get(filePath) ?? EMPTY_LIST) {
+  if (canUseOnDemandIncludes(context, memo)) {
+    for (const header of directIncludesOnDemand(filePath, context, memo)) {
       if (header !== filePath && stemOf(fileName(header)) === stem) {
         found.push(header);
       }
     }
   } else {
-    for (const include of context.getNodesInFile(filePath)) {
-      if (include.kind !== 'import' || stemOf(fileName(include.name)) !== stem) continue;
-      const header = cppIncludedFile(include, context);
-      if (header && header !== filePath && stemOf(fileName(header)) === stem && !found.includes(header)) {
-        found.push(header);
+    const { directIncluded } = ensureIncludeGraph(context, memo);
+    if (directIncluded.size > 0) {
+      // Fast path: read from the pre-resolved in-memory adjacency list instead of
+      // hitting SQLite `getNodesInFile` and thrashing the worker's `nodeCache` LRU.
+      for (const header of directIncluded.get(filePath) ?? EMPTY_LIST) {
+        if (header !== filePath && stemOf(fileName(header)) === stem) {
+          found.push(header);
+        }
+      }
+    } else {
+      for (const include of context.getNodesInFile(filePath)) {
+        if (include.kind !== 'import' || stemOf(fileName(include.name)) !== stem) continue;
+        const header = cppIncludedFile(include, context);
+        if (header && header !== filePath && stemOf(fileName(header)) === stem && !found.includes(header)) {
+          found.push(header);
+        }
       }
     }
   }

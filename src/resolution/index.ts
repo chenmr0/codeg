@@ -334,6 +334,15 @@ export class ReferenceResolver {
   private cppClassQualifiedNames: Set<string> | null = null; // lazy C/C++ class/struct/union qualifiedNames
   private cppNamespaceQualifiedNames: Set<string> | null = null; // lazy C/C++ namespace qualifiedNames
   private cppPureHeaderNamespaces: { names: Set<string>; headerQualifiedNames: Set<string> } | null = null;
+  // Sync-mode indexed point-lookup memos (avoid full-table scans on small syncs;
+  // auto-promote to the full Sets above once distinct probes reach 2,000).
+  private cppMacroNameMemo = new Map<string, boolean>();
+  private cppPureMacroNameMemo = new Map<string, boolean>();
+  private cppClassQualifiedNameMemo = new Map<string, boolean>();
+  private cppNamespaceQualifiedNameMemo = new Map<string, boolean>();
+  private cppPureNamespaceNameMemo = new Map<string, boolean>();
+  private cppHeaderNamespaceQualifiedMemo = new Map<string, boolean>();
+  private hasAnyCppImportNodesCache: boolean | null = null;
   private fileCache: LRUCache<string, string | null>; // per-file content cache
   private fileExistsMemo = new Map<string, boolean>(); // bounded negative/positive memo for fileExists
   private readonly textCache = new ResolutionTextCache();
@@ -552,6 +561,13 @@ export class ReferenceResolver {
     this.cppClassQualifiedNames = null;
     this.cppNamespaceQualifiedNames = null;
     this.cppPureHeaderNamespaces = null;
+    this.cppMacroNameMemo.clear();
+    this.cppPureMacroNameMemo.clear();
+    this.cppClassQualifiedNameMemo.clear();
+    this.cppNamespaceQualifiedNameMemo.clear();
+    this.cppPureNamespaceNameMemo.clear();
+    this.cppHeaderNamespaceQualifiedMemo.clear();
+    this.hasAnyCppImportNodesCache = null;
     this.fileCache.clear();
     this.fileExistsMemo.clear();
     this.textCache.clear();
@@ -731,22 +747,46 @@ export class ReferenceResolver {
       },
 
       hasCppClassQualifiedName: (qualifiedName: string) => {
-        if (this.cppClassQualifiedNames === null) {
-          this.cppClassQualifiedNames =
-            typeof this.queries.getCppClassQualifiedNames === 'function'
-              ? this.queries.getCppClassQualifiedNames()
-              : new Set();
+        if (this.cppClassQualifiedNames !== null) {
+          return this.cppClassQualifiedNames.has(qualifiedName);
         }
+        if (
+          this.indexedNames !== null &&
+          typeof this.queries.hasCppClassQualifiedNameExact === 'function' &&
+          this.cppClassQualifiedNameMemo.size < 2_000
+        ) {
+          const hit = this.cppClassQualifiedNameMemo.get(qualifiedName);
+          if (hit !== undefined) return hit;
+          const ok = this.queries.hasCppClassQualifiedNameExact(qualifiedName);
+          this.cppClassQualifiedNameMemo.set(qualifiedName, ok);
+          return ok;
+        }
+        this.cppClassQualifiedNames =
+          typeof this.queries.getCppClassQualifiedNames === 'function'
+            ? this.queries.getCppClassQualifiedNames()
+            : new Set();
         return this.cppClassQualifiedNames.has(qualifiedName);
       },
 
       hasCppNamespaceQualifiedName: (qualifiedName: string) => {
-        if (this.cppNamespaceQualifiedNames === null) {
-          this.cppNamespaceQualifiedNames =
-            typeof this.queries.getCppNamespaceQualifiedNames === 'function'
-              ? this.queries.getCppNamespaceQualifiedNames()
-              : new Set();
+        if (this.cppNamespaceQualifiedNames !== null) {
+          return this.cppNamespaceQualifiedNames.has(qualifiedName);
         }
+        if (
+          this.indexedNames !== null &&
+          typeof this.queries.hasCppNamespaceQualifiedNameExact === 'function' &&
+          this.cppNamespaceQualifiedNameMemo.size < 2_000
+        ) {
+          const hit = this.cppNamespaceQualifiedNameMemo.get(qualifiedName);
+          if (hit !== undefined) return hit;
+          const ok = this.queries.hasCppNamespaceQualifiedNameExact(qualifiedName);
+          this.cppNamespaceQualifiedNameMemo.set(qualifiedName, ok);
+          return ok;
+        }
+        this.cppNamespaceQualifiedNames =
+          typeof this.queries.getCppNamespaceQualifiedNames === 'function'
+            ? this.queries.getCppNamespaceQualifiedNames()
+            : new Set();
         return this.cppNamespaceQualifiedNames.has(qualifiedName);
       },
 
@@ -758,6 +798,50 @@ export class ReferenceResolver {
               : { names: new Set(), headerQualifiedNames: new Set() };
         }
         return this.cppPureHeaderNamespaces;
+      },
+
+      isCppPureNamespaceName: (name: string) => {
+        if (this.cppPureHeaderNamespaces !== null) {
+          return this.cppPureHeaderNamespaces.names.has(name);
+        }
+        if (
+          this.indexedNames !== null &&
+          typeof this.queries.isCppPureNamespaceNameExact === 'function' &&
+          this.cppPureNamespaceNameMemo.size < 2_000
+        ) {
+          const hit = this.cppPureNamespaceNameMemo.get(name);
+          if (hit !== undefined) return hit;
+          const ok = this.queries.isCppPureNamespaceNameExact(name);
+          this.cppPureNamespaceNameMemo.set(name, ok);
+          return ok;
+        }
+        this.cppPureHeaderNamespaces =
+          typeof this.queries.getCppPureHeaderNamespaces === 'function'
+            ? this.queries.getCppPureHeaderNamespaces()
+            : { names: new Set(), headerQualifiedNames: new Set() };
+        return this.cppPureHeaderNamespaces.names.has(name);
+      },
+
+      isCppHeaderNamespaceQualified: (qualifiedName: string) => {
+        if (this.cppPureHeaderNamespaces !== null) {
+          return this.cppPureHeaderNamespaces.headerQualifiedNames.has(qualifiedName);
+        }
+        if (
+          this.indexedNames !== null &&
+          typeof this.queries.isCppHeaderNamespaceQualifiedExact === 'function' &&
+          this.cppHeaderNamespaceQualifiedMemo.size < 2_000
+        ) {
+          const hit = this.cppHeaderNamespaceQualifiedMemo.get(qualifiedName);
+          if (hit !== undefined) return hit;
+          const ok = this.queries.isCppHeaderNamespaceQualifiedExact(qualifiedName);
+          this.cppHeaderNamespaceQualifiedMemo.set(qualifiedName, ok);
+          return ok;
+        }
+        this.cppPureHeaderNamespaces =
+          typeof this.queries.getCppPureHeaderNamespaces === 'function'
+            ? this.queries.getCppPureHeaderNamespaces()
+            : { names: new Set(), headerQualifiedNames: new Set() };
+        return this.cppPureHeaderNamespaces.headerQualifiedNames.has(qualifiedName);
       },
 
       getNodesByKind: (kind: Node['kind']) => {
@@ -778,6 +862,29 @@ export class ReferenceResolver {
         typeof this.queries.getCppIncludeEdges === 'function'
           ? this.queries.getCppIncludeEdges()
           : [],
+      preferFullCppIncludeGraph: () => this.indexedNames === null,
+      getCppDirectIncludeTargetsForFile:
+        typeof this.queries.getCppDirectIncludeTargetsForFile === 'function'
+          ? (filePath: string) => this.queries.getCppDirectIncludeTargetsForFile(filePath)
+          : undefined,
+      getCppPendingIncludesForFile:
+        typeof this.queries.getCppPendingIncludesForFile === 'function'
+          ? (filePath: string) => this.queries.getCppPendingIncludesForFile(filePath)
+          : undefined,
+      getCppImportNodesForFile:
+        typeof this.queries.getCppImportNodesForFile === 'function'
+          ? (filePath: string) => {
+              if (this.hasAnyCppImportNodesCache === null) {
+                this.hasAnyCppImportNodesCache =
+                  typeof this.queries.hasAnyCppImportNodes === 'function'
+                    ? this.queries.hasAnyCppImportNodes()
+                    : true;
+              }
+              return this.hasAnyCppImportNodesCache
+                ? this.queries.getCppImportNodesForFile(filePath)
+                : [];
+            }
+          : undefined,
       iterateCppUnresolvedIncludes: () =>
         typeof this.queries.iterateCppUnresolvedIncludes === 'function'
           ? this.queries.iterateCppUnresolvedIncludes()
@@ -1059,12 +1166,24 @@ export class ReferenceResolver {
       },
 
       hasCppFunctionMacroName: (name: string) => {
-        if (this.cppMacroNames === null) {
-          this.cppMacroNames =
-            typeof this.queries.getCppFunctionMacroNames === 'function'
-              ? this.queries.getCppFunctionMacroNames()
-              : new Set();
+        if (this.cppMacroNames !== null) {
+          return this.cppMacroNames.has(name);
         }
+        if (
+          this.indexedNames !== null &&
+          typeof this.queries.hasCppFunctionMacroNameExact === 'function' &&
+          this.cppMacroNameMemo.size < 2_000
+        ) {
+          const hit = this.cppMacroNameMemo.get(name);
+          if (hit !== undefined) return hit;
+          const ok = this.queries.hasCppFunctionMacroNameExact(name);
+          this.cppMacroNameMemo.set(name, ok);
+          return ok;
+        }
+        this.cppMacroNames =
+          typeof this.queries.getCppFunctionMacroNames === 'function'
+            ? this.queries.getCppFunctionMacroNames()
+            : new Set();
         return this.cppMacroNames.has(name);
       },
 
@@ -1309,12 +1428,24 @@ export class ReferenceResolver {
   }
 
   private isPureCppMacroName(name: string): boolean {
-    if (this.cppPureMacroNames === null) {
-      this.cppPureMacroNames =
-        typeof this.queries.getCppPureMacroNames === 'function'
-          ? this.queries.getCppPureMacroNames()
-          : new Set();
+    if (this.cppPureMacroNames !== null) {
+      return this.cppPureMacroNames.has(name);
     }
+    if (
+      this.indexedNames !== null &&
+      typeof this.queries.isCppPureMacroNameExact === 'function' &&
+      this.cppPureMacroNameMemo.size < 2_000
+    ) {
+      const hit = this.cppPureMacroNameMemo.get(name);
+      if (hit !== undefined) return hit;
+      const ok = this.queries.isCppPureMacroNameExact(name);
+      this.cppPureMacroNameMemo.set(name, ok);
+      return ok;
+    }
+    this.cppPureMacroNames =
+      typeof this.queries.getCppPureMacroNames === 'function'
+        ? this.queries.getCppPureMacroNames()
+        : new Set();
     return this.cppPureMacroNames.has(name);
   }
 

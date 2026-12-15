@@ -107,6 +107,10 @@ export interface ResolutionContext {
   hasCppNamespaceQualifiedName?(qualifiedName: string): boolean;
   /** O(1) lookup for pure C/C++ namespace names and header-defined namespace qualifiedNames. */
   getCppPureHeaderNamespaces?(): { names: ReadonlySet<string>; headerQualifiedNames: ReadonlySet<string> };
+  /** Indexed point-lookup counterpart for `getCppPureHeaderNamespaces().names` in incremental sync. */
+  isCppPureNamespaceName?(name: string): boolean;
+  /** Indexed point-lookup counterpart for `getCppPureHeaderNamespaces().headerQualifiedNames` in incremental sync. */
+  isCppHeaderNamespaceQualified?(qualifiedName: string): boolean;
   /** Get all nodes of a kind */
   getNodesByKind(kind: Node['kind']): Node[];
   /** Stream all nodes of a kind without materializing an array */
@@ -131,6 +135,28 @@ export interface ResolutionContext {
   }>;
   /** Already-resolved C/C++ file-to-file `#include` edges. */
   getCppIncludeEdges?(): Array<{ source: string; target: string }>;
+  /** On-demand direct file->file `#include` targets for one file (small sync mode). */
+  getCppDirectIncludeTargetsForFile?(filePath: string): string[];
+  /** When true (full index / large resolve), build the full bitset include graph up front. */
+  preferFullCppIncludeGraph?(): boolean;
+  /** On-demand pending C/C++ `#include` rows for one file (small sync mode). */
+  getCppPendingIncludesForFile?(filePath: string): Array<{
+    id: string;
+    name: string;
+    filePath: string;
+    language: Language;
+    startLine: number;
+    startColumn: number;
+  }>;
+  /** On-demand legacy C/C++ `import` nodes for one file (small sync mode). */
+  getCppImportNodesForFile?(filePath: string): Array<{
+    id: string;
+    name: string;
+    filePath: string;
+    language: Language;
+    startLine: number;
+    startColumn: number;
+  }>;
   /** Pending C/C++ `#include` directives from `unresolved_refs`. */
   iterateCppUnresolvedIncludes?(): IterableIterator<{
     id: string;
