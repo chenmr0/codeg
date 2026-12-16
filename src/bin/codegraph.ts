@@ -69,6 +69,7 @@ import * as fs from 'fs';
 import { getCodeGraphDir, isInitialized } from '../directory';
 import { canonicalFilePath } from '../utils';
 import { removeOfflineLock } from '../cli/offline-unlock';
+import { installCliSignalAbort } from '../cli/signal-abort';
 import { detectWorktreeIndexMismatch, worktreeMismatchWarning } from '../sync/worktree';
 import { createShimmerProgress } from '../ui/shimmer-progress';
 import { getGlyphs } from '../ui/glyphs';
@@ -641,26 +642,59 @@ program
         return;
       }
 
-      const { default: CodeGraph } = await loadCodeGraph();
-      // Keep the first index private until initialization succeeds; publishing
-      // an empty generation first would make disposable fast-init unsafe.
+      const signalAbort = installCliSignalAbort();
       let result: IndexResult | undefined;
-      const progress = options.verbose ? undefined : createShimmerProgress();
-      let cg: import('../index').default;
+      let cg: import('../index').default | undefined;
+      let exitCode = 0;
       try {
-        cg = await CodeGraph.init(projectPath, {
-          index: true,
-          verbose: options.verbose,
-          onProgress: options.verbose ? createVerboseProgress() : progress!.onProgress,
-          onIndexResult: value => { result = value; },
-        });
-      } catch (error) {
-        if (result && !result.success) {
-          printIndexResult(clack, result, projectPath);
-          clack.outro('Index incomplete');
+        const { default: CodeGraph } = await loadCodeGraph();
+        // Keep the first index private until initialization succeeds; publishing
+        // an empty generation first would make disposable fast-init unsafe.
+        const progress = options.verbose ? undefined : createShimmerProgress();
+        try {
+          cg = await CodeGraph.init(projectPath, {
+            index: true,
+            verbose: options.verbose,
+            signal: signalAbort.signal,
+            onProgress: options.verbose ? createVerboseProgress() : progress!.onProgress,
+            onIndexResult: value => { result = value; },
+          });
+        } catch (error) {
+          if (result && !result.success && !signalAbort.receivedSignal) {
+            printIndexResult(clack, result, projectPath);
+            clack.outro('Index incomplete');
+          }
+          throw error;
+        } finally { await progress?.stop(); }
+
+        if (signalAbort.receivedSignal) {
+          clack.log.warn(`Cancelled (${signalAbort.receivedSignal}); lock released`);
+          exitCode = signalAbort.exitCode ?? 130;
         }
-        throw error;
-      } finally { await progress?.stop(); }
+      } catch (err) {
+        if (signalAbort.receivedSignal) {
+          clack.log.warn(`Cancelled (${signalAbort.receivedSignal}); lock released`);
+          exitCode = signalAbort.exitCode ?? 130;
+        } else {
+          clack.log.error(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+          exitCode = 1;
+        }
+      } finally {
+        if (cg) {
+          try {
+            cg.destroy();
+            await cg.whenIdle();
+          } catch (closeErr) {
+            if (exitCode === 0) {
+              clack.log.error(`Failed: ${closeErr instanceof Error ? closeErr.message : String(closeErr)}`);
+              exitCode = 1;
+            }
+          }
+        }
+        signalAbort.dispose();
+      }
+      if (exitCode !== 0) process.exit(exitCode);
+
       clack.log.success(`Initialized in ${projectPath}`);
       if (result) printIndexResult(clack, result, projectPath);
 
@@ -672,7 +706,6 @@ program
       clack.outro(
         result?.complete === false ? 'Initialized with incomplete graph coverage' : 'Done'
       );
-      cg.destroy();
     } catch (err) {
       clack.log.error(`Failed: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
@@ -752,52 +785,92 @@ program
         process.exit(1);
       }
 
-      const { default: CodeGraph } = await loadCodeGraph();
-      const cg = await CodeGraph.open(projectPath);
+      const signalAbort = installCliSignalAbort({ quiet: options.quiet });
+      let exitCode = 0;
+      let cg: import('../index').default | undefined;
+      try {
+        const { default: CodeGraph } = await loadCodeGraph();
+        cg = await CodeGraph.open(projectPath);
 
-      if (options.quiet) {
-        // Quiet mode: no UI, just run
-        if (options.force) cg.clear();
-        const result = await cg.indexAll();
-        if (!result.success) process.exit(1);
-        cg.destroy();
-        return;
+        if (options.quiet) {
+          // Quiet mode: no UI, just run
+          if (options.force && !signalAbort.signal.aborted) cg.clear();
+          const result = await cg.indexAll({ signal: signalAbort.signal });
+          if (signalAbort.receivedSignal) {
+            exitCode = signalAbort.exitCode ?? 130;
+          } else if (!result.success) {
+            exitCode = 1;
+          }
+        } else {
+          const clack = await importESM('@clack/prompts');
+          clack.intro('Indexing project');
+
+          if (options.force && !signalAbort.signal.aborted) {
+            cg.clear();
+            clack.log.info('Cleared existing index');
+          }
+
+          let result: IndexResult;
+
+          if (options.verbose) {
+            result = await cg.indexAll({
+              onProgress: createVerboseProgress(),
+              verbose: true,
+              signal: signalAbort.signal,
+            });
+          } else {
+            process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
+            const progress = createShimmerProgress();
+            try {
+              result = await cg.indexAll({
+                onProgress: progress.onProgress,
+                signal: signalAbort.signal,
+              });
+            } finally {
+              await progress.stop();
+            }
+          }
+
+          if (signalAbort.receivedSignal) {
+            clack.log.warn(`Cancelled (${signalAbort.receivedSignal}); lock released`);
+            exitCode = signalAbort.exitCode ?? 130;
+          } else {
+            printIndexResult(clack, result, projectPath);
+
+            if (!result.success) {
+              exitCode = 1;
+            } else {
+              clack.outro(
+                result.complete === false ? 'Index usable with incomplete graph coverage' : 'Done'
+              );
+            }
+          }
+        }
+      } catch (err) {
+        if (signalAbort.receivedSignal) {
+          if (!options.quiet) {
+            warn(`Cancelled (${signalAbort.receivedSignal}); lock released`);
+          }
+          exitCode = signalAbort.exitCode ?? 130;
+        } else {
+          error(`Failed to index: ${err instanceof Error ? err.message : String(err)}`);
+          exitCode = 1;
+        }
+      } finally {
+        if (cg) {
+          try {
+            cg.destroy();
+            await cg.whenIdle();
+          } catch (closeErr) {
+            if (exitCode === 0) {
+              error(`Failed to index: ${closeErr instanceof Error ? closeErr.message : String(closeErr)}`);
+              exitCode = 1;
+            }
+          }
+        }
+        signalAbort.dispose();
       }
-
-      const clack = await importESM('@clack/prompts');
-      clack.intro('Indexing project');
-
-      if (options.force) {
-        cg.clear();
-        clack.log.info('Cleared existing index');
-      }
-
-      let result: IndexResult;
-
-      if (options.verbose) {
-        result = await cg.indexAll({
-          onProgress: createVerboseProgress(),
-          verbose: true,
-        });
-      } else {
-        process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
-        const progress = createShimmerProgress();
-        result = await cg.indexAll({
-          onProgress: progress.onProgress,
-        });
-        await progress.stop();
-      }
-
-      printIndexResult(clack, result, projectPath);
-
-      if (!result.success) {
-        process.exit(1);
-      }
-
-      clack.outro(
-        result.complete === false ? 'Index usable with incomplete graph coverage' : 'Done'
-      );
-      cg.destroy();
+      if (exitCode !== 0) process.exit(exitCode);
     } catch (err) {
       error(`Failed to index: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);
@@ -824,89 +897,118 @@ program
         process.exit(1);
       }
 
-      const moduleLoadStarted = performance.now();
-      const { default: CodeGraph } = await loadCodeGraph();
-      const moduleLoadMs = performance.now() - moduleLoadStarted;
-      const databaseOpenStarted = performance.now();
-      const cg = await CodeGraph.open(projectPath);
-      const databaseOpenMs = performance.now() - databaseOpenStarted;
-
-      let primaryError: unknown;
+      const signalAbort = installCliSignalAbort({ quiet: options.quiet });
+      let exitCode = 0;
+      let cg: import('../index').default | undefined;
       try {
+        const moduleLoadStarted = performance.now();
+        const { default: CodeGraph } = await loadCodeGraph();
+        const moduleLoadMs = performance.now() - moduleLoadStarted;
+        const databaseOpenStarted = performance.now();
+        cg = await CodeGraph.open(projectPath);
+        const databaseOpenMs = performance.now() - databaseOpenStarted;
+
         if (options.quiet) {
-          await cg.sync({ throwOnLockUnavailable: true });
-          return;
-        }
-
-        const clack = await importESM('@clack/prompts');
-        clack.intro('Syncing CodeGraph');
-
-        process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
-        const progress = createShimmerProgress();
-
-        const syncPipelineStarted = performance.now();
-        let result: Awaited<ReturnType<typeof cg.sync>>;
-        try {
-          result = await cg.sync({
-            displayOnlyProgress: true,
-            onScanFallback: message => console.log(message),
-            onProgress: progress.onProgress,
-            verbose: options.verbose,
-            throwOnLockUnavailable: true,
-          });
-        } finally {
-          await progress.stop();
-        }
-        const syncPipelineMs = performance.now() - syncPipelineStarted;
-
-        if (options.verbose) {
-          console.log(
-            `[sync] command phases moduleLoad=${Math.round(moduleLoadMs)}ms ` +
-            `databaseOpen=${Math.round(databaseOpenMs)}ms ` +
-            `syncPipeline=${Math.round(syncPipelineMs)}ms ` +
-            `total=${Math.round(performance.now() - commandStarted)}ms`,
-          );
-        }
-
-        const totalChanges = result.filesAdded + result.filesModified + result.filesRemoved;
-        const legacyUnverified = !result.coverageVerified && cg.getIndexCompleteness().legacyUnverified === true;
-
-        if (totalChanges === 0) {
-          clack.log.info(result.complete === false
-            ? 'No source changes; graph coverage is incomplete'
-            : legacyUnverified
-              ? 'No source changes; legacy synthesis coverage is unverified'
-              : 'Already up to date');
+          await cg.sync({ throwOnLockUnavailable: true, signal: signalAbort.signal });
+          if (signalAbort.receivedSignal) {
+            exitCode = signalAbort.exitCode ?? 130;
+          }
         } else {
-          clack.log.success(`Synced ${formatNumber(totalChanges)} changed files`);
-          const details: string[] = [];
-          if (result.filesAdded > 0) details.push(`Added: ${result.filesAdded}`);
-          if (result.filesModified > 0) details.push(`Modified: ${result.filesModified}`);
-          if (result.filesRemoved > 0) details.push(`Removed: ${result.filesRemoved}`);
-          // The extraction result's duration excludes resolution and maintenance.
-          // Report the entire sync call, matching command phases.syncPipeline.
-          clack.log.info(`${details.join(', ')} ${getGlyphs().dash} ${formatNumber(result.nodesUpdated)} nodes in ${formatDuration(Math.round(syncPipelineMs))}`);
-        }
+          const clack = await importESM('@clack/prompts');
+          clack.intro('Syncing CodeGraph');
 
-        if (result.complete === false) {
-          for (const diagnostic of result.errors ?? []) clack.log.warn(diagnostic.message);
-          for (const hint of getIncompleteIndexHints(result.errors ?? [])) clack.log.info(hint);
-        } else if (legacyUnverified) {
-          clack.log.warn(LEGACY_INDEX_COVERAGE_WARNING);
+          process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
+          const progress = createShimmerProgress();
+
+          const syncPipelineStarted = performance.now();
+          let result: Awaited<ReturnType<typeof cg.sync>>;
+          try {
+            result = await cg.sync({
+              displayOnlyProgress: true,
+              onScanFallback: message => console.log(message),
+              onProgress: progress.onProgress,
+              verbose: options.verbose,
+              throwOnLockUnavailable: true,
+              signal: signalAbort.signal,
+            });
+          } finally {
+            await progress.stop();
+          }
+          const syncPipelineMs = performance.now() - syncPipelineStarted;
+
+          if (signalAbort.receivedSignal) {
+            clack.log.warn(`Cancelled (${signalAbort.receivedSignal}); lock released`);
+            exitCode = signalAbort.exitCode ?? 130;
+          } else {
+            if (options.verbose) {
+              console.log(
+                `[sync] command phases moduleLoad=${Math.round(moduleLoadMs)}ms ` +
+                `databaseOpen=${Math.round(databaseOpenMs)}ms ` +
+                `syncPipeline=${Math.round(syncPipelineMs)}ms ` +
+                `total=${Math.round(performance.now() - commandStarted)}ms`,
+              );
+            }
+
+            const totalChanges = result.filesAdded + result.filesModified + result.filesRemoved;
+            const legacyUnverified = !result.coverageVerified && cg.getIndexCompleteness().legacyUnverified === true;
+
+            if (totalChanges === 0) {
+              clack.log.info(result.complete === false
+                ? 'No source changes; graph coverage is incomplete'
+                : legacyUnverified
+                  ? 'No source changes; legacy synthesis coverage is unverified'
+                  : 'Already up to date');
+            } else {
+              clack.log.success(`Synced ${formatNumber(totalChanges)} changed files`);
+              const details: string[] = [];
+              if (result.filesAdded > 0) details.push(`Added: ${result.filesAdded}`);
+              if (result.filesModified > 0) details.push(`Modified: ${result.filesModified}`);
+              if (result.filesRemoved > 0) details.push(`Removed: ${result.filesRemoved}`);
+              // The extraction result's duration excludes resolution and maintenance.
+              // Report the entire sync call, matching command phases.syncPipeline.
+              clack.log.info(`${details.join(', ')} ${getGlyphs().dash} ${formatNumber(result.nodesUpdated)} nodes in ${formatDuration(Math.round(syncPipelineMs))}`);
+            }
+
+            if (result.complete === false) {
+              for (const diagnostic of result.errors ?? []) clack.log.warn(diagnostic.message);
+              for (const hint of getIncompleteIndexHints(result.errors ?? [])) clack.log.info(hint);
+            } else if (legacyUnverified) {
+              clack.log.warn(LEGACY_INDEX_COVERAGE_WARNING);
+            }
+            clack.outro(result.complete === false
+              ? 'Sync usable with incomplete graph coverage'
+              : legacyUnverified ? 'Legacy index usable; synthesis coverage unverified' : 'Done');
+          }
         }
-        clack.outro(result.complete === false
-          ? 'Sync usable with incomplete graph coverage'
-          : legacyUnverified ? 'Legacy index usable; synthesis coverage unverified' : 'Done');
       } catch (err) {
-        primaryError = err;
-        throw err;
-      } finally {
-        try {
-          cg.destroy();
-        } catch (closeErr) {
-          if (!primaryError) throw closeErr;
+        if (signalAbort.receivedSignal) {
+          if (!options.quiet) {
+            warn(`Cancelled (${signalAbort.receivedSignal}); lock released`);
+          }
+          exitCode = signalAbort.exitCode ?? 130;
+        } else {
+          if (!options.quiet) {
+            error(`Failed to sync: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          exitCode = 1;
         }
+      } finally {
+        if (cg) {
+          try {
+            cg.destroy();
+            await cg.whenIdle();
+          } catch (closeErr) {
+            if (exitCode === 0) {
+              if (!options.quiet) {
+                error(`Failed to sync: ${closeErr instanceof Error ? closeErr.message : String(closeErr)}`);
+              }
+              exitCode = 1;
+            }
+          }
+        }
+        signalAbort.dispose();
       }
+      if (exitCode !== 0) process.exit(exitCode);
     } catch (err) {
       if (!options.quiet) {
         error(`Failed to sync: ${err instanceof Error ? err.message : String(err)}`);

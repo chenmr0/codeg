@@ -1119,7 +1119,7 @@ export class CodeGraph {
             // for both Swift and ObjC files) all return false on that initial pass
             // and silently drop themselves. Re-initializing here gives them a
             // chance to see the actual project before resolution runs.
-            if (result.success && needsResolution) {
+            if (result.success && needsResolution && !options.signal?.aborted) {
               this.resolver.initialize();
               // Cross-file finalization (e.g. NestJS RouterModule prefixes). Runs
               // before resolution so updated names show up in subsequent reads.
@@ -1134,7 +1134,7 @@ export class CodeGraph {
             }
 
             // Resolve references to create call/import/extends edges
-            if (result.success && needsResolution) {
+            if (result.success && needsResolution && !options.signal?.aborted) {
               // Get count without loading all refs into memory
               const unresolvedCount = this.queries.getUnresolvedReferencesCount();
 
@@ -1177,7 +1177,7 @@ export class CodeGraph {
           }
 
           const vocabStartedAt = Date.now();
-          if (result.success && (result.filesIndexed > 0 || scopeChanged || extractionChanged || semanticChanged || this.queries.isNameSegmentVocabEmpty())) {
+          if (result.success && !options.signal?.aborted && (result.filesIndexed > 0 || scopeChanged || extractionChanged || semanticChanged || this.queries.isNameSegmentVocabEmpty())) {
             this.queries.rebuildNameSegmentVocab();
           }
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
@@ -1194,7 +1194,7 @@ export class CodeGraph {
           // now runs the checkpoint off-thread so a multi-GB WAL can't block the
           // main thread past the watchdog window. Best-effort; never load-bearing.
           if (walValve) { walValve.stop(); await walValve.drain(); }
-          if (result.success && result.filesIndexed > 0) {
+          if (result.success && !options.signal?.aborted && result.filesIndexed > 0) {
             await this.db.runMaintenance();
           }
           if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
