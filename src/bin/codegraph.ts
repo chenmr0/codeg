@@ -831,68 +831,82 @@ program
       const cg = await CodeGraph.open(projectPath);
       const databaseOpenMs = performance.now() - databaseOpenStarted;
 
-      if (options.quiet) {
-        await cg.sync();
-        cg.destroy();
-        return;
+      let primaryError: unknown;
+      try {
+        if (options.quiet) {
+          await cg.sync({ throwOnLockUnavailable: true });
+          return;
+        }
+
+        const clack = await importESM('@clack/prompts');
+        clack.intro('Syncing CodeGraph');
+
+        process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
+        const progress = createShimmerProgress();
+
+        const syncPipelineStarted = performance.now();
+        let result: Awaited<ReturnType<typeof cg.sync>>;
+        try {
+          result = await cg.sync({
+            displayOnlyProgress: true,
+            onScanFallback: message => console.log(message),
+            onProgress: progress.onProgress,
+            verbose: options.verbose,
+            throwOnLockUnavailable: true,
+          });
+        } finally {
+          await progress.stop();
+        }
+        const syncPipelineMs = performance.now() - syncPipelineStarted;
+
+        if (options.verbose) {
+          console.log(
+            `[sync] command phases moduleLoad=${Math.round(moduleLoadMs)}ms ` +
+            `databaseOpen=${Math.round(databaseOpenMs)}ms ` +
+            `syncPipeline=${Math.round(syncPipelineMs)}ms ` +
+            `total=${Math.round(performance.now() - commandStarted)}ms`,
+          );
+        }
+
+        const totalChanges = result.filesAdded + result.filesModified + result.filesRemoved;
+        const legacyUnverified = !result.coverageVerified && cg.getIndexCompleteness().legacyUnverified === true;
+
+        if (totalChanges === 0) {
+          clack.log.info(result.complete === false
+            ? 'No source changes; graph coverage is incomplete'
+            : legacyUnverified
+              ? 'No source changes; legacy synthesis coverage is unverified'
+              : 'Already up to date');
+        } else {
+          clack.log.success(`Synced ${formatNumber(totalChanges)} changed files`);
+          const details: string[] = [];
+          if (result.filesAdded > 0) details.push(`Added: ${result.filesAdded}`);
+          if (result.filesModified > 0) details.push(`Modified: ${result.filesModified}`);
+          if (result.filesRemoved > 0) details.push(`Removed: ${result.filesRemoved}`);
+          // The extraction result's duration excludes resolution and maintenance.
+          // Report the entire sync call, matching command phases.syncPipeline.
+          clack.log.info(`${details.join(', ')} ${getGlyphs().dash} ${formatNumber(result.nodesUpdated)} nodes in ${formatDuration(Math.round(syncPipelineMs))}`);
+        }
+
+        if (result.complete === false) {
+          for (const diagnostic of result.errors ?? []) clack.log.warn(diagnostic.message);
+          for (const hint of getIncompleteIndexHints(result.errors ?? [])) clack.log.info(hint);
+        } else if (legacyUnverified) {
+          clack.log.warn(LEGACY_INDEX_COVERAGE_WARNING);
+        }
+        clack.outro(result.complete === false
+          ? 'Sync usable with incomplete graph coverage'
+          : legacyUnverified ? 'Legacy index usable; synthesis coverage unverified' : 'Done');
+      } catch (err) {
+        primaryError = err;
+        throw err;
+      } finally {
+        try {
+          cg.destroy();
+        } catch (closeErr) {
+          if (!primaryError) throw closeErr;
+        }
       }
-
-      const clack = await importESM('@clack/prompts');
-      clack.intro('Syncing CodeGraph');
-
-      process.stdout.write(`${colors.dim}${getGlyphs().rail}${colors.reset}\n`);
-      const progress = createShimmerProgress();
-
-      const syncPipelineStarted = performance.now();
-      const result = await cg.sync({
-        displayOnlyProgress: true,
-        onScanFallback: message => console.log(message),
-        onProgress: progress.onProgress,
-        verbose: options.verbose,
-      });
-      const syncPipelineMs = performance.now() - syncPipelineStarted;
-
-      await progress.stop();
-
-      if (options.verbose) {
-        console.log(
-          `[sync] command phases moduleLoad=${Math.round(moduleLoadMs)}ms ` +
-          `databaseOpen=${Math.round(databaseOpenMs)}ms ` +
-          `syncPipeline=${Math.round(syncPipelineMs)}ms ` +
-          `total=${Math.round(performance.now() - commandStarted)}ms`,
-        );
-      }
-
-      const totalChanges = result.filesAdded + result.filesModified + result.filesRemoved;
-      const legacyUnverified = !result.coverageVerified && cg.getIndexCompleteness().legacyUnverified === true;
-
-      if (totalChanges === 0) {
-        clack.log.info(result.complete === false
-          ? 'No source changes; graph coverage is incomplete'
-          : legacyUnverified
-            ? 'No source changes; legacy synthesis coverage is unverified'
-            : 'Already up to date');
-      } else {
-        clack.log.success(`Synced ${formatNumber(totalChanges)} changed files`);
-        const details: string[] = [];
-        if (result.filesAdded > 0) details.push(`Added: ${result.filesAdded}`);
-        if (result.filesModified > 0) details.push(`Modified: ${result.filesModified}`);
-        if (result.filesRemoved > 0) details.push(`Removed: ${result.filesRemoved}`);
-        // The extraction result's duration excludes resolution and maintenance.
-        // Report the entire sync call, matching command phases.syncPipeline.
-        clack.log.info(`${details.join(', ')} ${getGlyphs().dash} ${formatNumber(result.nodesUpdated)} nodes in ${formatDuration(Math.round(syncPipelineMs))}`);
-      }
-
-      if (result.complete === false) {
-        for (const diagnostic of result.errors ?? []) clack.log.warn(diagnostic.message);
-        for (const hint of getIncompleteIndexHints(result.errors ?? [])) clack.log.info(hint);
-      } else if (legacyUnverified) {
-        clack.log.warn(LEGACY_INDEX_COVERAGE_WARNING);
-      }
-      clack.outro(result.complete === false
-        ? 'Sync usable with incomplete graph coverage'
-        : legacyUnverified ? 'Legacy index usable; synthesis coverage unverified' : 'Done');
-      cg.destroy();
     } catch (err) {
       if (!options.quiet) {
         error(`Failed to sync: ${err instanceof Error ? err.message : String(err)}`);

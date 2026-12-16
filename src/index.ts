@@ -230,6 +230,8 @@ export interface SyncOptions extends IndexOptions {
   [resolvedSyncPolicy]?: ResolvedSyncPolicy;
   /** Decision diagnostics; no stdout output is emitted for library/MCP callers. */
   onAdaptiveDecision?: (decision: AdaptiveDecision) => void;
+  /** Surface root writer lock contention as an error instead of returning the all-zero watcher sentinel. */
+  throwOnLockUnavailable?: boolean;
 }
 
 interface PreparedSync {
@@ -1745,7 +1747,8 @@ export class CodeGraph {
       try {
         if (!heldBy) this.fileLock.acquire();
         acquiredWriteLock = true;
-      } catch {
+      } catch (error) {
+        if (options.throwOnLockUnavailable) throw error;
         return { filesChecked: 0, filesAdded: 0, filesModified: 0, filesRemoved: 0, nodesUpdated: 0, durationMs: 0 };
       }
       try {

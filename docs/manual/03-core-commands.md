@@ -23,7 +23,7 @@
 | `codegraph affected [files...]` | 受改动影响的测试文件 |
 | `codegraph files` | 索引化的文件结构 |
 | `codegraph serve --mcp` | 启动 MCP 服务器 |
-| `codegraph unlock [path]` | 解除索引锁（异常退出后） |
+| `codegraph unlock [path] --offline` | 离线解除索引锁（确认所有写入和重建子进程停止后） |
 
 ## 二、安装与配置类
 
@@ -130,8 +130,10 @@ codegraph uninit --force    # 跳过确认
 ### `codegraph unlock` —— 解除索引锁
 
 ```bash
-codegraph unlock            # 进程异常退出留下锁时用
+codegraph unlock --offline          # 先确认所有写入与重建子进程已停止，再解除残留锁
 ```
+
+> 仅凭查不到 PID 无法保证安全（容器、WSL 或后台重建子进程可能仍在运行），因此必须显式传入 `--offline` 确认离线；命令仍会校验锁归属，并拒绝删除仍存活的 PID 锁。
 
 ## 四、查询类
 
