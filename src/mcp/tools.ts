@@ -1858,6 +1858,7 @@ export class ToolHandler {
           return this.errorResult(`Unknown tool: ${toolName}`);
       }
       const withWorktree = this.withWorktreeNotice(result, args.projectPath as string | undefined);
+      const effectiveAdmission = this.effectiveCatchUpAdmission(view.admission);
       const latestReadiness = view.readinessGraph?.getIndexDataReadiness?.();
       const symbolsReady = view.readiness?.symbolsReady && latestReadiness?.symbolsReady &&
         view.readiness.generation === latestReadiness.generation;
@@ -1869,7 +1870,7 @@ export class ToolHandler {
       return symbolsReady ? withWorktree : this.withStalenessNotice(
         withWorktree,
         args.projectPath as string | undefined,
-        false,
+        effectiveAdmission != null,
         toolName === 'explore',
       );
     } catch (err) {
@@ -3996,7 +3997,7 @@ export class ToolHandler {
         `**Relationship data:** ${readiness.relationshipsReady
           ? this.legacyCoverageUnverified() ? 'available (legacy synthesis coverage unverified)' : 'ready'
           : 'not ready'}`, '');
-      if (effectiveAdmission?.status === 'failed' && (!readiness.symbolsReady || !readiness.relationshipsReady)) {
+      if (effectiveAdmission?.status === 'failed') {
         const detail = effectiveAdmission.error?.replace(/\s+/g, ' ').trim().slice(0, 300);
         lines.push(`**Refresh:** incomplete${detail ? ` — ${detail}` : ''}`, '');
       } else if (effectiveAdmission?.status === 'running' && (!readiness.symbolsReady || !readiness.relationshipsReady)) {

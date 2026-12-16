@@ -77,6 +77,7 @@ class PortableFacade {
   private readinessWatchRevision = 0;
   private watchRevisionOffset = 0;
   private readinessRevision = 0;
+  private failedSyncRevision: number | null = null;
   private lastReadiness: IndexDataReadiness | null = null;
   private aborts = new Set<AbortController>();
   private timer: NodeJS.Timeout;
@@ -281,6 +282,7 @@ class PortableFacade {
         if (typeof admitted !== "function") return admitted.result;
         signal?.throwIfAborted();
         const revision = this.coordinator.markMutation();
+        this.failedSyncRevision = null;
         lease = this.coordinator.acquireReader();
         graph = this.factory(false);
         this.activeWriter = graph;
@@ -332,14 +334,21 @@ class PortableFacade {
         this.watchRevisionOffset + (this.watcher?.getChangeRevision() ?? 0) !== this.readinessWatchRevision)
       return;
     const snapshot = this.coordinator.snapshot();
-    if (snapshot.mode !== "idle" || (this.lastReadiness && snapshot.revision === this.readinessRevision)) return;
+    if (
+      snapshot.mode !== "idle" ||
+      snapshot.revision === this.failedSyncRevision ||
+      (this.lastReadiness && snapshot.revision === this.readinessRevision)
+    )
+      return;
     let writer: PortableLease | undefined;
     try {
       writer = this.coordinator.acquireWriter();
       const state = this.coordinator.snapshot();
-      if (state.mode !== "idle") return;
+      if (state.mode !== "idle" || state.revision === this.failedSyncRevision)
+        return;
       const reader = this.getReader();
       if (reader.revision !== state.revision || !reader.graph.hasPortableCompletionProof()) return;
+      this.failedSyncRevision = null;
       this.readinessRevision = state.revision;
       this.lastReadiness = { generation: ++this.readinessGeneration, symbolsReady: true, relationshipsReady: true };
     } catch (error) {
@@ -408,6 +417,7 @@ class PortableFacade {
     if (options.signal?.aborted) abort.abort();
     const started = performance.now();
     this.lastReadiness = null;
+    let completed = false;
     let published: SyncResult | undefined;
     let fallbackReason: string | undefined;
     try {
@@ -439,6 +449,7 @@ class PortableFacade {
             });
             if (options.verbose) console.error(message);
             appendAdaptiveLog(this.dataDir, message);
+            completed = result.complete !== false;
             return result;
           }
         }
@@ -463,7 +474,12 @@ class PortableFacade {
               },
             }, abort.signal);
             if (small && "strategy" in small) decision = small;
-            else if (small) return small;
+            else if (small) {
+              completed =
+                small.complete !== false &&
+                !(small.filesChecked === 0 && small.durationMs === 0);
+              return small;
+            }
             // Another publisher may have committed while we awaited the writer.
             if (this.read(graph => graph.getPortableCatchup())) continue;
           }
@@ -528,6 +544,9 @@ class PortableFacade {
           abort.signal,
         );
         if (!incremental) continue;
+        completed =
+          incremental.complete !== false &&
+          !(incremental.filesChecked === 0 && incremental.durationMs === 0);
         return fallbackReason
           ? {
               ...incremental,
@@ -536,6 +555,18 @@ class PortableFacade {
           : incremental;
       }
     } finally {
+      if (completed) {
+        this.failedSyncRevision = null;
+      } else if (!this.lastReadiness) {
+        // A sync that failed before mutating or certifying the database must
+        // not let adoptPublishedReadiness() fabricate a new generation from the
+        // unchanged pre-sync database revision.
+        try {
+          this.failedSyncRevision = this.coordinator.snapshot().revision;
+        } catch {
+          /* ignore */
+        }
+      }
       originalSignal?.removeEventListener("abort", cancel);
       this.aborts.delete(abort);
     }
@@ -672,10 +703,18 @@ class PortableFacade {
     if (key === "sync")
       return (options: SyncOptions = {}) => this.track(withLanguageScope(() => this.sync(options)));
     if (writes.has(key))
-      return (...args: unknown[]) =>
-        asyncWrites.has(key)
-          ? this.track(this.write((graph) => (graph as any)[key](...args)))
-          : this.writeSync((graph) => (graph as any)[key](...args));
+      return (...args: unknown[]) => {
+        if (!asyncWrites.has(key)) {
+          return this.writeSync((graph) => (graph as any)[key](...args));
+        }
+        const signal =
+          key === "indexAll"
+            ? (args[0] as { signal?: AbortSignal } | undefined)?.signal
+            : undefined;
+        return this.track(
+          this.write((graph) => (graph as any)[key](...args), signal),
+        );
+      };
     return (...args: unknown[]) =>
       asyncReads.has(key)
         ? this.track(this.readAsync((graph) => (graph as any)[key](...args)))

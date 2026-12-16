@@ -471,4 +471,70 @@ describe('portable facade public MCP readiness contract', () => {
     expect(await text('search', { query: 'later' })).not.toContain('⚠️');
     expect(await text('search', { query: 'later' })).toContain('later');
   });
+
+  it('retains status failure and absence guards when cold-start catchUpSync fails before mutating the DB', async () => {
+    expect((await cg.indexAll()).complete).toBe(true);
+    cg.close();
+    await cg.whenIdle();
+
+    // Reopen as a brand-new cold PortableFacade (readinessGeneration === 0, lastReadiness === null).
+    const cold = await CodeGraph.open(folder);
+    const coldHandler = new ToolHandler(cold);
+    try {
+      const acquireSpy = vi
+        .spyOn(PortableCoordinator.prototype, 'acquireWriter')
+        .mockImplementationOnce(() => {
+          throw new Error('simulated pre-mutation failure');
+        });
+      const engine = new MCPEngine({ watch: false });
+      (engine as any).cg = cold;
+      (engine as any).toolHandler = coldHandler;
+      (engine as any).catchUpSync();
+      // Wait for the rejected catch-up sync to unwind.
+      const deadline = Date.now() + 3000;
+      while (cold.isIndexing() && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(acquireSpy).toHaveBeenCalled();
+
+      // Must NOT falsely adopt the unchanged pre-sync revision as ready generation 1.
+      expect(cold.getIndexDataReadiness()).toBeNull();
+
+      const search = await coldHandler.execute('search', { query: 'target' });
+      expect(search.isError).toBeFalsy();
+      expect(search.content[0]!.text).toContain('target');
+      expect(search.content[0]!.text).not.toContain('⚠️');
+
+      const zeroCallers = await coldHandler.execute('callers', { symbol: 'target' });
+      expect(zeroCallers.isError).toBeFalsy();
+      expect(zeroCallers.content[0]!.text).toContain('this is not a completed absence check');
+
+      const status = await coldHandler.execute('status', {});
+      expect(status.isError).toBeFalsy();
+      expect(status.content[0]!.text).toContain('Startup index refresh was incomplete');
+      expect(status.content[0]!.text).toContain('simulated pre-mutation failure');
+
+      // A subsequent external publication advances the revision and allows readiness recovery.
+      const other = await CodeGraph.open(folder);
+      try {
+        fs.appendFileSync(path.join(folder, 'api.c'), 'int recovered_after_failure(void) { return 9; }\n');
+        expect((await other.sync({ adaptive: false })).complete).toBe(true);
+      } finally {
+        other.close();
+        await other.whenIdle();
+      }
+      expect(cold.getIndexDataReadiness()).toMatchObject({ symbolsReady: true, relationshipsReady: true });
+      // Explicit retry catch-up gate also clears the failed status entry cleanly.
+      coldHandler.setCatchUpGate(Promise.resolve());
+      const recoveredStatus = await coldHandler.execute('status', {});
+      expect(recoveredStatus.content[0]!.text).not.toMatch(/incomplete|simulated pre-mutation failure/i);
+    } finally {
+      coldHandler.closeAll();
+      cold.unwatch();
+      await cold.whenIdle();
+      cold.close();
+      await cold.whenIdle();
+    }
+  });
 });

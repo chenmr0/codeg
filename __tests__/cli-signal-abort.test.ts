@@ -12,6 +12,7 @@ import {
   GenerationWriterLock,
   publishInitialGeneration,
 } from '../src/sync/generation-store';
+import { PortableCoordinator } from '../src/sync/portable/protocol';
 import { installCliSignalAbort } from '../src/cli/signal-abort';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
@@ -358,4 +359,32 @@ describe('graceful cancellation skips heavy post-extraction work and releases ro
     expect(followUp.status, `${followUp.stdout}\n${followUp.stderr}`).toBe(0);
     expect(fs.existsSync(lockPath)).toBe(false);
   }, 45_000);
+
+  it('PortableFacade indexAll aborts promptly while waiting on a busy writer lease', async () => {
+    const project = createMultiFileFixture(5);
+    const cg = CodeGraph.initSync(project);
+    expect(cg.isPortableStorage()).toBe(true);
+    expect((await cg.indexAll()).complete).toBe(true);
+
+    const coordinator = new PortableCoordinator(getCodeGraphDir(project));
+    const heldWriter = coordinator.acquireWriter();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 80);
+    const startedAt = Date.now();
+    try {
+      await expect(cg.indexAll({ signal: controller.signal })).rejects.toThrow(/abort/i);
+      expect(Date.now() - startedAt).toBeLessThan(3_000);
+    } finally {
+      clearTimeout(timer);
+      heldWriter.release();
+    }
+
+    // Subsequent indexAll succeeds cleanly once the writer lease is released.
+    try {
+      expect((await cg.indexAll()).complete).toBe(true);
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  }, 15_000);
 });

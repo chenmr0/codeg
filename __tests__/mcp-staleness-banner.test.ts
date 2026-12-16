@@ -137,6 +137,37 @@ describe('MCP staleness banner', () => {
     expect(text).not.toContain('src/bravo-only.ts');
   });
 
+  it('propagates startup catch-up state into per-file staleness notes without warning on unrelated files', async () => {
+    cg.watch({ debounceMs: 4000, inertForTests: true });
+    await cg.waitUntilWatcherReady();
+
+    fs.writeFileSync(
+      path.join(testDir, 'src', 'alpha-only.ts'),
+      'export function alphaOnly() { return 123; }\n',
+    );
+    __emitWatchEventForTests(testDir, 'src/alpha-only.ts');
+    await waitFor(() => cg.getPendingFiles().some((p) => p.path === 'src/alpha-only.ts'));
+
+    handler.setCatchUpGate(new Promise<void>(() => {}), 0);
+
+    // Referenced pending file gets the calm note WITHOUT claiming unlisted files are fresh.
+    const hit = await handler.execute('search', { query: 'alphaOnly' });
+    expect(hit.isError).toBeFalsy();
+    const hitText = hit.content[0].text;
+    expect(hitText.startsWith('> Note:')).toBe(true);
+    expect(hitText).not.toContain('⚠️');
+    expect(hitText).toContain('src/alpha-only.ts');
+    expect(hitText).toMatch(/watcher-confirmed pending files/i);
+    expect(hitText).toMatch(/Background startup refresh is also in progress/i);
+    expect(hitText).not.toMatch(/Every unlisted file.*fresh/i);
+
+    // Unrelated file stays completely quiet even while catch-up is pending.
+    const unrelated = await handler.execute('search', { query: 'bravoOnly' });
+    expect(unrelated.isError).toBeFalsy();
+    expect(unrelated.content[0].text.startsWith('> Note:')).toBe(false);
+    expect(unrelated.content[0].text).not.toContain('⚠️');
+  });
+
   it('matches referenced paths on token boundaries rather than raw substrings', () => {
     expect(mentionsPath('`src/app.ts:12`', 'src/app.ts')).toBe(true);
     expect(mentionsPath('### src/app.ts (render)', 'src/app.ts')).toBe(true);
