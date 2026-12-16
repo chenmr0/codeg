@@ -90,8 +90,10 @@ describe('MCP catch-up gate', () => {
       expect(results, 'queries must finish without advancing timers or resolving sync').not.toBeNull();
       for (const result of results!) {
         expect(result.isError).toBeFalsy();
-        expect(result.content[0].text).toContain('Index refresh is still running');
+        expect(result.content[0].text).not.toMatch(/⚠️|index refresh/i);
       }
+      const status = await handler.execute('status', {});
+      expect(status.content[0].text).toContain('Index refresh is still running');
       const text = results!.map(result => result.content[0].text).join('\n');
       for (const name of mode === 'single' ? names.slice(0, 1) : names) expect(text).toContain(name);
     } finally {
@@ -106,7 +108,7 @@ describe('MCP catch-up gate', () => {
       'export function addedDuringCatchUp() { return 4; }\n');
     const result = await handler.execute('search', { query: 'addedDuringCatchUp', path: 'src/survivor.ts' });
     expect(result.isError).toBeFalsy();
-    expect(result.content[0].text).toContain('Index refresh is still running');
+    expect(result.content[0].text).not.toMatch(/⚠️|index refresh/i);
     expect(result.content[0].text).toContain('RAW_MATCHES');
     expect(result.content[0].text).toContain('addedDuringCatchUp');
   });
@@ -160,7 +162,7 @@ describe('MCP catch-up gate', () => {
     expect(results.every((result) => !/index refresh/i.test(result.content[0].text))).toBe(true);
   });
 
-  it('releases after the budget, warns, and lets catch-up continue in background', async () => {
+  it('releases after the budget, stays quiet on read tools, reports in status, and lets catch-up continue in background', async () => {
     let resolveGate!: () => void;
     let gateCompleted = false;
     const gate = new Promise<void>((resolve) => {
@@ -171,19 +173,21 @@ describe('MCP catch-up gate', () => {
     const stale = await handler.execute('search', { query: 'survivor' });
     expect(gateCompleted).toBe(false);
     expect(stale.isError).toBeFalsy();
-    expect(stale.content[0].text).toContain(
+    expect(stale.content[0].text).not.toMatch(/⚠️|index refresh/i);
+    expect(stale.content[0].text).toMatch(/survivor/);
+
+    const statusRunning = await handler.execute('status', {});
+    expect(statusRunning.content[0].text).toContain(
       '⚠️ Index refresh is still running; results for recently changed files may be stale.',
     );
-    expect(stale.content[0].text).not.toMatch(
-      /interaction budget|elapsed|retry this query|codegraph sync|codegraph_status|provisional/i,
-    );
-    expect(stale.content[0].text).toMatch(/survivor/);
 
     resolveGate();
     await gate;
     const fresh = await handler.execute('search', { query: 'survivor' });
     expect(gateCompleted).toBe(true);
     expect(fresh.content[0].text).not.toMatch(/index refresh/i);
+    const statusDone = await handler.execute('status', {});
+    expect(statusDone.content[0].text).not.toMatch(/index refresh/i);
   });
 
   it('removes a deleted file from subsequent queries after background catch-up completes', async () => {
@@ -220,18 +224,15 @@ describe('MCP catch-up gate', () => {
     expect(cg.getStats().fileCount).toBe(0);
   });
 
-  it('a rejected catch-up stays visible without breaking tool calls', async () => {
+  it('keeps a rejected catch-up visible in status without spamming read tools or breaking calls', async () => {
     // A catch-up sync failure (lock contention, transient FS error) must
-    // not poison tool dispatch, but the old index must not be presented as fresh.
+    // not poison tool dispatch or spam global banners on ordinary read calls;
+    // `status` remains the explicit observability surface.
     handler.setCatchUpGate(Promise.reject(new Error('simulated sync failure')));
 
     const res = await handler.execute('search', { query: 'survivor' });
     expect(res.isError).toBeFalsy();
-    expect(res.content[0].text).toContain(
-      '⚠️ Startup index refresh was incomplete; results for recently changed files may be stale.',
-    );
-    expect(res.content[0].text).not.toContain('simulated sync failure');
-    expect(res.content[0].text).not.toMatch(/codegraph sync|codegraph_status|retry/i);
+    expect(res.content[0].text).not.toMatch(/⚠️|startup index refresh|simulated sync failure/i);
     expect(res.content[0].text).toMatch(/survivor/);
 
     const status = await handler.execute('status', {});
@@ -240,8 +241,8 @@ describe('MCP catch-up gate', () => {
 
     // A later retry generation replaces the conservative failure state.
     handler.setCatchUpGate(Promise.resolve());
-    const recovered = await handler.execute('search', { query: 'survivor' });
-    expect(recovered.content[0].text).not.toMatch(/index refresh/i);
+    const recoveredStatus = await handler.execute('status', {});
+    expect(recoveredStatus.content[0].text).not.toMatch(/index refresh/i);
   });
 
   it('validates the environment budget and permits an explicit zero budget', () => {
@@ -255,7 +256,7 @@ describe('MCP catch-up gate', () => {
     expect(resolveMcpCatchUpBudgetMs('2500')).toBe(2_500);
   });
 
-  it('omits the stale banner when catch-up finishes with zero changes while the query is in flight', async () => {
+  it('omits status refresh notice when catch-up finishes with zero changes while status is in flight', async () => {
     let resolveGate!: (outcome: { changedFiles: number; nodesUpdated: number }) => void;
     const gate = new Promise<{ changedFiles: number; nodesUpdated: number }>((resolve) => {
       resolveGate = resolve;
@@ -282,10 +283,12 @@ describe('MCP catch-up gate', () => {
     const res = await pendingReq;
     expect(res.isError).toBeFalsy();
     expect(res.content[0].text).toContain('survivor');
-    expect(res.content[0].text).not.toMatch(/index refresh/i);
+    expect(res.content[0].text).not.toMatch(/⚠️|index refresh/i);
+    const status = await handler.execute('status', {});
+    expect(status.content[0].text).not.toMatch(/index refresh/i);
   });
 
-  it('keeps the stale banner when catch-up finishes with real changes while the query is in flight', async () => {
+  it('keeps read tools clean even when catch-up finishes with real changes while a query is in flight', async () => {
     let resolveGate!: (outcome: { changedFiles: number; nodesUpdated: number }) => void;
     const gate = new Promise<{ changedFiles: number; nodesUpdated: number }>((resolve) => {
       resolveGate = resolve;
@@ -311,6 +314,7 @@ describe('MCP catch-up gate', () => {
 
     const res = await pendingReq;
     expect(res.isError).toBeFalsy();
-    expect(res.content[0].text).toContain('Index refresh is still running');
+    expect(res.content[0].text).toContain('survivor');
+    expect(res.content[0].text).not.toMatch(/⚠️|index refresh/i);
   });
 });

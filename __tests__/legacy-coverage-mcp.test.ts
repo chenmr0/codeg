@@ -4,12 +4,29 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import CodeGraph from '../src/index';
 import type { QueryBuilder } from '../src/db/queries';
+import { getCodeGraphDir } from '../src/directory';
+import { PortableCoordinator } from '../src/sync/portable/protocol';
 import { ToolHandler } from '../src/mcp/tools';
 
 let directory: string;
 let cg: CodeGraph;
 let handler: ToolHandler;
-const queries = () => (cg as unknown as { queries: QueryBuilder }).queries;
+
+function applyMetadata(changes: Record<string, string | null>): void {
+  const coordinator = new PortableCoordinator(getCodeGraphDir(directory));
+  const writer = coordinator.acquireWriter();
+  try {
+    coordinator.markMutation();
+    const raw = CodeGraph.openPortableRaw(directory, cg.getDatabaseFilePath(), false);
+    try {
+      (raw as unknown as { queries: QueryBuilder }).queries.applyMetadataChanges(changes);
+    } finally {
+      raw.close();
+    }
+  } finally {
+    writer.release();
+  }
+}
 
 async function text(tool: string, args: Record<string, unknown> = {}): Promise<string> {
   const result = await handler.execute(tool, args);
@@ -25,32 +42,37 @@ beforeEach(async () => {
   cg = CodeGraph.initSync(directory);
   expect((await cg.indexAll()).complete).toBe(true);
   // Unit simulation of old metadata; real historical databases are tested separately.
-  queries().applyMetadataChanges({
+  applyMetadata({
     indexed_with_version: '1.1.1', indexed_with_extraction_version: '34',
     index_completeness: 'complete', index_diagnostics: '[]',
     index_synthesis_completed_version: null, index_synthesis_verification_started: null,
+    index_legacy_synthesis_unverified: '1',
   });
-  cg.close(); cg = await CodeGraph.open(directory);
-  // Mirror MCP startup: a no-op sync publishes readiness for the opened graph.
-  expect((await cg.sync()).complete).not.toBe(false);
+  cg.close(); await cg.whenIdle();
+  cg = await CodeGraph.open(directory);
   handler = new ToolHandler(cg);
 });
 
-afterEach(() => {
-  handler?.closeAll(); cg?.close();
-  fs.rmSync(directory, { recursive: true, force: true });
+afterEach(async () => {
+  handler?.closeAll();
+  if (cg) {
+    await cg.whenIdle();
+    cg.close();
+    await cg.whenIdle();
+  }
+  fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 describe('MCP legacy coverage messaging (simulated old metadata)', () => {
-  it('serves symbols and relationships with a nonblocking coverage notice', async () => {
-    expect(cg.getIndexDataReadiness()).toMatchObject({ symbolsReady: true, relationshipsReady: true });
+  it('serves symbols and relationships cleanly without spamming legacy banners on read tools', async () => {
+    expect(cg.getIndexCompleteness()).toMatchObject({ status: 'unknown', legacyUnverified: true });
     for (const [tool, args] of [
       ['search', { query: 'target' }], ['callers', { symbol: 'target' }], ['files', {}],
     ] as const) {
       const output = await text(tool, args);
-      expect(output).toContain('Legacy index is usable; synthesis coverage is unverified');
-      expect(output).toContain('Run `codegraph index`');
-      expect(output).not.toMatch(/refresh is unfinished|refresh was incomplete|relationship data is incomplete/);
+      expect(output).not.toContain('Legacy index is usable');
+      expect(output).not.toContain('Run `codegraph index`');
+      expect(output).not.toMatch(/⚠️|refresh is unfinished|refresh was incomplete|relationship data is incomplete/);
     }
     expect(await text('callers', { symbol: 'target' })).toContain('caller');
   });
@@ -78,21 +100,27 @@ describe('MCP legacy coverage messaging (simulated old metadata)', () => {
     }
   });
 
-  it('clears the notice after an explicit full verification', async () => {
+  it('clears the status coverage notice after an explicit full verification', async () => {
     expect((await cg.indexAll()).complete).toBe(true);
     expect(await text('search', { query: 'target' })).not.toContain('Legacy index');
     expect(await text('status')).not.toContain('synthesis coverage unverified');
   });
 
-  it('retains an actual incomplete warning rather than treating it as legacy availability', async () => {
-    queries().applyMetadataChanges({
+  it('reports actual incomplete state in status rather than legacy availability without spamming read tools', async () => {
+    applyMetadata({
       index_completeness: 'incomplete', index_synthesis_pending: 'complete',
       index_diagnostics: JSON.stringify([{
         severity: 'error', code: 'synthesis_failed', message: 'A real synthesis failure.',
       }]),
     });
+    expect(cg.getIndexCompleteness().status).toBe('incomplete');
+    expect(cg.getIndexCompleteness().legacyUnverified).toBeUndefined();
     const output = await text('callers', { symbol: 'target' });
-    expect(output).toContain('Index refresh is unfinished');
+    expect(output).toContain('caller');
+    expect(output).not.toContain('Index refresh is unfinished');
     expect(output).not.toContain('Legacy index is usable');
+
+    const status = await text('status');
+    expect(status).not.toContain('Legacy index is usable');
   });
 });

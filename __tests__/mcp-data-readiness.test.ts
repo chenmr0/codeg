@@ -98,14 +98,17 @@ describe('raw core MCP data readiness during a real refresh', () => {
     if (folder) fs.rmSync(folder, { recursive: true, force: true });
   });
 
-  it('warns before storage, then serves symbol-only data silently while relationships resolve', async () => {
+  it('keeps read tools quiet while guarding absence claims and reporting phased readiness in status', async () => {
     edit();
     const extraction = pause(internal().orchestrator, 'sync');
     const resolution = pause(internal().resolver, 'resolveFilesAndPersist');
     const p = sync();
     await extraction.entered;
     expect(cg.getIndexDataReadiness()).toMatchObject({ symbolsReady: false, relationshipsReady: false });
-    expect(await text('search', { query: 'target' })).toContain('Index refresh is still running');
+    expect(await text('search', { query: 'target' })).not.toMatch(/⚠️|Index refresh is still running/);
+    const statusExtracting = await text('status', {});
+    expect(statusExtracting).toContain('**Symbol data:** not ready');
+    expect(statusExtracting).toContain('**Refresh:** running');
     extraction.release();
     await resolution.entered;
     expect(cg.getIndexDataReadiness()).toMatchObject({ symbolsReady: true, relationshipsReady: false });
@@ -118,18 +121,24 @@ describe('raw core MCP data readiness during a real refresh', () => {
     const outline = await text('node', { file: 'api.h', symbolsOnly: true });
     expect(outline).not.toMatch(/⚠️|used by|no other indexed file depends/i);
     const callers = await text('callers', { symbol: 'target' });
-    expect(callers).toContain('Symbol data is ready; relationship data is incomplete');
+    expect(callers).not.toContain('⚠️');
     expect(callers).not.toContain('No callers found');
+    const zeroCallers = await text('callers', { symbol: 'declaration_only' });
+    expect(zeroCallers).toContain('this is not a completed absence check');
+    expect(zeroCallers).not.toContain('⚠️');
     const explicit = await text('node', { symbol: 'declaration_only', includeRelations: true });
-    expect(explicit).toContain('relationship data is incomplete');
+    expect(explicit).toContain('Declaration/definition relationships are not ready; absence has not been established.');
+    expect(explicit).not.toContain('⚠️');
     expect(explicit).not.toContain('Treat this as authoritative');
-    expect(await text('status', {})).toContain('**Symbol data:** ready');
+    const statusResolving = await text('status', {});
+    expect(statusResolving).toContain('**Symbol data:** ready');
+    expect(statusResolving).toContain('**Relationship data:** not ready');
     resolution.release(); await p;
     expect(await text('callers', { symbol: 'target' })).not.toContain('⚠️');
     expect(await text('node', { symbol: 'declaration_only' })).toContain('No indexed definition found');
   });
 
-  it('clears data warnings during maintenance without prematurely completing sync', async () => {
+  it('clears status pending flags during maintenance without prematurely completing sync', async () => {
     edit(); const maintenance = pause(internal().db, 'runMaintenance');
     const p = sync(); await maintenance.entered;
     expect(cg.isIndexing()).toBe(true);
@@ -137,6 +146,7 @@ describe('raw core MCP data readiness during a real refresh', () => {
     expect(await text('callers', { symbol: 'target' })).not.toContain('⚠️');
     expect(await text('node', { symbol: 'declaration_only', includeRelations: true })).not.toContain('⚠️');
     expect(await text('status', {})).toContain('**Relationship data:** ready');
+    expect(await text('status', {})).not.toContain('**Refresh:** running');
     maintenance.release(); expect((await p).complete).toBe(true);
   });
 
@@ -149,7 +159,8 @@ describe('raw core MCP data readiness during a real refresh', () => {
     const fallback = pause(internal().orchestrator, 'indexFile');
     const p = sync(); await fallback.entered;
     expect(cg.getIndexDataReadiness()?.symbolsReady).toBe(false);
-    expect(await text('search', { query: 'added' })).toContain('Index refresh is still running');
+    expect(await text('search', { query: 'added' })).not.toContain('⚠️');
+    expect(await text('status', {})).toContain('**Symbol data:** not ready');
     fallback.release(); expect((await p).complete).toBe(true);
     expect(cg.getIndexDataReadiness()?.symbolsReady).toBe(true);
   });
@@ -164,7 +175,9 @@ describe('raw core MCP data readiness during a real refresh', () => {
     fs.appendFileSync(path.join(folder, 'api.c'), '\nint later(void) { return 8; }\n');
     __emitWatchEventForTests(folder, 'api.c');
     expect(cg.getIndexDataReadiness()?.symbolsReady).toBe(false);
-    expect(await text('search', { query: 'added' })).toContain('Index refresh is still running');
+    expect(await text('search', { query: 'added' })).toContain('api.c');
+    expect(await text('search', { query: 'added' })).not.toContain('⚠️');
+    expect(await text('status', {})).toContain('**Symbol data:** not ready');
     resolution.release(); await p;
   });
 
@@ -176,13 +189,14 @@ describe('raw core MCP data readiness during a real refresh', () => {
     const source = pauseNextReaderCode();
     const node = text('node', { symbol: 'added', includeCode: true });
     await source.entered;
-    const callers = await text('callers', { symbol: 'target' });
-    expect(callers).toContain('relationship data is incomplete');
+    const callers = await text('callers', { symbol: 'declaration_only' });
+    expect(callers).toContain('this is not a completed absence check');
+    expect(callers).not.toContain('⚠️');
     source.release(); expect(await node).not.toContain('⚠️');
     resolution.release(); await p;
   });
 
-  it('rechecks readiness after an awaited source read', async () => {
+  it('rechecks readiness after an awaited source read and surfaces per-file note when edited file is referenced', async () => {
     await watchEventsOnly();
     // Native facades live only for their request, so intercept the next
     // reader's source read rather than relying on a permanent idle cache.
@@ -191,20 +205,25 @@ describe('raw core MCP data readiness during a real refresh', () => {
     await source.entered;
     edit(); __emitWatchEventForTests(folder, 'api.c');
     source.release();
-    expect(await request).toContain('symbol results may be stale or incomplete');
+    const result = await request;
+    expect(result).toContain('> Note:');
+    expect(result).toContain('api.c');
+    expect(result).not.toContain('⚠️');
   });
 
-  it('keeps relationship warnings after a nonthrowing incomplete synthesis result', async () => {
+  it('keeps relationship absence guards and status reporting after a nonthrowing incomplete synthesis result', async () => {
     edit();
     vi.spyOn(internal().resolver, 'synthesizeIncrementalCCpp').mockRejectedValueOnce(new Error('test synthesis failure'));
     const result = await sync();
     expect(result.complete).toBe(false);
     expect(cg.getIndexDataReadiness()).toMatchObject({ symbolsReady: true, relationshipsReady: false });
     expect(await text('search', { query: 'added' })).not.toContain('⚠️');
-    expect(await text('callers', { symbol: 'target' })).toContain('relationship data is incomplete');
+    expect(await text('callers', { symbol: 'target' })).not.toContain('⚠️');
+    expect(await text('callers', { symbol: 'declaration_only' })).toContain('this is not a completed absence check');
+    expect(await text('status', {})).toContain('**Relationship data:** not ready');
   });
 
-  it('MCP engine retains a warning for complete:false even when sync resolves', async () => {
+  it('MCP engine retains status failure reporting for complete:false without spamming read tools', async () => {
     const engine = new MCPEngine({ watch: false });
     (engine as any).cg = cg;
     (engine as any).toolHandler = handler;
@@ -214,7 +233,8 @@ describe('raw core MCP data readiness during a real refresh', () => {
     });
     (engine as any).catchUpSync();
     await new Promise(resolve => setImmediate(resolve));
-    expect(await text('search', { query: 'target' })).toContain('Startup index refresh was incomplete');
+    expect(await text('search', { query: 'target' })).not.toMatch(/⚠️|Startup index refresh/);
+    expect(await text('status', {})).toMatch(/Startup index refresh was incomplete|\*\*Refresh:\*\* incomplete/);
   });
 
   it('also publishes symbol readiness during full indexing', async () => {
@@ -224,7 +244,8 @@ describe('raw core MCP data readiness during a real refresh', () => {
     await resolution.entered;
     expect(cg.getIndexDataReadiness()).toMatchObject({ symbolsReady: true, relationshipsReady: false });
     expect(await text('search', { query: 'added' })).not.toContain('⚠️');
-    expect(await text('callers', { symbol: 'target' })).toContain('relationship data is incomplete');
+    expect(await text('callers', { symbol: 'declaration_only' })).toContain('this is not a completed absence check');
+    expect(await text('status', {})).toContain('**Relationship data:** not ready');
     resolution.release(); expect((await p).complete).toBe(true);
   });
 
@@ -234,7 +255,8 @@ describe('raw core MCP data readiness during a real refresh', () => {
     const resolution = pause(internal().resolver, 'resolveFilesAndPersist');
     const p = sync(); await resolution.entered;
     expect(cg.getIndexDataReadiness()?.symbolsReady).toBe(false);
-    expect(await text('search', { query: 'added' })).toContain('Index refresh is still running');
+    expect(await text('search', { query: 'added' })).not.toContain('⚠️');
+    expect(await text('status', {})).toContain('**Symbol data:** not ready');
     failure.mockRestore(); resolution.release(); await p;
   });
 
@@ -248,7 +270,8 @@ describe('raw core MCP data readiness during a real refresh', () => {
     handler.setCatchUpGate(p.then(() => undefined));
     await resolution.entered;
     expect(cg.getIndexDataReadiness()?.symbolsReady).toBe(false);
-    expect(await text('search', { query: 'outside_scope' })).toContain('Index refresh is still running');
+    expect(await text('search', { query: 'outside_scope' })).not.toContain('⚠️');
+    expect(await text('status', {})).toContain('**Symbol data:** not ready');
     resolution.release(); await p;
   });
 
@@ -258,10 +281,11 @@ describe('raw core MCP data readiness during a real refresh', () => {
       { code: 'synthesis_failed', severity: 'error', message: 'another refresh failed' },
     ]));
     expect(cg.getIndexDataReadiness()).toMatchObject({ symbolsReady: false, relationshipsReady: false });
-    expect(await text('search', { query: 'target' })).toContain('symbol results may be stale or incomplete');
+    expect(await text('search', { query: 'target' })).not.toContain('⚠️');
+    expect(await text('status', {})).toContain('**Symbol data:** not ready');
   });
 
-  it('does not attach one project refresh warning to a different project', async () => {
+  it('does not attach one project refresh state to a different project', async () => {
     const other = path.join(folder, 'other'); fs.mkdirSync(other);
     fs.writeFileSync(path.join(other, 'other.c'), 'int separate(void) { return 1; }\n');
     const separate = rawCore(other); await separate.indexAll();
@@ -270,6 +294,7 @@ describe('raw core MCP data readiness during a real refresh', () => {
     (handler as any).projectCache.set(other, separate);
     handler.setCatchUpGate(new Promise<void>(() => {}));
     expect(await text('search', { query: 'separate', projectPath: other })).not.toContain('⚠️');
+    expect(await text('status', { projectPath: other })).not.toContain('Index refresh is still running');
   });
 
   it('does not resurrect an old ready state when the watcher stops or restarts', async () => {
@@ -278,21 +303,25 @@ describe('raw core MCP data readiness during a real refresh', () => {
     expect(cg.getIndexDataReadiness()?.symbolsReady).toBe(false);
     cg.unwatch();
     expect(cg.getIndexDataReadiness()?.symbolsReady).toBe(false);
-    expect(await text('search', { query: 'target' })).toContain('symbol results may be stale or incomplete');
+    expect(await text('search', { query: 'target' })).not.toContain('⚠️');
+    expect(await text('status', {})).toContain('**Symbol data:** not ready');
     await watchEventsOnly();
     expect(cg.getIndexDataReadiness()?.symbolsReady).toBe(false);
     expect((await cg.sync()).complete).toBe(true);
     expect(cg.getIndexDataReadiness()?.symbolsReady).toBe(true);
   });
 
-  it('warns relationship queries when changes are still in the watcher debounce window', async () => {
+  it('guards relationship absence while keeping positive hits quiet during watcher debounce', async () => {
     await watchEventsOnly();
     fs.writeFileSync(path.join(folder, 'caller.c'), 'int caller(void) { return 0; }\n');
     __emitWatchEventForTests(folder, 'caller.c');
     expect(cg.isIndexing()).toBe(false);
     const result = await text('callers', { symbol: 'target' });
-    expect(result).toContain('symbol results may be stale or incomplete');
-    expect(result).toContain('caller'); // retain the partial graph, with a warning
+    expect(result).toContain('caller'); // retain the partial graph
+    expect(result).toContain('> Note:'); // caller.c is referenced and pending
+    expect(result).toContain('caller.c');
+    expect(result).not.toContain('⚠️');
+    expect(await text('callers', { symbol: 'declaration_only' })).toContain('this is not a completed absence check');
   });
 });
 
@@ -427,11 +456,13 @@ describe('portable facade public MCP readiness contract', () => {
     __emitWatchEventForTests(folder, 'api.c');
     expect(cg.getIndexDataReadiness()).toMatchObject({ symbolsReady: false, relationshipsReady: false });
     const pending = await text('search', { query: 'target' });
-    expect(pending).toContain('codegraph entries may be stale');
+    expect(pending).toContain('> Note:');
     expect(pending).toContain('api.c');
+    expect(pending).not.toContain('⚠️');
     cg.unwatch();
     expect(cg.getIndexDataReadiness()).toMatchObject({ symbolsReady: false, relationshipsReady: false });
-    expect(await text('search', { query: 'target' })).toContain('symbol results may be stale or incomplete');
+    expect(await text('search', { query: 'target' })).not.toContain('⚠️');
+    expect(await text('status', {})).toContain('**Symbol data:** not ready');
     await cg.watch({ inertForTests: true, debounceMs: 60_000 });
     await cg.waitUntilWatcherReady();
     expect(cg.getIndexDataReadiness()).toMatchObject({ symbolsReady: false, relationshipsReady: false });

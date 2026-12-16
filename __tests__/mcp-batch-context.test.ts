@@ -323,11 +323,12 @@ describe('MCP bounded batch context and literal search', () => {
     expect(names.some((name) => name.startsWith('codegraph_'))).toBe(false);
   });
 
-  it('scopes a stale warning to only the files it names', () => {
+  it('scopes a stale note to only the files it names', () => {
     const banner = formatStaleBanner([
       { path: 'src/stale.cpp', lastSeenMs: Date.now(), indexing: false },
     ]);
-    expect(banner).toMatch(/ONLY the files listed above are stale/i);
+    expect(banner).not.toContain('⚠️');
+    expect(banner).toMatch(/ONLY the files listed above are awaiting sync/i);
     expect(banner).toMatch(/Every unlisted file.*fresh/i);
   });
 
@@ -335,8 +336,8 @@ describe('MCP bounded batch context and literal search', () => {
     const banner = formatStaleBanner([
       { path: 'src/stale.cpp', lastSeenMs: Date.now(), indexing: true },
     ], true);
-    expect(banner).toMatch(/watcher-confirmed stale files/i);
-    expect(banner).toMatch(/additional recently changed files may be stale/i);
+    expect(banner).toMatch(/watcher-confirmed pending files/i);
+    expect(banner).toMatch(/additional recently changed files may be catching up/i);
     expect(banner).not.toMatch(/Every unlisted file.*fresh/i);
   });
 

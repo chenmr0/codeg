@@ -288,9 +288,9 @@ export class MCPEngine {
   /**
    * Reconcile the index with the current filesystem once, right after open —
    * catches edits, adds, deletes, and `git pull`/`checkout` changes made while
-   * no watcher was running. Queries proceed immediately with a project-wide
-   * stale warning while this promise runs in the background. An explicit
-   * positive interaction budget opts into a shared bounded wait.
+   * no watcher was running. Queries proceed immediately while this promise runs
+   * in the background (`status` surfaces refresh state and failures). An
+   * explicit positive interaction budget opts into a shared bounded wait.
    */
   private catchUpSync(): void {
     const cg = this.cg;

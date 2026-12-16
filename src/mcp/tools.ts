@@ -83,9 +83,10 @@ import { formatSourceRange } from '../source-location';
 const MAX_OUTPUT_LENGTH = 15000;
 
 /**
- * Startup catch-up runs in the background by default. Queries use the current
- * index with a freshness warning; callers can explicitly opt into a bounded
- * wait through CODEGRAPH_MCP_CATCHUP_BUDGET_MS.
+ * Startup catch-up runs in the background by default. Ordinary read tools use
+ * the current index without prepending global refresh banners (status reports
+ * refresh state and failures); callers can explicitly opt into a bounded wait
+ * through CODEGRAPH_MCP_CATCHUP_BUDGET_MS.
  */
 export const MCP_CATCH_UP_DEFAULT_BUDGET_MS = 0;
 const MCP_CATCH_UP_MAX_BUDGET_MS = 60_000;
@@ -184,10 +185,38 @@ function isExactSymbolLookup(value: string): boolean {
 }
 
 /**
- * Per-file staleness banner emitted at the top of a tool response when the
+ * Match response delimiters rather than raw substring includes(): prevents a
+ * pending `src/app.ts` from triggering on `src/app.tsx` or `other/src/app.ts`.
+ */
+export function mentionsPath(text: string, relPath: string): boolean {
+  const delimiter = /[\s`"'()[\]{}*]/;
+  for (let at = text.indexOf(relPath); at !== -1; at = text.indexOf(relPath, at + 1)) {
+    if (at > 0 && !delimiter.test(text[at - 1] ?? '')) continue;
+    const end = at + relPath.length;
+    if (end === text.length || delimiter.test(text[end] ?? '')) return true;
+    const suffix = text.slice(end);
+    if (/^:(?:\d+(?::\d+|[-–]\d+)?|未知)?(?=$|[\s`"'()[\]{}*.,;])/.test(suffix)) return true;
+    if (/^\.(?=$|\s)/.test(suffix)) return true;
+    if (/^[,;](?=$|\s)/.test(suffix)) return true;
+  }
+  return false;
+}
+
+/**
+ * Paths already flagged by explore's own on-disk hash drift epilogue, so
+ * withStalenessNotice does not prepend a duplicate or contradictory banner.
+ */
+function extractExploreDriftPaths(text: string): Set<string> {
+  const match = text.match(/^> ⚠ Changed on disk after the last index sync: (.+?)\. Line numbers referencing /m);
+  if (!match?.[1]) return new Set();
+  return new Set(match[1].split(', ').map((entry) => entry.trim()).filter(Boolean));
+}
+
+/**
+ * Per-file staleness note emitted at the top of a tool response when the
  * file watcher has pending events for files referenced by the response.
- * The agent uses this to fall back to Read for those specific files
- * without waiting for the debounced sync (issue #403).
+ * Kept calm and strictly scoped to the listed files so agents do not abandon
+ * CodeGraph for unrelated files (issue #403).
  */
 export function formatStaleBanner(
   stale: PendingFile[],
@@ -197,15 +226,14 @@ export function formatStaleBanner(
   const lines = stale.map((p) => {
     const ageMs = Math.max(0, now - p.lastSeenMs);
     const label = p.indexing ? 'indexing in progress' : 'pending sync';
-    return `  - ${p.path} (edited ${ageMs}ms ago, ${label})`;
+    return `>   - ${p.path} (edited ${ageMs}ms ago, ${label})`;
   });
   const scope = startupCatchUpPending
-    ? 'These are watcher-confirmed stale files. Startup index refresh is also unfinished, so additional recently changed files may be stale. '
-    : 'Scope: ONLY the files listed above are stale; do not treat any other indexed file as stale. ' +
+    ? '> These are watcher-confirmed pending files. Background startup refresh is also in progress, so additional recently changed files may be catching up. '
+    : '> Scope: ONLY the files listed above are awaiting sync; do not treat any other indexed file as stale. ' +
       'Every unlisted file in this response is fresh. ';
   return (
-    '⚠️ Some files referenced below were edited since the last index sync — ' +
-    'their codegraph entries may be stale:\n' +
+    '> Note: Some files referenced below were edited since the last index sync and are auto-syncing in the background:\n' +
     lines.join('\n') +
     `\n${scope}` +
     'For accurate content of a listed file, read only the required range directly.'
@@ -993,8 +1021,8 @@ export class ToolHandler {
   private worktreeMismatchCache: Map<string, WorktreeIndexMismatch | null> = new Map();
   // Shared startup-reconcile state. Queries proceed immediately by default;
   // an explicit positive budget makes requests share one wait deadline.
-  // Background sync keeps a project-wide stale notice visible until completion,
-  // including failures instead of blessing the previous index as fresh.
+  // Refresh status and failures are surfaced in `status` (and suppress
+  // authoritative absence claims), without spamming banners on read tools.
   private catchUpState: CatchUpState | null = null;
   // Daemon sessions may execute concurrently. AsyncLocalStorage keeps one
   // request's cancellation signal attached to its raw-evidence subprocess
@@ -1064,9 +1092,9 @@ export class ToolHandler {
   }
 
   /**
-   * Engine-only: register background catch-up and track its freshness warning.
-   * Queries proceed immediately unless a positive wait budget is configured.
-   * Rejections never become tool errors, but remain visible as a warning.
+   * Engine-only: register background catch-up and track its state for `status`
+   * and absence-claim guards. Queries proceed immediately unless a positive
+   * wait budget is configured. Rejections never become tool errors.
    */
   setCatchUpGate(p: Promise<void | CatchUpOutcome> | null, budgetMs?: number): void {
     const previous = this.catchUpState;
@@ -1593,6 +1621,7 @@ export class ToolHandler {
     result: ToolResult,
     projectPath?: string,
     startupCatchUpPending = false,
+    dedupeExploreDrift = false,
   ): ToolResult {
     if (result.isError) return result;
 
@@ -1634,12 +1663,11 @@ export class ToolHandler {
     if (!first || first.type !== 'text') return result;
 
     const text = first.text;
+    const exploreDriftPaths = dedupeExploreDrift ? extractExploreDriftPaths(text) : null;
     const inResponse: PendingFile[] = [];
     for (const p of pending) {
-      // Substring match against the project-relative POSIX path — that's
-      // exactly the format both the watcher and every codegraph response
-      // emit, so a plain includes() is sufficient and avoids regex pitfalls.
-      if (text.includes(p.path)) inResponse.push(p);
+      if (exploreDriftPaths?.has(p.path)) continue;
+      if (mentionsPath(text, p.path)) inResponse.push(p);
     }
 
     if (inResponse.length === 0) return result;
@@ -1691,58 +1719,6 @@ export class ToolHandler {
   private effectiveCatchUpAdmission(admission: CatchUpAdmission | null | undefined): CatchUpAdmission | null {
     if (!admission) return null;
     return this.isCatchUpNoOpComplete(admission) ? null : admission;
-  }
-
-  /** Prefix a successful result whose request was released before catch-up completed. */
-  private withCatchUpNotice(
-    result: ToolResult,
-    admission: CatchUpAdmission | null,
-  ): ToolResult {
-    if (result.isError) return result;
-    const effectiveAdmission = this.effectiveCatchUpAdmission(admission);
-    const view = this.dataView.getStore();
-    let readiness = view?.readiness;
-    const current = view?.readinessGraph?.getIndexDataReadiness?.();
-    if (!readiness && view?.observed && current && (
-      current.generation !== view.observed.generation ||
-      (view.observed.symbolsReady && !current.symbolsReady) ||
-      (view.observed.relationshipsReady && !current.relationshipsReady)
-    )) readiness = { generation: view.observed.generation, symbolsReady: false, relationshipsReady: false };
-    let notice: string;
-    if (readiness && view) {
-      const latest = view.readinessGraph?.getIndexDataReadiness?.();
-      const symbolsReady = readiness.symbolsReady && latest?.symbolsReady &&
-        latest.generation === readiness.generation;
-      const relationshipsReady = symbolsReady && readiness.relationshipsReady && latest?.relationshipsReady;
-      if (symbolsReady && (view.symbolsOnly || relationshipsReady)) return result;
-      notice = symbolsReady
-        ? '⚠️ Symbol data is ready; relationship data is incomplete. Call, definition and dependency results may be incomplete.'
-        : effectiveAdmission ? formatCatchUpNotice(effectiveAdmission)
-          : '⚠️ Index refresh is unfinished; symbol results may be stale or incomplete.';
-    } else {
-      if (!effectiveAdmission) return result;
-      notice = formatCatchUpNotice(effectiveAdmission);
-    }
-    const [first, ...rest] = result.content;
-    if (!first || first.type !== 'text') return result;
-    return {
-      ...result,
-      content: [{
-        type: 'text',
-        text: `${notice}\n\n${first.text}`,
-      }, ...rest],
-    };
-  }
-
-  /** Keep legacy coverage uncertainty distinct from an unfinished refresh. */
-  private withLegacyCoverageNotice(result: ToolResult): ToolResult {
-    if (result.isError || !this.legacyCoverageUnverified()) return result;
-    const [first, ...rest] = result.content;
-    if (!first || first.type !== 'text') return result;
-    return {
-      ...result,
-      content: [{ type: 'text', text: `${LEGACY_INDEX_COVERAGE_NOTICE}\n\n${first.text}` }, ...rest],
-    };
   }
 
   /**
@@ -1882,16 +1858,20 @@ export class ToolHandler {
           return this.errorResult(`Unknown tool: ${toolName}`);
       }
       const withWorktree = this.withWorktreeNotice(result, args.projectPath as string | undefined);
-      const effectiveAdmission = this.effectiveCatchUpAdmission(view.admission);
       const latestReadiness = view.readinessGraph?.getIndexDataReadiness?.();
       const symbolsReady = view.readiness?.symbolsReady && latestReadiness?.symbolsReady &&
         view.readiness.generation === latestReadiness.generation;
-      const withFileStaleness = symbolsReady ? withWorktree : this.withStalenessNotice(
+      // Project-wide refresh/readiness and legacy coverage notices live in
+      // `status` and stderr rather than prepending noisy banners on every read
+      // call (which causes agents on large repos to abandon CodeGraph). Inline
+      // absence-claim guards (`relationshipsPending` / `legacyCoverageUnverified`)
+      // and per-file staleness notes still protect accuracy where needed.
+      return symbolsReady ? withWorktree : this.withStalenessNotice(
         withWorktree,
         args.projectPath as string | undefined,
-        effectiveAdmission != null,
+        false,
+        toolName === 'explore',
       );
-      return this.withLegacyCoverageNotice(this.withCatchUpNotice(withFileStaleness, effectiveAdmission));
     } catch (err) {
       return this.errorResult(`Tool execution failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -4016,9 +3996,11 @@ export class ToolHandler {
         `**Relationship data:** ${readiness.relationshipsReady
           ? this.legacyCoverageUnverified() ? 'available (legacy synthesis coverage unverified)' : 'ready'
           : 'not ready'}`, '');
-      if (effectiveAdmission?.status === 'failed') {
+      if (effectiveAdmission?.status === 'failed' && (!readiness.symbolsReady || !readiness.relationshipsReady)) {
         const detail = effectiveAdmission.error?.replace(/\s+/g, ' ').trim().slice(0, 300);
         lines.push(`**Refresh:** incomplete${detail ? ` — ${detail}` : ''}`, '');
+      } else if (effectiveAdmission?.status === 'running' && (!readiness.symbolsReady || !readiness.relationshipsReady)) {
+        lines.push('**Refresh:** running', '');
       }
     } else if (effectiveAdmission) {
       lines.push(
