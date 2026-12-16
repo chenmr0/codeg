@@ -7,6 +7,8 @@ export type StemCategory = 'domain' | 'engineering' | 'standard';
 
 export type VerificationStatus = 'verified' | 'conventional' | 'needs_review' | 'unverified';
 
+export type GlossaryConfidence = 'high' | 'medium' | 'low';
+
 export type VerificationMatchKind =
   | 'exact_word'
   | 'prefix_match'
@@ -45,6 +47,8 @@ export interface SampleSymbolContext {
   docstring?: string;
   /** Nearby inline / preceding comments or log strings from source */
   nearbyComments?: string[];
+  /** Compact source code excerpt around the symbol definition for grounding */
+  snippet?: string;
   /** Parent struct/enum/class name if member */
   parentName?: string;
   /** Sibling member names (struct fields / enum values / class methods) */
@@ -73,6 +77,8 @@ export interface StemCandidate {
   priorityScore: number;
   /** Example original forms (e.g., FAR, far, Far) */
   exampleForms: string[];
+  /** Targeted excerpts matched from module/parent DESIGN.md mentioning this stem */
+  designDocEvidence?: string[];
   /** Sampled CodeGraph co-occurrence contexts for LLM grounding */
   samples: SampleSymbolContext[];
   /** Deterministic context fingerprint for caching/resumability */
@@ -92,6 +98,10 @@ export interface ScopeSummary {
   symbolCount: number;
   /** Representative filenames for LLM domain framing */
   sampleFiles: string[];
+  /** Relative path to module DESIGN.md (or parent DESIGN.md) when present */
+  designDocPath?: string;
+  /** Extracted compact summary of module DESIGN.md for scope-level grounding */
+  designDocSummary?: string;
   /** Ranked stem candidates extracted for this scope */
   candidates: StemCandidate[];
 }
@@ -114,8 +124,8 @@ export interface RawStemExpansion {
   english: string;
   zh: string;
   aliases: string[];
-  definition: string;
-  confidence?: 'high' | 'medium' | 'low';
+  definition?: string;
+  confidence?: GlossaryConfidence;
   evidence?: string;
 }
 
@@ -129,7 +139,7 @@ export interface GlossaryTermEntry {
   english: string;
   /** Primary Chinese business term */
   zh: string;
-  /** Concise domain definition */
+  /** Optional concise domain definition (empty string when omitted in compact YAML) */
   definition: string;
   /** All searchable aliases: stem, uppercase stem, English full/short, Chinese synonyms/colloquialisms */
   aliases: string[];
@@ -139,6 +149,10 @@ export interface GlossaryTermEntry {
   verification: VerificationStatus;
   /** Why verification passed or failed */
   verificationReason?: string;
+  /** LLM grounding confidence (`high` | `medium` | `low`) */
+  confidence?: GlossaryConfidence;
+  /** Short provenance clue explaining how the term was grounded (e.g. DESIGN.md / comment / code) */
+  evidence?: string;
   /** Symbol frequency in this scope when generated */
   frequency?: number;
   /** Top representative symbols containing this stem */
@@ -226,6 +240,8 @@ export interface GlossaryGenerationOptions {
   excludePatterns?: string[];
   includeGenerated?: boolean;
   scopeDepth?: number;
+  /** Repository-wide total stem budget across `_global` + all subsystem scopes (default: 1000; 0 = unlimited). */
+  maxTotalStems?: number;
   maxStemsPerScope?: number;
   maxGlobalStems?: number;
   minFreq?: number;
@@ -234,6 +250,10 @@ export interface GlossaryGenerationOptions {
   batchSize?: number;
   concurrency?: number;
   retryFailedVerification?: boolean;
+  /** Request and persist verbose per-term `definition` sentences (default: false to save ~40% LLM output tokens). */
+  withDefinition?: boolean;
+  /** Persist `sampleSymbols` lists inside generated YAML files (default: false for compact YAML). */
+  includeSampleSymbols?: boolean;
   emitInRepo?: boolean;
   refreshCache?: boolean;
   /** Keep existing verified/reviewed terms & untouched scopes; only expand newly discovered stems */
@@ -259,6 +279,7 @@ export interface GlossaryMatch {
   scopePaths: string[];
   category: 'domain' | 'engineering';
   verification: VerificationStatus;
+  confidence?: GlossaryConfidence;
   matchStrength: number;
   matchSource?: GlossaryMatchSource;
 }

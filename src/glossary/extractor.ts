@@ -28,6 +28,11 @@ import type {
 } from './types';
 
 export const GLOBAL_SCOPE_ID = '_global';
+export const DEFAULT_MAX_TOTAL_STEMS = 1000;
+
+const HAS_CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+const DESIGN_DOC_FILENAMES = ['DESIGN.md', 'design.md'] as const;
+const MAX_DESIGN_DOC_BYTES = 2 * 1024 * 1024;
 
 /**
  * Container directories under which immediate subdirectories represent
@@ -88,6 +93,8 @@ export interface ExtractOptions {
   excludePatterns?: string[];
   includeGenerated?: boolean;
   scopeDepth?: number;
+  /** Repository-wide cap on total selected `(scope, stem)` candidates (default: 1000; 0 = unlimited). */
+  maxTotalStems?: number;
   maxStemsPerScope?: number;
   maxGlobalStems?: number;
   minFreq?: number;
@@ -184,6 +191,8 @@ function adaptivelySplitMegaScopes(
   activeFiles: Array<{ rawPath: string; normPath: string }>,
   fileScopeMap: Map<string, string>,
   scopeFileLists: Map<string, string[]>,
+  anchoredScopes: ReadonlySet<string> = new Set(),
+  resolveBaseScope: (normPath: string) => string = (normPath) => detectScopeForPath(normPath),
 ): number {
   let splitCount = 0;
   const promotedSplits = new Map<string, { effectivePrefix: string; children: Set<string> }>();
@@ -207,6 +216,7 @@ function adaptivelySplitMegaScopes(
 
     for (const [scopeId, files] of scopeFileLists) {
       if (scopeId === GLOBAL_SCOPE_ID) continue;
+      if (anchoredScopes.has(scopeId)) continue;
       if (promotedSplits.has(scopeId)) continue;
       const baseDepth = scopeId.split('/').length;
       // Depth-2 containers split at >= 180 files so imbalanced containers (`lib/src`, `lib/include`)
@@ -279,7 +289,7 @@ function adaptivelySplitMegaScopes(
     scopeFileLists.clear();
     fileScopeMap.clear();
     for (const { rawPath, normPath } of activeFiles) {
-      let scope = detectScopeForPath(normPath);
+      let scope = resolveBaseScope(normPath);
       for (let hop = 0; hop < ADAPTIVE_SPLIT_MAX_DEPTH; hop++) {
         const rule = promotedSplits.get(scope);
         if (!rule) break;
@@ -421,14 +431,346 @@ function detectGeneratedSubtrees(
   return generatedDirs;
 }
 
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function findDesignDocInDir(projectRoot: string, relDir: string): string | null {
+  const absDir = relDir ? path.join(projectRoot, relDir) : projectRoot;
+  for (const name of DESIGN_DOC_FILENAMES) {
+    const abs = path.join(absDir, name);
+    try {
+      const stat = fs.statSync(abs);
+      if (stat.isFile() && stat.size > 0 && stat.size <= MAX_DESIGN_DOC_BYTES) {
+        return relDir ? `${relDir}/${name}` : name;
+      }
+    } catch {
+      // Ignore missing or unreadable file
+    }
+  }
+  return null;
+}
+
 /**
- * Read nearby source lines around `startLine` to capture C/C++ inline comments
- * (e.g., `/* hash table (UPF-N4-SEID) *\/`), preceding comments, and nearby
- * descriptive log strings (`ogs_error("...")`).
+ * Discover module directories (depth 1..4 relative to `projectRoot`) that contain
+ * a `DESIGN.md` directly inside them. Only checks directories that actually appear
+ * along active indexed file paths so discovery stays O(unique dirs) with zero disk walk.
+ */
+function findDesignDocAnchorDirs(
+  projectRoot: string,
+  activeNormPaths: string[],
+): Map<string, string> {
+  const candidateDirs = new Set<string>();
+  for (const norm of activeNormPaths) {
+    const parts = norm.split('/').filter(Boolean);
+    const maxDepth = Math.min(4, parts.length - 1);
+    for (let d = 1; d <= maxDepth; d++) {
+      candidateDirs.add(parts.slice(0, d).join('/'));
+    }
+  }
+
+  const anchors = new Map<string, string>();
+  for (const dir of candidateDirs) {
+    const docRel = findDesignDocInDir(projectRoot, dir);
+    if (docRel) {
+      anchors.set(dir, docRel);
+    }
+  }
+  return anchors;
+}
+
+function resolveAnchorScopeForPath(
+  normPath: string,
+  designDocAnchors: ReadonlyMap<string, string>,
+): string | null {
+  if (designDocAnchors.size === 0) return null;
+  const parts = normPath.split('/').filter(Boolean);
+  const maxDepth = Math.min(4, parts.length - 1);
+  // Deepest matching DESIGN.md directory owns the file (e.g. `hert_crsp/mm` over `hert_crsp`)
+  for (let d = maxDepth; d >= 1; d--) {
+    const dir = parts.slice(0, d).join('/');
+    if (designDocAnchors.has(dir)) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+interface ParsedDesignDocLine {
+  text: string;
+  sectionTitle: string;
+  inGlossarySection: boolean;
+  isTableOrDef: boolean;
+  hasCjk: boolean;
+}
+
+interface ParsedDesignDoc {
+  relPath: string;
+  summary: string;
+  lines: ParsedDesignDocLine[];
+}
+
+const DESIGN_OVERVIEW_SECTION_RE =
+  /概述|简介|背景|职责|定位|功能|模块|总体|架构|设计目标|核心概念|基本概念|术语|缩略语|名词|缩写|定义|overview|summary|intro|background|architecture|responsibilit|concept|glossary|abbreviat|acronym|terminology/i;
+
+const DESIGN_GLOSSARY_SECTION_RE =
+  /术语|缩略语|名词|缩写|词表|glossary|abbreviat|acronym|terminology/i;
+
+function detectDesignDocHeading(line: string): string | null {
+  const md = line.match(/^#{1,4}\s+(.+?)\s*#*$/);
+  if (md?.[1]) return md[1].trim();
+  const bracket = line.match(/^[【\[]([^】\]]{2,32})[】\]]\s*$/);
+  if (bracket?.[1]) return bracket[1].trim();
+  const numbered = line.match(/^(?:\d+(?:\.\d+){0,2}|[一二三四五六七八九十]+)[、.\s]+([^\s].{1,36})$/);
+  if (numbered?.[1] && !/[;；。，,]$/.test(numbered[1])) return numbered[1].trim();
+  return null;
+}
+
+function cleanDocLine(raw: string): string {
+  return raw
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/<\/?[a-z][^>]*>/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isDecorativeDocLine(line: string): boolean {
+  if (!line) return true;
+  if (/^[-=*_~`|:\s+]{3,}$/.test(line)) return true;
+  // Pure ASCII diagram borders
+  if (/^[|+\\/\-=─│┌┐└┘├┤┬┴┼\s]{5,}$/.test(line)) return true;
+  return false;
+}
+
+/**
+ * Deterministic two-layer reader for module-level `DESIGN.md` documents:
+ *   1. Scope-level compact overview (title + overview/architecture/glossary headings, <= 1000 chars)
+ *   2. Per-stem targeted evidence lookup (top 3 matching table rows / definition lines, <= 160 chars each)
+ */
+class DesignDocReader {
+  private readonly docCache = new Map<string, ParsedDesignDoc | null>();
+  private readonly dirDocCache = new Map<string, string | null>();
+
+  constructor(
+    private readonly projectRoot: string,
+    initialAnchors?: ReadonlyMap<string, string>,
+  ) {
+    if (initialAnchors) {
+      for (const [dir, relPath] of initialAnchors) {
+        this.dirDocCache.set(dir, relPath);
+      }
+    }
+  }
+
+  private getDocPathForDir(relDir: string): string | null {
+    const cached = this.dirDocCache.get(relDir);
+    if (cached !== undefined) return cached;
+    const found = findDesignDocInDir(this.projectRoot, relDir);
+    this.dirDocCache.set(relDir, found);
+    return found;
+  }
+
+  private getCandidateDocPaths(scopeId: string): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const pushDir = (dir: string) => {
+      const rel = this.getDocPathForDir(dir);
+      if (rel && !seen.has(rel)) {
+        seen.add(rel);
+        out.push(rel);
+      }
+    };
+
+    if (scopeId !== GLOBAL_SCOPE_ID) {
+      const parts = scopeId.split('/').filter(Boolean);
+      for (let d = parts.length; d >= 1; d--) {
+        pushDir(parts.slice(0, d).join('/'));
+      }
+    }
+    pushDir('');
+    return out;
+  }
+
+  private loadDoc(relPath: string): ParsedDesignDoc | null {
+    const cached = this.docCache.get(relPath);
+    if (cached !== undefined) return cached;
+
+    try {
+      const abs = path.join(this.projectRoot, relPath);
+      const raw = fs.readFileSync(abs, 'utf8').replace(/^\uFEFF/, '');
+      const rawLines = raw.split(/\r?\n/);
+
+      let inFence = false;
+      let currentSection = '';
+      let inOverviewSection = false;
+      let inGlossarySection = false;
+      let docTitle = '';
+      const overviewChunks: string[] = [];
+      const fallbackLeadChunks: string[] = [];
+      const parsedLines: ParsedDesignDocLine[] = [];
+
+      for (const rawLine of rawLines) {
+        const trimmed = rawLine.trim();
+        if (/^```|^~~~/.test(trimmed)) {
+          inFence = !inFence;
+          continue;
+        }
+        if (isDecorativeDocLine(trimmed)) continue;
+
+        const heading = !inFence ? detectDesignDocHeading(trimmed) : null;
+        if (heading) {
+          if (!docTitle) docTitle = heading;
+          currentSection = heading;
+          inOverviewSection = DESIGN_OVERVIEW_SECTION_RE.test(heading);
+          inGlossarySection = DESIGN_GLOSSARY_SECTION_RE.test(heading);
+          if (inOverviewSection && overviewChunks.join('\n').length < 950) {
+            overviewChunks.push(`[${heading}]`);
+          }
+          parsedLines.push({
+            text: heading,
+            sectionTitle: currentSection,
+            inGlossarySection,
+            isTableOrDef: false,
+            hasCjk: HAS_CJK_RE.test(heading),
+          });
+          continue;
+        }
+
+        const cleaned = cleanDocLine(trimmed);
+        if (cleaned.length < 3) continue;
+        const hasCjk = HAS_CJK_RE.test(cleaned);
+        const isTableRow = cleaned.includes('|') && cleaned.split('|').filter(s => s.trim()).length >= 2;
+        const isKeyValueDef =
+          /^(?:[-*•]\s*)?(?:\*\*)?[A-Za-z][A-Za-z0-9_/-]{1,24}(?:\*\*)?\s*(?:[:：\-—]|（|\()/.test(cleaned);
+
+        if (!inFence) {
+          if (inOverviewSection && overviewChunks.join('\n').length < 950) {
+            overviewChunks.push(cleaned.slice(0, 180));
+          }
+          if (fallbackLeadChunks.join('\n').length < 750) {
+            fallbackLeadChunks.push(cleaned.slice(0, 180));
+          }
+        }
+
+        // Index prose, tables, lists, and commented code lines for per-stem lookup
+        if (!inFence || hasCjk || isTableRow || isKeyValueDef) {
+          parsedLines.push({
+            text: cleaned,
+            sectionTitle: currentSection,
+            inGlossarySection,
+            isTableOrDef: isTableRow || isKeyValueDef,
+            hasCjk,
+          });
+        }
+      }
+
+      const summaryParts: string[] = [];
+      if (docTitle) summaryParts.push(`Title: ${docTitle}`);
+      const primaryBody = overviewChunks.join('\n').trim();
+      const leadBody = fallbackLeadChunks.join('\n').trim();
+      if (primaryBody.length >= 120) {
+        summaryParts.push(primaryBody);
+      } else if (leadBody) {
+        if (primaryBody) summaryParts.push(primaryBody);
+        summaryParts.push(leadBody);
+      }
+
+      const summary = summaryParts.join('\n').slice(0, 1000).trim();
+      const parsed: ParsedDesignDoc = { relPath, summary, lines: parsedLines };
+      this.docCache.set(relPath, parsed);
+      return parsed;
+    } catch {
+      this.docCache.set(relPath, null);
+      return null;
+    }
+  }
+
+  getScopeDesignInfo(scopeId: string): { path: string; summary: string } | null {
+    const candidates = this.getCandidateDocPaths(scopeId);
+    for (const rel of candidates) {
+      const doc = this.loadDoc(rel);
+      if (doc && doc.summary) {
+        return { path: doc.relPath, summary: doc.summary };
+      }
+    }
+    return null;
+  }
+
+  findStemEvidence(scopeId: string, stem: string, maxItems = 3): string[] {
+    if (!stem || stem.length < 2) return [];
+    const docPaths = this.getCandidateDocPaths(scopeId);
+    if (docPaths.length === 0) return [];
+
+    const stemEsc = escapeRegExp(stem);
+    const reAny = new RegExp(`(?<![A-Za-z0-9])${stemEsc}(?![A-Za-z0-9])`, 'i');
+    const upperStem = stem.toUpperCase();
+    const reUpper = new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(upperStem)}(?![A-Za-z0-9])`);
+    const isShortStem = stem.length <= 2;
+
+    const scored: Array<{ text: string; score: number }> = [];
+    const seen = new Set<string>();
+
+    for (let docIdx = 0; docIdx < docPaths.length; docIdx++) {
+      const doc = this.loadDoc(docPaths[docIdx]!);
+      if (!doc) continue;
+      // Prefer the module's own DESIGN.md over parent/root DESIGN.md
+      const docLocalityBonus = docIdx === 0 ? 3 : 0;
+
+      for (const line of doc.lines) {
+        if (!reAny.test(line.text)) continue;
+        const hasUpper = reUpper.test(line.text);
+        if (isShortStem && !hasUpper && !line.isTableOrDef && !line.inGlossarySection) {
+          continue;
+        }
+        if (line.text.length < 6) continue;
+
+        let score = docLocalityBonus;
+        if (line.isTableOrDef) score += 5;
+        if (line.hasCjk) score += 4;
+        if (line.inGlossarySection) score += 3;
+        if (hasUpper) score += 2;
+        if (/[（(][^）)]{2,60}[）)]/.test(line.text)) score += 1.5;
+        // Prefer concise high-density lines over huge paragraphs
+        if (line.text.length <= 160) score += 1;
+        else if (line.text.length > 320) score -= 1;
+
+        const excerpt = extractFocusedExcerpt(line.text, reAny, 160);
+        const dedupeKey = excerpt.toLowerCase();
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        scored.push({ text: excerpt, score });
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score || a.text.length - b.text.length);
+    return scored.slice(0, maxItems).map(s => s.text);
+  }
+}
+
+function extractFocusedExcerpt(text: string, matchRe: RegExp, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  const m = matchRe.exec(text);
+  if (!m) return `${text.slice(0, maxLen - 1)}…`;
+  const center = m.index + Math.floor(m[0].length / 2);
+  let start = Math.max(0, center - Math.floor(maxLen * 0.35));
+  let end = Math.min(text.length, start + maxLen);
+  if (end - start < maxLen && start > 0) {
+    start = Math.max(0, end - maxLen);
+  }
+  const slice = text.slice(start, end).trim();
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < text.length ? '…' : '';
+  return `${prefix}${slice}${suffix}`;
+}
+
+/**
+ * Read nearby source lines around `startLine` to capture multi-line & inline
+ * C/C++/Python/Lua comments, Chinese & English log strings, and compact code snippets.
  */
 class SourceCommentReader {
   private readonly cache = new Map<string, string[] | null>();
-  private readonly maxCachedFiles = 300;
+  private readonly maxCachedFiles = 400;
 
   constructor(private readonly projectRoot: string) {}
 
@@ -436,24 +778,56 @@ class SourceCommentReader {
     const lines = this.getLines(relPath);
     if (!lines || lines.length === 0) return [];
 
-    const clues: string[] = [];
+    const cjkClues: string[] = [];
+    const otherClues: string[] = [];
     const seen = new Set<string>();
     const addClue = (text: string) => {
       const cleaned = text.replace(/\s+/g, ' ').trim();
-      if (cleaned.length < 3 || cleaned.length > 180) return;
+      if (cleaned.length < 3 || cleaned.length > 220) return;
       // Skip license / boilerplate / guard comments
       if (/copyright|spdx|license|gnu\s+affero|all\s+rights\s+reserved|warranty/i.test(cleaned)) return;
       if (seen.has(cleaned)) return;
       seen.add(cleaned);
-      clues.push(cleaned);
+      if (HAS_CJK_RE.test(cleaned)) cjkClues.push(cleaned);
+      else otherClues.push(cleaned);
     };
 
-    // 1. Check up to 3 lines immediately preceding startLine for comments
     const idx0 = Math.max(0, startLine - 1);
-    for (let i = Math.max(0, idx0 - 3); i < idx0; i++) {
-      const line = lines[i] ?? '';
-      const comment = extractCommentFromLine(line);
-      if (comment) addClue(comment);
+
+    // 1. Collect contiguous preceding comments (including multi-line C/C++ /* ... */ blocks), up to 8 lines back
+    const precedingLines: string[] = [];
+    let inMultiLineBlock = false;
+    for (let i = idx0 - 1; i >= Math.max(0, idx0 - 8); i--) {
+      const raw = (lines[i] ?? '').trim();
+      if (!raw) {
+        if (precedingLines.length > 0 && !inMultiLineBlock) break;
+        continue;
+      }
+      if (inMultiLineBlock) {
+        const cleaned = cleanBlockCommentLine(raw);
+        if (cleaned) precedingLines.unshift(cleaned);
+        if (raw.includes('/*')) inMultiLineBlock = false;
+        continue;
+      }
+      const single = extractCommentFromLine(raw);
+      if (single && isPureCommentLine(raw)) {
+        precedingLines.unshift(single);
+        continue;
+      }
+      if (raw.endsWith('*/') && !raw.includes('/*')) {
+        inMultiLineBlock = true;
+        const cleaned = cleanBlockCommentLine(raw);
+        if (cleaned) precedingLines.unshift(cleaned);
+        continue;
+      }
+      // Allow stepping over a single C preprocessor directive or attribute right above the symbol
+      if (/^#(?:if|ifdef|ifndef|endif|pragma)|^__attribute__|^\[\[/.test(raw) && precedingLines.length === 0) {
+        continue;
+      }
+      break;
+    }
+    if (precedingLines.length > 0) {
+      addClue(precedingLines.join(' ').slice(0, 210));
     }
 
     // 2. Check the declaration line itself for trailing inline comment
@@ -461,22 +835,86 @@ class SourceCommentReader {
     const inlineComment = extractCommentFromLine(declLine);
     if (inlineComment) addClue(inlineComment);
 
-    // 3. For functions/structs, scan first ~12 lines inside body for brief comment or descriptive log string
-    const scanEnd = Math.min(lines.length - 1, Math.min(Math.max(idx0, endLine - 1), idx0 + 12));
-    for (let i = idx0 + 1; i <= scanEnd && clues.length < 3; i++) {
+    // 3. Scan first ~16 lines inside body for comments (single or multi-line) and Chinese/English log strings
+    const scanEnd = Math.min(lines.length - 1, Math.min(Math.max(idx0, endLine - 1), idx0 + 16));
+    let bodyBlockParts: string[] = [];
+    let inBodyBlock = false;
+    for (let i = idx0 + 1; i <= scanEnd && cjkClues.length + otherClues.length < 5; i++) {
       const line = lines[i] ?? '';
+      const trimmed = line.trim();
+      if (inBodyBlock) {
+        const cleaned = cleanBlockCommentLine(trimmed);
+        if (cleaned) bodyBlockParts.push(cleaned);
+        if (trimmed.includes('*/')) {
+          inBodyBlock = false;
+          if (bodyBlockParts.length > 0) addClue(bodyBlockParts.join(' ').slice(0, 210));
+          bodyBlockParts = [];
+        }
+        continue;
+      }
+      if (trimmed.includes('/*') && !trimmed.includes('*/')) {
+        inBodyBlock = true;
+        const afterOpen = trimmed.slice(trimmed.indexOf('/*'));
+        const cleaned = cleanBlockCommentLine(afterOpen);
+        bodyBlockParts = cleaned ? [cleaned] : [];
+        continue;
+      }
       const c = extractCommentFromLine(line);
-      if (c) addClue(c);
-      else {
-        // Capture informative C string literals in error/debug logs (e.g. "No PFCP FAR context")
-        const strMatch = line.match(/"([A-Za-z][A-Za-z0-9 _\-/:()]{5,90})"/);
+      if (c) {
+        addClue(c);
+      } else {
+        // Capture Chinese string literals (logs, error messages, alarm descriptions)
+        const cjkStrMatch = line.match(/"([^"\r\n]*[\u3400-\u9fff][^"\r\n]*)"/);
+        if (cjkStrMatch?.[1] && cjkStrMatch[1].trim().length >= 2 && cjkStrMatch[1].length <= 140) {
+          addClue(`log: "${cjkStrMatch[1].trim()}"`);
+          continue;
+        }
+        // Capture informative English string literals in error/debug logs
+        const strMatch = line.match(/"([A-Za-z][A-Za-z0-9 _\-/:()]{5,110})"/);
         if (strMatch?.[1] && !strMatch[1].includes('%s%s') && /[a-z]{3,}/.test(strMatch[1])) {
           addClue(`log: "${strMatch[1]}"`);
         }
       }
     }
+    if (bodyBlockParts.length > 0) {
+      addClue(bodyBlockParts.join(' ').slice(0, 210));
+    }
 
-    return clues.slice(0, 3);
+    return [...cjkClues, ...otherClues].slice(0, 3);
+  }
+
+  /**
+   * Extract a compact 6–10 line source excerpt around a symbol definition
+   * (<= 350 chars) so the LLM can inspect struct fields, enum entries, or body logic directly.
+   */
+  getCodeSnippet(relPath: string, startLine: number, endLine: number, maxLines = 10, maxChars = 350): string | undefined {
+    const lines = this.getLines(relPath);
+    if (!lines || lines.length === 0 || startLine < 1) return undefined;
+    const idx0 = Math.max(0, startLine - 1);
+    const lastIdx = Math.min(lines.length - 1, Math.max(idx0, endLine - 1), idx0 + maxLines + 3);
+    if (lastIdx <= idx0) return undefined;
+
+    const collected: string[] = [];
+    let totalLen = 0;
+    for (let i = idx0; i <= lastIdx && collected.length < maxLines; i++) {
+      const raw = lines[i] ?? '';
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      // Preserve light indentation (2 spaces) for inner lines while keeping compact width
+      const indent = i > idx0 && /^\s+/.test(raw) ? '  ' : '';
+      const compactLine = `${indent}${trimmed.replace(/\s{2,}/g, ' ')}`;
+      if (totalLen + compactLine.length + 1 > maxChars) {
+        if (collected.length === 0) {
+          collected.push(compactLine.slice(0, maxChars));
+        }
+        break;
+      }
+      collected.push(compactLine);
+      totalLen += compactLine.length + 1;
+    }
+
+    if (collected.length <= 1) return undefined;
+    return collected.join('\n');
   }
 
   private getLines(relPath: string): string[] | null {
@@ -504,16 +942,47 @@ class SourceCommentReader {
   }
 }
 
+function cleanBlockCommentLine(raw: string): string {
+  return raw
+    .replace(/^\/\*\*?/, '')
+    .replace(/\*\/$/, '')
+    .replace(/^\s*\*+\s?/, '')
+    .replace(/^(?:@|\\)(?:brief|details|note|desc)\s+/i, '')
+    .trim();
+}
+
+function isPureCommentLine(trimmed: string): boolean {
+  return (
+    trimmed.startsWith('//') ||
+    (trimmed.startsWith('/*') && trimmed.endsWith('*/')) ||
+    trimmed.startsWith('--') ||
+    (trimmed.startsWith('#') && !/^#(?:include|define|if|ifdef|ifndef|elif|else|endif|pragma|undef|error|warning|line)\b/.test(trimmed))
+  );
+}
+
 function extractCommentFromLine(line: string): string | null {
   const blockMatch = line.match(/\/\*\*?\s*(.*?)\s*\*\//);
   if (blockMatch?.[1]) {
-    const txt = blockMatch[1].replace(/^\*+\s*/, '').trim();
-    if (txt.length >= 3) return txt;
+    const txt = blockMatch[1].replace(/^\*+\s*/, '').replace(/^(?:@|\\)(?:brief|details|note)\s+/i, '').trim();
+    if (txt.length >= 2) return txt;
   }
   const slashMatch = line.match(/\/\/\/?\s*(.+)$/);
   if (slashMatch?.[1]) {
-    const txt = slashMatch[1].trim();
-    if (txt.length >= 3) return txt;
+    const txt = slashMatch[1].replace(/^(?:@|\\)(?:brief|details|note)\s+/i, '').trim();
+    if (txt.length >= 2) return txt;
+  }
+  const luaMatch = line.match(/--+\s*(.+)$/);
+  if (luaMatch?.[1]) {
+    const txt = luaMatch[1].trim();
+    if (txt.length >= 2) return txt;
+  }
+  const trimmed = line.trim();
+  if (
+    trimmed.startsWith('#') &&
+    !/^#(?:include|define|if|ifdef|ifndef|elif|else|endif|pragma|undef|error|warning|line)\b/.test(trimmed)
+  ) {
+    const txt = trimmed.replace(/^#+\s*/, '').trim();
+    if (txt.length >= 2) return txt;
   }
   return null;
 }
@@ -714,6 +1183,19 @@ function enrichSamples(
     }
 
     const nearbyComments = commentReader.getNearbyComments(row.file_path, row.start_line, row.end_line);
+    const snippetEligible =
+      row.kind === 'struct' ||
+      row.kind === 'enum' ||
+      row.kind === 'class' ||
+      row.kind === 'union' ||
+      row.kind === 'function' ||
+      row.kind === 'method' ||
+      row.kind === 'type_alias' ||
+      row.kind === 'interface' ||
+      row.kind === 'constant';
+    const snippet = snippetEligible
+      ? commentReader.getCodeSnippet(row.file_path, row.start_line, row.end_line, 10, 350)
+      : undefined;
 
     return {
       nodeId: row.id,
@@ -725,6 +1207,7 @@ function enrichSamples(
       signature: row.signature?.trim() || undefined,
       docstring: row.docstring?.trim() || undefined,
       nearbyComments: nearbyComments.length > 0 ? nearbyComments : undefined,
+      snippet,
       parentName,
       siblings,
       neighbors,
@@ -732,10 +1215,40 @@ function enrichSamples(
   });
 }
 
-function computeContextHash(scope: string, stem: string, samples: SampleSymbolContext[]): string {
+/**
+ * Re-rank reservoir rows slightly before final sample selection by rewarding
+ * symbols that carry rich Chinese comments, docstrings, or multi-line definitions.
+ */
+function pickInformativeSamples(
+  reservoir: Array<{ row: RawNodeRow; score: number }>,
+  k: number,
+  commentReader: SourceCommentReader,
+): RawNodeRow[] {
+  const pool = pickDiverseSamples(reservoir, Math.min(reservoir.length, k + 4));
+  if (pool.length <= k) return pool;
+  const scored = pool.map((row, idx) => {
+    const comments = commentReader.getNearbyComments(row.file_path, row.start_line, row.end_line);
+    let bonus = 0;
+    if (row.docstring && HAS_CJK_RE.test(row.docstring)) bonus += 6;
+    if (comments.some(c => HAS_CJK_RE.test(c))) bonus += 5;
+    else if (comments.length > 0) bonus += 2;
+    if (row.end_line > row.start_line) bonus += 1;
+    return { row, bonus, idx };
+  });
+  scored.sort((a, b) => b.bonus - a.bonus || a.idx - b.idx);
+  return scored.slice(0, k).map(s => s.row);
+}
+
+function computeContextHash(
+  scope: string,
+  stem: string,
+  samples: SampleSymbolContext[],
+  designDocEvidence?: string[],
+): string {
   const payload = JSON.stringify({
     scope,
     stem,
+    doc: designDocEvidence ?? [],
     samples: samples.map(s => ({
       n: s.name,
       k: s.kind,
@@ -743,6 +1256,7 @@ function computeContextHash(scope: string, stem: string, samples: SampleSymbolCo
       sig: s.signature ?? '',
       doc: s.docstring ?? '',
       c: s.nearbyComments ?? [],
+      sn: s.snippet ?? '',
       p: s.parentName ?? '',
       sib: s.siblings ?? [],
     })),
@@ -769,6 +1283,7 @@ export function extractGlossaryCandidates(
     excludePatterns = [],
     includeGenerated = false,
     scopeDepth,
+    maxTotalStems = DEFAULT_MAX_TOTAL_STEMS,
     maxStemsPerScope = 80,
     maxGlobalStems = 120,
     minFreq = 3,
@@ -807,7 +1322,7 @@ export function extractGlossaryCandidates(
     onProgress?.(`Auto-excluded ${generatedSubtrees.size} generated codegen subtrees: ${[...generatedSubtrees].join(', ')}`);
   }
 
-  // Filter active files and assign each to a subsystem scope
+  // Filter active files first so we can discover module-level DESIGN.md anchors
   const fileScopeMap = new Map<string, string>();
   const scopeFileLists = new Map<string, string[]>();
   const activeFileEntries: Array<{ rawPath: string; normPath: string }> = [];
@@ -825,19 +1340,46 @@ export function extractGlossaryCandidates(
     } else if (excludePatterns.length > 0 && isExcludedPath(norm, excludePatterns)) {
       continue;
     }
-
-    const scope = detectScopeForPath(norm, scopeDepth);
     activeFileEntries.push({ rawPath: f.path, normPath: norm });
-    fileScopeMap.set(f.path, scope);
-    fileScopeMap.set(norm, scope);
+  }
+
+  // Discover module directories carrying a DESIGN.md (e.g. `hert_crsp/mm/DESIGN.md`)
+  const designDocAnchors = findDesignDocAnchorDirs(
+    projectRoot,
+    activeFileEntries.map(e => e.normPath),
+  );
+  const anchoredScopeSet = new Set<string>(designDocAnchors.keys());
+  if (designDocAnchors.size > 0) {
+    onProgress?.(`Detected ${designDocAnchors.size} module DESIGN.md document(s) for scope alignment & grounding`);
+  }
+
+  const resolveBaseScope = (normPath: string): string => {
+    if (scopeDepth !== undefined) {
+      return detectScopeForPath(normPath, scopeDepth);
+    }
+    const anchored = resolveAnchorScopeForPath(normPath, designDocAnchors);
+    if (anchored) return anchored;
+    return detectScopeForPath(normPath);
+  };
+
+  for (const entry of activeFileEntries) {
+    const scope = resolveBaseScope(entry.normPath);
+    fileScopeMap.set(entry.rawPath, scope);
+    fileScopeMap.set(entry.normPath, scope);
 
     const list = scopeFileLists.get(scope);
-    if (list) list.push(norm);
-    else scopeFileLists.set(scope, [norm]);
+    if (list) list.push(entry.normPath);
+    else scopeFileLists.set(scope, [entry.normPath]);
   }
 
   if (scopeDepth === undefined) {
-    const splits = adaptivelySplitMegaScopes(activeFileEntries, fileScopeMap, scopeFileLists);
+    const splits = adaptivelySplitMegaScopes(
+      activeFileEntries,
+      fileScopeMap,
+      scopeFileLists,
+      anchoredScopeSet,
+      resolveBaseScope,
+    );
     if (splits > 0) {
       onProgress?.(`Adaptively split ${splits} large mega-scopes into ${scopeFileLists.size} bounded subsystem scopes`);
     }
@@ -1031,23 +1573,28 @@ export function extractGlossaryCandidates(
 
   const totalNonGlobalScopes = Math.max(1, activeScopeIds.length);
   const commentReader = new SourceCommentReader(projectRoot);
+  const designDocReader = new DesignDocReader(projectRoot, designDocAnchors);
 
-  // Build candidate list for a single bucket map
-  const buildCandidates = (
+  interface RawScoredCandidate {
+    scopeId: string;
+    bucket: StemBucket;
+    category: 'domain' | 'engineering';
+    scopeCount: number;
+    uppercaseRatio: number;
+    compoundSplitRatio: number;
+    specificity: number;
+    priorityScore: number;
+    rankInScope: number;
+  }
+
+  // Phase 1: Lightweight scoring per scope (zero disk I/O until global budget cap is applied)
+  const scoreCandidatesForScope = (
     scopeId: string,
     buckets: Map<string, StemBucket>,
     limit: number,
     isGlobalScope: boolean,
-  ): StemCandidate[] => {
-    const scored: Array<{
-      bucket: StemBucket;
-      category: 'domain' | 'engineering';
-      scopeCount: number;
-      uppercaseRatio: number;
-      compoundSplitRatio: number;
-      specificity: number;
-      priorityScore: number;
-    }> = [];
+  ): RawScoredCandidate[] => {
+    const scored: Omit<RawScoredCandidate, 'rankInScope'>[] = [];
 
     for (const [stem, bucket] of buckets) {
       if (bucket.symbolCount < minFreq) continue;
@@ -1092,6 +1639,7 @@ export function extractGlossaryCandidates(
           catBoost;
 
         scored.push({
+          scopeId,
           bucket,
           category: cat,
           scopeCount,
@@ -1125,6 +1673,7 @@ export function extractGlossaryCandidates(
           acronymBonus;
 
         scored.push({
+          scopeId,
           bucket,
           category: 'domain',
           scopeCount,
@@ -1142,10 +1691,98 @@ export function extractGlossaryCandidates(
       a.bucket.stem.localeCompare(b.bucket.stem),
     );
 
-    const selected = scored.slice(0, limit);
-    return selected.map((item) => {
-      const topRows = pickDiverseSamples(item.bucket.reservoir, samplesPerStem);
+    return scored.slice(0, limit).map((item, idx) => ({
+      ...item,
+      rankInScope: idx,
+    }));
+  };
+
+  // Gather per-scope candidate pools before global budget enforcement
+  const includeGlobal = !requestedSet || requestedSet.has(GLOBAL_SCOPE_ID);
+  let rawGlobalCandidates = includeGlobal
+    ? scoreCandidatesForScope(GLOBAL_SCOPE_ID, globalBuckets, maxGlobalStems, true)
+    : [];
+
+  const sortedScopeIds = [...activeScopeIds].sort((a, b) =>
+    (scopeSymbolCounts.get(b) ?? 0) - (scopeSymbolCounts.get(a) ?? 0) || a.localeCompare(b),
+  );
+
+  const rawSubCandidatesByScope = new Map<string, RawScoredCandidate[]>();
+  for (const scopeId of sortedScopeIds) {
+    if (requestedSet && !requestedSet.has(scopeId)) continue;
+    const filesInScope = scopeFileLists.get(scopeId) ?? [];
+    const symCount = scopeSymbolCounts.get(scopeId) ?? 0;
+    if (filesInScope.length < 1 || symCount < minFreq) continue;
+
+    const buckets = perScopeBuckets.get(scopeId)!;
+    const cands = scoreCandidatesForScope(scopeId, buckets, maxStemsPerScope, false);
+    if (cands.length > 0) {
+      rawSubCandidatesByScope.set(scopeId, cands);
+    }
+  }
+
+  // Phase 2: Enforce repository-wide `maxTotalStems` budget (default: 1000; 0 = unlimited)
+  // Balances global frequency/specificity with cross-module coverage via gentle per-scope rank decay.
+  const totalRawSubCount = [...rawSubCandidatesByScope.values()].reduce((acc, l) => acc + l.length, 0);
+  const totalRawCount = rawGlobalCandidates.length + totalRawSubCount;
+  if (maxTotalStems > 0 && totalRawCount > maxTotalStems) {
+    const hasSubScopes = totalRawSubCount > 0;
+    const globalBudget = includeGlobal
+      ? hasSubScopes
+        ? Math.min(rawGlobalCandidates.length, maxGlobalStems, Math.max(20, Math.floor(maxTotalStems * 0.15)))
+        : Math.min(rawGlobalCandidates.length, maxTotalStems)
+      : 0;
+    rawGlobalCandidates = rawGlobalCandidates.slice(0, globalBudget);
+
+    const subBudget = Math.max(0, maxTotalStems - rawGlobalCandidates.length);
+    const pooledSub: Array<{ item: RawScoredCandidate; globalScore: number }> = [];
+    for (const [scopeId, list] of rawSubCandidatesByScope) {
+      const hasDesignDoc = anchoredScopeSet.has(scopeId);
+      const docBonus = hasDesignDoc ? 1.15 : 1.0;
+      for (const item of list) {
+        // Gentle per-scope rank decay ensures top core terms of every substantial module
+        // outrank tail terms (#60+) of giant modules while naturally pruning tiny noisy scopes.
+        const rankDecay = 1 / (1 + 0.08 * item.rankInScope);
+        pooledSub.push({
+          item,
+          globalScore: item.priorityScore * rankDecay * docBonus,
+        });
+      }
+    }
+
+    pooledSub.sort((a, b) =>
+      b.globalScore - a.globalScore ||
+      b.item.bucket.symbolCount - a.item.bucket.symbolCount ||
+      a.item.scopeId.localeCompare(b.item.scopeId) ||
+      a.item.bucket.stem.localeCompare(b.item.bucket.stem),
+    );
+
+    const keptSubByScope = new Map<string, RawScoredCandidate[]>();
+    for (const { item } of pooledSub.slice(0, subBudget)) {
+      const arr = keptSubByScope.get(item.scopeId);
+      if (arr) arr.push(item);
+      else keptSubByScope.set(item.scopeId, [item]);
+    }
+    rawSubCandidatesByScope.clear();
+    for (const [scopeId, list] of keptSubByScope) {
+      list.sort((a, b) => a.rankInScope - b.rankInScope);
+      rawSubCandidatesByScope.set(scopeId, list);
+    }
+
+    const finalKeptCount =
+      rawGlobalCandidates.length +
+      [...rawSubCandidatesByScope.values()].reduce((acc, l) => acc + l.length, 0);
+    onProgress?.(
+      `Applied --max-total-stems=${maxTotalStems} budget: kept top ${finalKeptCount} of ${totalRawCount} candidate stems across ${rawSubCandidatesByScope.size + (rawGlobalCandidates.length > 0 ? 1 : 0)} scopes`,
+    );
+  }
+
+  // Phase 3: Enrich ONLY the final selected candidates (source comments, snippets, DESIGN.md hits)
+  const materializeCandidates = (items: RawScoredCandidate[]): StemCandidate[] => {
+    return items.map((item) => {
+      const topRows = pickInformativeSamples(item.bucket.reservoir, samplesPerStem, commentReader);
       const samples = enrichSamples(db, topRows, commentReader);
+      const designDocEvidence = designDocReader.findStemEvidence(item.scopeId, item.bucket.stem, 3);
       const exampleForms = [...item.bucket.formCounts.entries()]
         .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
         .slice(0, 3)
@@ -1153,7 +1790,7 @@ export function extractGlossaryCandidates(
 
       return {
         stem: item.bucket.stem,
-        scope: scopeId,
+        scope: item.scopeId,
         category: item.category,
         symbolFreq: item.bucket.symbolCount,
         fileFreq: item.bucket.files.size,
@@ -1163,8 +1800,9 @@ export function extractGlossaryCandidates(
         specificity: Number(item.specificity.toFixed(3)),
         priorityScore: Number(item.priorityScore.toFixed(3)),
         exampleForms,
+        ...(designDocEvidence.length > 0 ? { designDocEvidence } : {}),
         samples,
-        contextHash: computeContextHash(scopeId, item.bucket.stem, samples),
+        contextHash: computeContextHash(item.scopeId, item.bucket.stem, samples, designDocEvidence),
       };
     });
   };
@@ -1173,8 +1811,9 @@ export function extractGlossaryCandidates(
   const scopes: ScopeSummary[] = [];
 
   // 1. Global scope (included unless user explicitly excluded `_global` when passing `--scopes`)
-  if (!requestedSet || requestedSet.has(GLOBAL_SCOPE_ID)) {
-    const globalCandidates = buildCandidates(GLOBAL_SCOPE_ID, globalBuckets, maxGlobalStems, true);
+  if (includeGlobal) {
+    const globalCandidates = materializeCandidates(rawGlobalCandidates);
+    const globalDesign = designDocReader.getScopeDesignInfo(GLOBAL_SCOPE_ID);
     scopes.push({
       id: GLOBAL_SCOPE_ID,
       name: formatScopeTitle(GLOBAL_SCOPE_ID, repoName),
@@ -1182,24 +1821,19 @@ export function extractGlossaryCandidates(
       fileCount: [...scopeFileLists.values()].reduce((acc, l) => acc + l.length, 0),
       symbolCount: activeNodes.length,
       sampleFiles: [...scopeFileLists.keys()].filter(k => k !== GLOBAL_SCOPE_ID).sort().slice(0, 12),
+      ...(globalDesign ? { designDocPath: globalDesign.path, designDocSummary: globalDesign.summary } : {}),
       candidates: globalCandidates,
     });
   }
 
   // 2. Subsystem scopes sorted by symbol count descending
-  const sortedScopeIds = [...activeScopeIds].sort((a, b) =>
-    (scopeSymbolCounts.get(b) ?? 0) - (scopeSymbolCounts.get(a) ?? 0) || a.localeCompare(b),
-  );
-
   for (const scopeId of sortedScopeIds) {
-    if (requestedSet && !requestedSet.has(scopeId)) continue;
+    const rawItems = rawSubCandidatesByScope.get(scopeId);
+    if (!rawItems || rawItems.length === 0) continue;
     const filesInScope = scopeFileLists.get(scopeId) ?? [];
     const symCount = scopeSymbolCounts.get(scopeId) ?? 0;
-    if (filesInScope.length < 1 || symCount < minFreq) continue;
-
-    const buckets = perScopeBuckets.get(scopeId)!;
-    const candidates = buildCandidates(scopeId, buckets, maxStemsPerScope, false);
-    if (candidates.length === 0) continue;
+    const candidates = materializeCandidates(rawItems);
+    const scopeDesign = designDocReader.getScopeDesignInfo(scopeId);
 
     scopes.push({
       id: scopeId,
@@ -1208,6 +1842,7 @@ export function extractGlossaryCandidates(
       fileCount: filesInScope.length,
       symbolCount: symCount,
       sampleFiles: [...filesInScope].sort().slice(0, 10),
+      ...(scopeDesign ? { designDocPath: scopeDesign.path, designDocSummary: scopeDesign.summary } : {}),
       candidates,
     });
   }

@@ -1443,13 +1443,22 @@ export function matchQueryAgainstGlossary(
         ? 1.1
         : 0.75;
 
+    const confMult =
+      hit.term.reviewed || hit.term.locked
+        ? 1.05
+        : hit.term.confidence === 'low'
+          ? 0.35
+          : hit.term.confidence === 'medium'
+            ? 0.85
+            : 1.0;
+
     const catMult = hit.term.category === 'domain' ? 1.25 : 0.75;
     const srcMult = hit.source === 'exact_alias' ? 1.0 : hit.source === 'fuzzy_alias' ? 0.85 : 0.45;
     // Break exact ties between co-routed scopes by favoring the stronger-scoring routed scope
     // (e.g. `pdr` resolves to `lib/pfcp` when `bar`+`far` also hit `lib/pfcp`, instead of `src/smf`).
     const scopeRankTieBreak = inRouted ? Math.min(0.4, (scopeScores.get(docScope) ?? 0) * 0.025) : 0;
 
-    const score = hit.strength * scopeMult * verMult * catMult * srcMult + scopeRankTieBreak;
+    const score = hit.strength * scopeMult * verMult * confMult * catMult * srcMult + scopeRankTieBreak;
     const existing = bestByStem.get(hit.term.stem);
     if (!existing || score > existing.matchStrength) {
       bestByStem.set(hit.term.stem, {
@@ -1461,6 +1470,7 @@ export function matchQueryAgainstGlossary(
         scopePaths: hit.doc.paths,
         category: hit.term.category,
         verification: hit.term.verification,
+        ...(hit.term.confidence ? { confidence: hit.term.confidence } : {}),
         matchStrength: Number(score.toFixed(3)),
         matchSource: hit.source,
       });

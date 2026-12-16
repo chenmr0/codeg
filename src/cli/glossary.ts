@@ -9,6 +9,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
 import {
+  DEFAULT_MAX_TOTAL_STEMS,
   detectAvailableProviders,
   expandQueryWithGlossary,
   formatGlossaryBanner,
@@ -33,6 +34,7 @@ export interface GlossaryGenerateCliOptions {
   exclude?: string;
   includeGenerated?: boolean;
   scopeDepth?: string;
+  maxTotalStems?: string;
   maxStemsPerScope?: string;
   maxGlobalStems?: string;
   minFreq?: string;
@@ -41,6 +43,8 @@ export interface GlossaryGenerateCliOptions {
   batchSize?: string;
   concurrency?: string;
   noRetry?: boolean;
+  withDefinition?: boolean;
+  includeSampleSymbols?: boolean;
   emitInRepo?: boolean;
   refresh?: boolean;
   incremental?: boolean;
@@ -61,6 +65,15 @@ function parsePositiveInt(raw: string | undefined, fallback: number, name: strin
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 1) {
     throw new Error(`--${name} must be a positive integer (got "${raw}")`);
+  }
+  return n;
+}
+
+function parseNonNegativeInt(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) {
+    throw new Error(`--${name} must be a non-negative integer (got "${raw}")`);
   }
   return n;
 }
@@ -101,21 +114,24 @@ export async function runGlossaryGenerate(
       llmCmd: opts.llmCmd,
       llmBin: opts.llmBin,
       effort: effortRaw as 'none' | 'low' | 'medium' | 'high',
-      timeoutMs: opts.timeout ? parsePositiveInt(opts.timeout, 120, 'timeout') * 1000 : 120_000,
+      timeoutMs: opts.timeout ? parsePositiveInt(opts.timeout, 180, 'timeout') * 1000 : 180_000,
       cwd: projectRoot,
     },
     scopes,
     excludePatterns,
     includeGenerated: Boolean(opts.includeGenerated),
     scopeDepth: opts.scopeDepth !== undefined ? parsePositiveInt(opts.scopeDepth, 2, 'scope-depth') : undefined,
+    maxTotalStems: parseNonNegativeInt(opts.maxTotalStems, DEFAULT_MAX_TOTAL_STEMS, 'max-total-stems'),
     maxStemsPerScope: parsePositiveInt(opts.maxStemsPerScope, 80, 'max-stems-per-scope'),
     maxGlobalStems: parsePositiveInt(opts.maxGlobalStems, 120, 'max-global-stems'),
     minFreq: parsePositiveInt(opts.minFreq, 3, 'min-freq'),
     minFileFreq: parsePositiveInt(opts.minFileFreq, 1, 'min-file-freq'),
     samplesPerStem: parsePositiveInt(opts.samples, 6, 'samples'),
-    batchSize: parsePositiveInt(opts.batchSize, 20, 'batch-size'),
+    batchSize: parsePositiveInt(opts.batchSize, 12, 'batch-size'),
     concurrency: parsePositiveInt(opts.concurrency, 2, 'concurrency'),
     retryFailedVerification: !opts.noRetry,
+    withDefinition: Boolean(opts.withDefinition),
+    includeSampleSymbols: Boolean(opts.includeSampleSymbols),
     emitInRepo: Boolean(opts.emitInRepo),
     refreshCache: Boolean(opts.refresh),
     incremental: Boolean(opts.incremental),
@@ -145,6 +161,7 @@ export async function runGlossaryGenerate(
           fileCount: s.fileCount,
           symbolCount: s.symbolCount,
           candidateCount: s.candidates.length,
+          ...(s.designDocPath ? { designDocPath: s.designDocPath } : {}),
           topStems: s.candidates.slice(0, 12).map(c => c.stem),
         })),
       },
@@ -160,13 +177,15 @@ export async function runGlossaryGenerate(
   console.log(`  Active symbols:     ${result.snapshot.totalSymbols}`);
   console.log(`  Unique stems:       ${result.snapshot.totalUniqueStems} (Ronin compound splits: ${result.snapshot.roninSplitCount})`);
   console.log(`  Scopes extracted:   ${result.snapshot.scopes.length}`);
-  console.log(`  LLM batches:        ${result.stats.batchesCalled}/${result.stats.batchesPlanned} called (${result.stats.cacheHits} cached)`);
+  console.log(`  Selected stems:     ${result.manifest.totalTerms}`);
+  console.log(`  LLM batches:        ${result.stats.batchesCalled}/${result.stats.batchesPlanned} called (${result.stats.cacheHits} cached${result.stats.failedBatches > 0 ? `, ${result.stats.failedBatches} failed` : ''})`);
 
   if (opts.dryRun) {
     console.log('\nDry-run scope breakdown (top stems per scope):');
     for (const s of result.snapshot.scopes) {
       const top = s.candidates.slice(0, 10).map(c => `${c.stem}(${c.symbolFreq})`).join(', ');
-      console.log(`  - ${s.id.padEnd(20)} files=${String(s.fileCount).padStart(3)}  stems=${String(s.candidates.length).padStart(3)}  top: ${top}`);
+      const docTag = s.designDocPath ? ' [DESIGN.md]' : '';
+      console.log(`  - ${s.id.padEnd(22)} files=${String(s.fileCount).padStart(4)}  stems=${String(s.candidates.length).padStart(3)}${docTag}  top: ${top}`);
     }
     return 0;
   }
@@ -176,7 +195,10 @@ export async function runGlossaryGenerate(
   if (result.stats.preservedReviewedCount > 0) {
     console.log(`  Reviewed locked:    ${result.stats.preservedReviewedCount} human-reviewed term(s) preserved`);
   }
-  console.log(`  Needs review:       ${result.stats.needsReviewCount}`);
+  console.log(`  Needs review:       ${result.stats.needsReviewCount}${result.stats.lowConfidenceCount > 0 ? ` (${result.stats.lowConfidenceCount} low-confidence)` : ''}`);
+  if (result.stats.failedBatches > 0) {
+    console.log(`  Warning:            ${result.stats.failedBatches} batch(es) timed out or failed; partial results saved — re-run to resume from cache.`);
+  }
   if (result.stats.retriedItems > 0) {
     console.log(`  Self-corrected:     ${result.stats.recoveredOnRetry}/${result.stats.retriedItems} recovered on supersequence retry`);
   }
@@ -467,8 +489,8 @@ export function runGlossaryExportReview(
     if (doc.filePath) lines.push(`File: \`${doc.filePath}\``);
     if (doc.domainVisionStatement) lines.push(`> ${doc.domainVisionStatement}`);
     lines.push('');
-    lines.push('| Reviewed | Stem | English | 中文 | Aliases | Freq | Status |');
-    lines.push('| :---: | :--- | :--- | :--- | :--- | ---: | :--- |');
+    lines.push('| Reviewed | Stem | English | 中文 | Aliases | Freq | Confidence | Evidence | Status |');
+    lines.push('| :---: | :--- | :--- | :--- | :--- | ---: | :--- | :--- | :--- |');
 
     for (const term of candidates) {
       exportedTerms++;
@@ -477,13 +499,15 @@ export function runGlossaryExportReview(
         .filter(a => a.toLowerCase() !== term.stem && a !== term.english && a !== term.zh)
         .slice(0, 5)
         .join(', ');
+      const conf = term.confidence ?? 'high';
+      const evidence = term.evidence ?? '';
       const status = term.locked
         ? `${term.verification} (locked)`
         : term.reviewed
           ? `${term.verification} (reviewed)`
           : term.verification;
       lines.push(
-        `| ${mark} | \`${escapeMdCell(term.stem)}\` | ${escapeMdCell(term.english)} | ${escapeMdCell(term.zh)} | ${escapeMdCell(displayAliases)} | ${term.frequency ?? 0} | ${escapeMdCell(status)} |`,
+        `| ${mark} | \`${escapeMdCell(term.stem)}\` | ${escapeMdCell(term.english)} | ${escapeMdCell(term.zh)} | ${escapeMdCell(displayAliases)} | ${term.frequency ?? 0} | ${escapeMdCell(conf)} | ${escapeMdCell(evidence)} | ${escapeMdCell(status)} |`,
       );
     }
     lines.push('');

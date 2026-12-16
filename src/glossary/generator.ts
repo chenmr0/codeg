@@ -15,7 +15,12 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
-import { detectScopeForPath, extractGlossaryCandidates, GLOBAL_SCOPE_ID } from './extractor';
+import {
+  DEFAULT_MAX_TOTAL_STEMS,
+  detectScopeForPath,
+  extractGlossaryCandidates,
+  GLOBAL_SCOPE_ID,
+} from './extractor';
 import {
   createGlossaryLLMProvider,
   extractJsonFromLLMText,
@@ -24,6 +29,7 @@ import {
 } from './llm-provider';
 import type {
   ExtractionSnapshot,
+  GlossaryConfidence,
   GlossaryGenerationOptions,
   GlossaryManifest,
   GlossaryTermEntry,
@@ -53,7 +59,9 @@ interface CachedExpansionRecord {
   english: string;
   zh: string;
   aliases: string[];
-  definition: string;
+  definition?: string;
+  confidence?: GlossaryConfidence;
+  evidence?: string;
   verification: VerificationResult;
   updatedAt: string;
 }
@@ -83,6 +91,7 @@ export interface GlossaryGenerationResult {
   stats: {
     batchesPlanned: number;
     batchesCalled: number;
+    failedBatches: number;
     cacheHits: number;
     preservedReviewedCount: number;
     retriedItems: number;
@@ -90,6 +99,7 @@ export interface GlossaryGenerationResult {
     verifiedCount: number;
     conventionalCount: number;
     needsReviewCount: number;
+    lowConfidenceCount: number;
     durationMs: number;
   };
 }
@@ -356,26 +366,45 @@ function appendCacheLine(cachePath: string, record: object): void {
 }
 
 /**
- * Format compact co-occurrence context for one stem candidate inside the LLM prompt.
+ * Format rich co-occurrence context for one stem candidate inside the LLM prompt,
+ * combining targeted `DESIGN.md` excerpts, nearby Chinese/English comments & logs,
+ * structural siblings/neighbors, and compact source code snippets.
  */
 function formatCandidateForPrompt(cand: StemCandidate): string {
   const forms = cand.exampleForms.join('/');
   const lines: string[] = [
     `- STEM: "${cand.stem}" (forms: ${forms}, category: ${cand.category}, symbols: ${cand.symbolFreq}, files: ${cand.fileFreq})`,
   ];
+  if (cand.designDocEvidence && cand.designDocEvidence.length > 0) {
+    for (const excerpt of cand.designDocEvidence.slice(0, 3)) {
+      lines.push(`    [DESIGN.md] ${excerpt}`);
+    }
+  }
+
+  let snippetsIncluded = 0;
   for (const s of cand.samples.slice(0, 5)) {
     const parts: string[] = [`${s.kind} ${s.name} [${s.filePath}:${s.startLine}]`];
-    if (s.signature && s.signature.length <= 120) parts.push(`sig: ${s.signature}`);
+    if (s.signature && s.signature.length <= 140) parts.push(`sig: ${s.signature}`);
     if (s.parentName) parts.push(`in ${s.parentName}`);
-    if (s.siblings && s.siblings.length > 0) parts.push(`siblings: ${s.siblings.slice(0, 4).join(', ')}`);
-    if (s.docstring) parts.push(`doc: "${s.docstring.slice(0, 90)}"`);
+    if (s.siblings && s.siblings.length > 0) parts.push(`siblings: ${s.siblings.slice(0, 5).join(', ')}`);
+    if (s.docstring) parts.push(`doc: "${s.docstring.slice(0, 160)}"`);
     else if (s.nearbyComments && s.nearbyComments.length > 0) {
-      parts.push(`comment: "${s.nearbyComments[0]!.slice(0, 90)}"`);
+      const joined = s.nearbyComments.slice(0, 2).join(' ; ').slice(0, 180);
+      parts.push(`comment: "${joined}"`);
     }
     if (s.neighbors && s.neighbors.length > 0) {
       parts.push(`related: ${s.neighbors.slice(0, 3).join(', ')}`);
     }
     lines.push(`    * ${parts.join(' | ')}`);
+    if (s.snippet && snippetsIncluded < 3) {
+      snippetsIncluded++;
+      const indentedSnippet = s.snippet
+        .split('\n')
+        .map(l => `        ${l}`)
+        .join('\n');
+      lines.push('      code:');
+      lines.push(indentedSnippet);
+    }
   }
   return lines.join('\n');
 }
@@ -389,6 +418,7 @@ export function buildBatchPrompt(
   scope: ScopeSummary,
   candidates: StemCandidate[],
   includeScopeMeta: boolean,
+  withDefinition = false,
 ): string {
   const scopeLabel = scope.id === GLOBAL_SCOPE_ID
     ? `_global (repository-wide shared & engineering terms across ${repoName})`
@@ -397,43 +427,57 @@ export function buildBatchPrompt(
   const stemList = candidates.map(c => `"${c.stem}"`).join(', ');
   const contextBlocks = candidates.map(formatCandidateForPrompt).join('\n');
 
+  const itemSchemaLines = [
+    '      "stem": "exact lowercase stem from list",',
+    '      "english": "concise verified English full name (NOT a sentence; do NOT append (STEM) in parentheses)",',
+    '      "zh": "authentic concise Chinese business/engineering term used in this codebase",',
+    '      "aliases": ["2-6 high-precision Chinese synonyms/colloquialisms and common short forms users search with (do NOT repeat stem/english/zh)"],',
+    ...(withDefinition
+      ? ['      "definition": "1 concise sentence (Chinese + English key term) explaining its role in this subsystem",']
+      : []),
+    '      "confidence": "high | medium | low",',
+    '      "evidence": "brief 3-15 word source cue (e.g. DESIGN.md术语表 / struct中文注释 / 枚举字段 / 3GPP常识 / 证据不足)"',
+  ].join('\n');
+
   const schemaDesc = includeScopeMeta
     ? `{
   "scopeSummary": "1-sentence English + Chinese summary of what this subsystem owns",
   "scopeAliases": ["lowercase/English/Chinese module names & domain keywords users might type to refer to this subsystem, 4-8 items"],
   "items": [
     {
-      "stem": "exact lowercase stem from list",
-      "english": "concise verified English full name (NOT a sentence, do NOT append (STEM) in parentheses)",
-      "zh": "standard concise Chinese technical term",
-      "aliases": ["2-6 high-precision Chinese synonyms/colloquialisms and common English short forms users search with"],
-      "definition": "1 concise sentence (Chinese + English key term) explaining its role in this subsystem"
+${itemSchemaLines}
     }
   ]
 }`
     : `{
   "items": [
     {
-      "stem": "exact lowercase stem from list",
-      "english": "concise verified English full name (NOT a sentence, do NOT append (STEM) in parentheses)",
-      "zh": "standard concise Chinese technical term",
-      "aliases": ["2-6 high-precision Chinese synonyms/colloquialisms and common English short forms users search with"],
-      "definition": "1 concise sentence (Chinese + English key term) explaining its role in this subsystem"
+${itemSchemaLines}
     }
   ]
 }`;
 
+  const designBlock = scope.designDocSummary
+    ? [
+        '',
+        `Module Design Document (${scope.designDocPath ?? 'DESIGN.md'}):`,
+        scope.designDocSummary,
+      ]
+    : [];
+
   return [
-    'IMPORTANT: Do NOT call any tools, do NOT inspect files, do NOT run commands. Answer directly in a single response using ONLY the provided code context.',
+    'IMPORTANT: Do NOT call any tools, do NOT inspect files, do NOT run commands. Answer directly in a single response using ONLY the provided design doc & code context.',
     '',
-    `Task: Expand the marked C/C++ source code identifier stems for repository "${repoName}" in scope: ${scopeLabel}.`,
+    `Task: Expand the marked source code identifier stems for repository "${repoName}" in scope: ${scopeLabel}.`,
+    ...designBlock,
     '',
     'Strict Rules:',
     '1. Every marked stem MUST have an entry in `items` with the exact lowercase `stem` string.',
-    '2. `english` MUST be the exact canonical English expansion whose letters match the abbreviation in order (supersequence / initialism / prefix rule). Do NOT put the stem in parentheses inside `english`.',
-    '3. Respect subsystem scope isolation: if a stem is polysemous (e.g. `sm` = State Machine vs Session Management, `up` = User Plane vs Update, `far` = Forwarding Action Rule), choose the exact meaning evidenced by THIS scope\'s symbol samples!',
-    '4. `zh` and `aliases` should reflect authentic Chinese engineering/business terminology that developers use when asking questions about this codebase (e.g. "转发动作规则", "数据包检测规则", "PDU会话", "隧道端点标识", "鉴权向量", "寻呼", "切换").',
-    '5. Output ONLY valid JSON matching the exact schema below. No markdown explanation outside JSON.',
+    '2. Grounding priority: ALWAYS prefer exact Chinese business terminology & abbreviations explicitly documented in `[DESIGN.md]`, Chinese comments/logs, and code snippets over generic dictionary translations.',
+    '3. `english` MUST be the concise canonical English expansion whose letters match the abbreviation in order (supersequence / initialism / prefix rule). Do NOT put `(STEM)` in parentheses inside `english`.',
+    '4. Respect subsystem scope isolation: if a stem is polysemous (e.g. `sm` = State Machine vs Session Management, `mm` = Mobility Management vs Memory Management), choose the exact meaning evidenced by THIS scope\'s DESIGN.md and code samples.',
+    '5. Honesty / anti-hallucination: If a proprietary internal abbreviation or Chinese pinyin acronym has NO clear support in DESIGN.md, comments, or code context, do NOT invent a confident fake expansion — set `"confidence": "low"` and note `"证据不足"` in `evidence`. For clear pinyin abbreviations supported by Chinese comments/DESIGN.md, provide the exact Chinese term in `zh` and set `"confidence": "medium"`.',
+    '6. Output ONLY valid JSON matching the exact schema below. No markdown explanation outside JSON.',
     '',
     `Marked stems to expand (${candidates.length}): ${stemList}`,
     '',
@@ -457,6 +501,7 @@ function buildRetryPrompt(
     previous: RawStemExpansion;
     failureReason: string;
   }>,
+  withDefinition = false,
 ): string {
   const blocks = failedItems.map(({ candidate, previous, failureReason }) => {
     return [
@@ -467,16 +512,25 @@ function buildRetryPrompt(
     ].join('\n');
   }).join('\n\n');
 
+  const defField = withDefinition ? ', "definition": "..."' : '';
+
   return [
     'IMPORTANT: Do NOT call any tools, do NOT inspect files. Answer directly with ONLY valid JSON.',
     '',
     `Task: Fix the following abbreviation expansions for repository "${repoName}", scope "${scope.id}" that failed the deterministic supersequence verifier.`,
-    'The English full expansion MUST structurally contain the abbreviation letters in order (as initialism, word-prefix acronym, or anchored subsequence) and match the provided symbol context. Do NOT echo `(STEM)` in parentheses.',
+    'The English full expansion MUST structurally contain the abbreviation letters in order (as initialism, word-prefix acronym, or anchored subsequence) and match the provided DESIGN.md / symbol context. Do NOT echo `(STEM)` in parentheses. If the stem is a proprietary or pinyin code with no valid English supersequence, keep the accurate `zh` and set `"confidence": "low"`.',
     '',
     blocks,
     '',
-    'Return ONLY JSON: { "items": [{ "stem": "...", "english": "...", "zh": "...", "aliases": ["..."], "definition": "..." }] }',
+    `Return ONLY JSON: { "items": [{ "stem": "...", "english": "...", "zh": "...", "aliases": ["..."]${defField}, "confidence": "high|medium|low", "evidence": "..." }] }`,
   ].join('\n');
+}
+
+function normalizeConfidenceValue(raw: unknown): GlossaryConfidence | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const lower = raw.trim().toLowerCase();
+  if (lower === 'high' || lower === 'medium' || lower === 'low') return lower;
+  return undefined;
 }
 
 function parseBatchLLMResponse(
@@ -512,11 +566,22 @@ function parseBatchLLMResponse(
     const english = typeof e.english === 'string' ? e.english.trim() : '';
     const zh = typeof e.zh === 'string' ? e.zh.trim() : '';
     const definition = typeof e.definition === 'string' ? e.definition.trim() : '';
+    const confidence = normalizeConfidenceValue(e.confidence);
+    const evidence = typeof e.evidence === 'string' ? e.evidence.trim().slice(0, 120) : undefined;
     const aliases = Array.isArray(e.aliases)
       ? e.aliases.filter((a): a is string => typeof a === 'string' && a.trim().length > 0).map(a => a.trim())
       : [];
-    if (!stem || !english) continue;
-    items.push({ stem, scope: scopeId, english, zh, aliases, definition });
+    if (!stem || (!english && !zh)) continue;
+    items.push({
+      stem,
+      scope: scopeId,
+      english: english || stem.toUpperCase(),
+      zh,
+      aliases,
+      ...(definition ? { definition } : {}),
+      ...(confidence ? { confidence } : {}),
+      ...(evidence ? { evidence } : {}),
+    });
   }
 
   return { scopeSummary, scopeAliases, items };
@@ -588,7 +653,10 @@ async function runWithConcurrency<T>(
  * Build a fallback entry when running with `--provider none` (deterministic/static mode)
  * or if an LLM omits a stem from a batch response.
  */
-function buildFallbackTermEntry(cand: StemCandidate): GlossaryTermEntry {
+function buildFallbackTermEntry(
+  cand: StemCandidate,
+  options: { withDefinition?: boolean; includeSampleSymbols?: boolean } = {},
+): GlossaryTermEntry {
   const display = cand.exampleForms[0] ?? cand.stem.toUpperCase();
   const sampleNames = cand.samples.map(s => s.name).slice(0, 5);
   return {
@@ -596,13 +664,16 @@ function buildFallbackTermEntry(cand: StemCandidate): GlossaryTermEntry {
     name: display,
     english: display,
     zh: '',
-    definition: `Unexpanded repository stem (${cand.symbolFreq} symbols in ${cand.fileFreq} files).`,
+    definition: options.withDefinition
+      ? `Unexpanded repository stem (${cand.symbolFreq} symbols in ${cand.fileFreq} files).`
+      : '',
     aliases: dedupeAliases([cand.stem, ...cand.exampleForms]),
     category: cand.category,
     verification: 'unverified',
     verificationReason: 'Not yet expanded by an LLM.',
+    confidence: 'low',
     frequency: cand.symbolFreq,
-    sampleSymbols: sampleNames,
+    ...(options.includeSampleSymbols && sampleNames.length > 0 ? { sampleSymbols: sampleNames } : {}),
   };
 }
 
@@ -610,6 +681,7 @@ function toGlossaryTermEntry(
   cand: StemCandidate,
   exp: RawStemExpansion,
   verification: VerificationResult,
+  options: { withDefinition?: boolean; includeSampleSymbols?: boolean } = {},
 ): GlossaryTermEntry {
   const primaryForm = cand.exampleForms[0] ?? cand.stem.toUpperCase();
   const displayName = primaryForm.length <= 8 ? primaryForm.toUpperCase() : primaryForm;
@@ -620,7 +692,9 @@ function toGlossaryTermEntry(
     ...(exp.zh ? [exp.zh] : []),
     ...exp.aliases,
   ]);
-  const definition = exp.definition || (exp.zh ? `${exp.zh} (${exp.english})` : exp.english);
+  const rawDef = (exp.definition ?? '').trim();
+  const definition = rawDef || (options.withDefinition ? (exp.zh ? `${exp.zh} (${exp.english})` : exp.english) : '');
+  const sampleNames = cand.samples.map(s => s.name).slice(0, 5);
 
   return {
     stem: cand.stem,
@@ -632,8 +706,10 @@ function toGlossaryTermEntry(
     category: cand.category,
     verification: verification.status,
     verificationReason: verification.reason,
+    ...(exp.confidence ? { confidence: exp.confidence } : {}),
+    ...(exp.evidence ? { evidence: exp.evidence } : {}),
     frequency: cand.symbolFreq,
-    sampleSymbols: cand.samples.map(s => s.name).slice(0, 5),
+    ...(options.includeSampleSymbols && sampleNames.length > 0 ? { sampleSymbols: sampleNames } : {}),
   };
 }
 
@@ -656,9 +732,11 @@ export async function generateRepoGlossary(
     projectRoot,
     dataDir,
     providerConfig,
-    batchSize = 20,
+    batchSize = 12,
     concurrency = 2,
     retryFailedVerification = true,
+    withDefinition = false,
+    includeSampleSymbols = false,
     emitInRepo = false,
     refreshCache = false,
     incremental = false,
@@ -704,6 +782,7 @@ export async function generateRepoGlossary(
     excludePatterns: options.excludePatterns,
     includeGenerated: options.includeGenerated,
     scopeDepth: options.scopeDepth,
+    maxTotalStems: options.maxTotalStems ?? DEFAULT_MAX_TOTAL_STEMS,
     maxStemsPerScope: options.maxStemsPerScope,
     maxGlobalStems: options.maxGlobalStems,
     minFreq: options.minFreq,
@@ -762,7 +841,7 @@ export async function generateRepoGlossary(
         scope,
         candidates: slice,
         includeScopeMeta,
-        prompt: buildBatchPrompt(snapshot.repoName, scope, slice, includeScopeMeta),
+        prompt: buildBatchPrompt(snapshot.repoName, scope, slice, includeScopeMeta, withDefinition),
       });
     }
   }
@@ -808,6 +887,7 @@ export async function generateRepoGlossary(
       stats: {
         batchesPlanned: batches.length,
         batchesCalled: 0,
+        failedBatches: 0,
         cacheHits,
         preservedReviewedCount,
         retriedItems: 0,
@@ -815,6 +895,7 @@ export async function generateRepoGlossary(
         verifiedCount: 0,
         conventionalCount: 0,
         needsReviewCount: 0,
+        lowConfidenceCount: 0,
         durationMs: Date.now() - startedAt,
       },
     };
@@ -846,6 +927,8 @@ export async function generateRepoGlossary(
   }
 
   let batchesCalled = 0;
+  let failedBatches = 0;
+  let firstBatchError: Error | null = null;
   let retriedItems = 0;
   let recoveredOnRetry = 0;
 
@@ -855,8 +938,23 @@ export async function generateRepoGlossary(
       onProgress?.(
         `[${batchIdx + 1}/${batches.length}] Expanding ${batch.candidates.length} stems for scope "${batch.scope.id}" via ${provider.name}...`,
       );
-      rawResponse = await completeWithTransientRetry(provider, batch.prompt, `batch ${batch.batchId}`, onProgress);
-      batchesCalled++;
+      try {
+        rawResponse = await completeWithTransientRetry(provider, batch.prompt, `batch ${batch.batchId}`, onProgress);
+        batchesCalled++;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (PERMANENT_LLM_ERROR_RE.test(msg)) {
+          throw err;
+        }
+        failedBatches++;
+        if (!firstBatchError) {
+          firstBatchError = err instanceof Error ? err : new Error(msg);
+        }
+        onProgress?.(
+          `  Warning: batch ${batch.batchId} failed (${msg.slice(0, 200)}); continuing remaining batches (re-run to resume from cache).`,
+        );
+        return;
+      }
     }
     if (!rawResponse) return;
 
@@ -864,6 +962,10 @@ export async function generateRepoGlossary(
     try {
       parsed = parseBatchLLMResponse(rawResponse, batch.scope.id);
     } catch (err) {
+      failedBatches++;
+      if (!firstBatchError) {
+        firstBatchError = err instanceof Error ? err : new Error(String(err));
+      }
       onProgress?.(`Warning: failed to parse JSON for batch ${batch.batchId}: ${(err as Error).message}`);
       return;
     }
@@ -891,7 +993,7 @@ export async function generateRepoGlossary(
       const cand = candByStem.get(item.stem);
       if (!cand) continue;
       const ver = verifyAbbreviationExpansion(cand.stem, item.english);
-      if (!ver.passed && retryFailedVerification && provider) {
+      if (!ver.passed && item.confidence !== 'low' && retryFailedVerification && provider) {
         failedForRetry.push({ candidate: cand, previous: item, failureReason: ver.reason });
       } else {
         const rec: CachedExpansionRecord = {
@@ -902,7 +1004,9 @@ export async function generateRepoGlossary(
           english: item.english,
           zh: item.zh,
           aliases: item.aliases,
-          definition: item.definition,
+          ...(item.definition ? { definition: item.definition } : {}),
+          ...(item.confidence ? { confidence: item.confidence } : {}),
+          ...(item.evidence ? { evidence: item.evidence } : {}),
           verification: ver,
           updatedAt: new Date().toISOString(),
         };
@@ -917,7 +1021,7 @@ export async function generateRepoGlossary(
       onProgress?.(
         `  Retrying ${failedForRetry.length} supersequence-failed stem(s) in "${batch.scope.id}": ${failedForRetry.map(f => f.candidate.stem).join(', ')}`,
       );
-      const retryPrompt = buildRetryPrompt(snapshot.repoName, batch.scope, failedForRetry);
+      const retryPrompt = buildRetryPrompt(snapshot.repoName, batch.scope, failedForRetry, withDefinition);
       let retryItems = new Map<string, RawStemExpansion>();
       try {
         const retryText = await completeWithTransientRetry(provider, retryPrompt, `retry ${batch.batchId}`, onProgress);
@@ -941,7 +1045,9 @@ export async function generateRepoGlossary(
           english: finalExp.english,
           zh: finalExp.zh,
           aliases: finalExp.aliases,
-          definition: finalExp.definition,
+          ...(finalExp.definition ? { definition: finalExp.definition } : {}),
+          ...(finalExp.confidence ? { confidence: finalExp.confidence } : {}),
+          ...(finalExp.evidence ? { evidence: finalExp.evidence } : {}),
           verification: finalVer,
           updatedAt: new Date().toISOString(),
         };
@@ -954,6 +1060,10 @@ export async function generateRepoGlossary(
   if (batches.length > 0 && (provider || importedResponses.size > 0)) {
     const tasks = batches.map((b, idx) => () => processBatch(b, idx));
     await runWithConcurrency(tasks, provider ? concurrency : 1);
+    // If EVERY single planned live batch failed (e.g. broken CLI/network), surface the root error immediately
+    if (provider && failedBatches === batches.length && firstBatchError) {
+      throw firstBatchError;
+    }
   }
 
   // Step 3: Re-read existing YAML right before writing so any human edits / `reviewed` /
@@ -971,6 +1081,7 @@ export async function generateRepoGlossary(
   let verifiedCount = 0;
   let conventionalCount = 0;
   let needsReviewCount = 0;
+  let lowConfidenceCount = 0;
   let reviewedTotalCount = 0;
   const manifestFiles: GlossaryManifest['files'] = [];
   const emittedScopeIds = new Set<string>();
@@ -990,6 +1101,7 @@ export async function generateRepoGlossary(
       if (entry.verification === 'verified') { verifiedCount++; scopeVerified++; }
       else if (entry.verification === 'conventional') { conventionalCount++; scopeVerified++; }
       else { needsReviewCount++; scopeNeedsReview++; }
+      if (entry.confidence === 'low' && !entry.reviewed && !entry.locked) { lowConfidenceCount++; }
       if (entry.reviewed || entry.locked) { reviewedTotalCount++; scopeReviewed++; }
       terms.push(entry);
       seenStems.add(entry.stem);
@@ -1001,10 +1113,14 @@ export async function generateRepoGlossary(
         tallyTerm({
           ...protectedTerm,
           frequency: cand.symbolFreq,
-          sampleSymbols:
-            protectedTerm.sampleSymbols && protectedTerm.sampleSymbols.length > 0
-              ? protectedTerm.sampleSymbols
-              : cand.samples.map(s => s.name).slice(0, 5),
+          ...(includeSampleSymbols
+            ? {
+                sampleSymbols:
+                  protectedTerm.sampleSymbols && protectedTerm.sampleSymbols.length > 0
+                    ? protectedTerm.sampleSymbols
+                    : cand.samples.map(s => s.name).slice(0, 5),
+              }
+            : {}),
         });
         continue;
       }
@@ -1017,10 +1133,14 @@ export async function generateRepoGlossary(
         entry = {
           ...incTerm,
           frequency: cand.symbolFreq,
-          sampleSymbols:
-            incTerm.sampleSymbols && incTerm.sampleSymbols.length > 0
-              ? incTerm.sampleSymbols
-              : cand.samples.map(s => s.name).slice(0, 5),
+          ...(includeSampleSymbols
+            ? {
+                sampleSymbols:
+                  incTerm.sampleSymbols && incTerm.sampleSymbols.length > 0
+                    ? incTerm.sampleSymbols
+                    : cand.samples.map(s => s.name).slice(0, 5),
+              }
+            : {}),
         };
       } else if (cached) {
         entry = toGlossaryTermEntry(
@@ -1032,13 +1152,16 @@ export async function generateRepoGlossary(
             zh: cached.zh,
             aliases: cached.aliases,
             definition: cached.definition,
+            confidence: cached.confidence,
+            evidence: cached.evidence,
           },
           cached.verification,
+          { withDefinition, includeSampleSymbols },
         );
       } else if (incTerm) {
         entry = { ...incTerm, frequency: cand.symbolFreq };
       } else {
-        entry = buildFallbackTermEntry(cand);
+        entry = buildFallbackTermEntry(cand, { withDefinition, includeSampleSymbols });
       }
 
       tallyTerm(entry);
@@ -1080,8 +1203,11 @@ export async function generateRepoGlossary(
       ...(existingDoc?.extraFields ? { extraFields: existingDoc.extraFields } : {}),
     };
 
-    const yamlText = serializeGlossaryYaml(doc);
-    writeFileAtomic(outPath, yamlText);
+    const localYamlText = serializeGlossaryYaml(doc, {
+      compact: true,
+      includeSampleSymbols,
+    });
+    writeFileAtomic(outPath, localYamlText);
     documents.push(doc);
 
     manifestFiles.push({
@@ -1103,7 +1229,12 @@ export async function generateRepoGlossary(
         const leaf = scope.id.split('/').filter(Boolean).pop() ?? 'module';
         repoOutPath = path.join(projectRoot, scope.id, `${leaf}.glossary.yml`);
       }
-      writeFileAtomic(repoOutPath, yamlText);
+      const contextiveYamlText = serializeGlossaryYaml(doc, {
+        compact: false,
+        contextiveCompat: true,
+        includeSampleSymbols,
+      });
+      writeFileAtomic(repoOutPath, contextiveYamlText);
       emittedRepoFiles.push(repoOutPath);
     }
   }
@@ -1163,6 +1294,7 @@ export async function generateRepoGlossary(
     stats: {
       batchesPlanned: batches.length,
       batchesCalled,
+      failedBatches,
       cacheHits,
       preservedReviewedCount,
       retriedItems,
@@ -1170,6 +1302,7 @@ export async function generateRepoGlossary(
       verifiedCount,
       conventionalCount,
       needsReviewCount,
+      lowConfidenceCount,
       durationMs: Date.now() - startedAt,
     },
   };

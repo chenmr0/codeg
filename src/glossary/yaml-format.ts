@@ -17,10 +17,24 @@
 
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import type {
+  GlossaryConfidence,
   GlossaryTermEntry,
   ScopedGlossaryDocument,
   VerificationStatus,
 } from './types';
+
+export interface SerializeGlossaryYamlOptions {
+  /**
+   * Compact mode for local `.codegraph-wx/glossaries/*.glossary.yml`:
+   * omits redundant term `name` (when identical to `stem`), empty `definition`,
+   * and `sampleSymbols` (unless `includeSampleSymbols: true`).
+   */
+  compact?: boolean;
+  /** Persist `sampleSymbols` if present on entries (default: `!compact`). */
+  includeSampleSymbols?: boolean;
+  /** Emit Contextive-compatible `name` and fallback `definition` (used by `--emit-in-repo`). */
+  contextiveCompat?: boolean;
+}
 
 const KNOWN_CONTEXT_KEYS = new Set<string>([
   'name',
@@ -39,6 +53,8 @@ const KNOWN_TERM_KEYS = new Set<string>([
   'category',
   'verification',
   'verificationReason',
+  'confidence',
+  'evidence',
   'reviewed',
   'locked',
   'frequency',
@@ -104,22 +120,86 @@ function extractExtraFields(
 }
 
 /**
+ * Strip aliases that merely duplicate `stem`, `english`, `zh`, or `name`
+ * (case-insensitive) when writing YAML. `parseGlossaryYaml` automatically
+ * merges those fields back into the in-memory `aliases` list on load, so
+ * online matching behavior is 100% preserved with far leaner YAML files.
+ */
+function compactAliasesForYaml(term: GlossaryTermEntry, includeNameInImplicit: boolean): string[] {
+  const implicit = new Set<string>();
+  const addImplicit = (s?: string) => {
+    const trimmed = s?.trim().toLowerCase();
+    if (trimmed) implicit.add(trimmed);
+  };
+  addImplicit(term.stem);
+  addImplicit(term.english);
+  addImplicit(term.zh);
+  if (includeNameInImplicit) addImplicit(term.name);
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of term.aliases) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (implicit.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+/**
  * Serialize a ScopedGlossaryDocument to Contextive-compatible YAML 1.2.
  * Preserves multiline definitions (emitted cleanly as YAML block scalars)
  * and any user-authored `extraFields` on contexts or terms.
  */
-export function serializeGlossaryYaml(doc: ScopedGlossaryDocument): string {
+export function serializeGlossaryYaml(
+  doc: ScopedGlossaryDocument,
+  options: SerializeGlossaryYamlOptions = {},
+): string {
+  const compact = Boolean(options.compact);
+  const contextiveCompat = Boolean(options.contextiveCompat);
+  const includeSampleSymbols = options.includeSampleSymbols ?? !compact;
+
   const serializedTerms = doc.terms.map((term) => {
-    const entry: Record<string, unknown> = {
-      name: term.name,
-      stem: term.stem,
-      english: term.english,
-      zh: term.zh,
-      category: term.category,
-      verification: term.verification,
-    };
-    if (term.verificationReason && term.verification !== 'verified') {
+    const entry: Record<string, unknown> = {};
+    const emitTermName =
+      contextiveCompat ||
+      !compact ||
+      Boolean(term.name && term.name.trim().toLowerCase() !== term.stem.toLowerCase());
+    if (emitTermName && term.name) {
+      entry.name = term.name;
+    }
+
+    entry.stem = term.stem;
+    entry.english = term.english;
+    if (term.zh) {
+      entry.zh = term.zh;
+    }
+
+    const extraAliases = compactAliasesForYaml(term, emitTermName);
+    if (extraAliases.length > 0) {
+      entry.aliases = extraAliases;
+    }
+
+    entry.category = term.category;
+    entry.verification = term.verification;
+
+    if (term.confidence && (!compact || term.confidence !== 'high')) {
+      entry.confidence = term.confidence;
+    }
+    if (
+      term.verificationReason &&
+      (term.verification === 'needs_review' || term.verification === 'unverified')
+    ) {
       entry.verificationReason = term.verificationReason;
+    }
+    if (
+      term.evidence &&
+      (!compact || term.confidence === 'low' || term.verification === 'needs_review')
+    ) {
+      entry.evidence = term.evidence;
     }
     if (term.reviewed) {
       entry.reviewed = true;
@@ -130,11 +210,15 @@ export function serializeGlossaryYaml(doc: ScopedGlossaryDocument): string {
     if (term.frequency !== undefined) {
       entry.frequency = Math.max(0, Math.round(term.frequency));
     }
-    entry.definition = term.definition;
-    if (term.aliases.length > 0) {
-      entry.aliases = term.aliases;
+
+    const trimmedDef = (term.definition ?? '').trim();
+    if (trimmedDef) {
+      entry.definition = term.definition;
+    } else if (contextiveCompat) {
+      entry.definition = term.zh ? `${term.zh} (${term.english})` : term.english;
     }
-    if (term.sampleSymbols && term.sampleSymbols.length > 0) {
+
+    if (includeSampleSymbols && term.sampleSymbols && term.sampleSymbols.length > 0) {
       entry.sampleSymbols = term.sampleSymbols;
     }
     if (term.extraFields) {
@@ -147,11 +231,14 @@ export function serializeGlossaryYaml(doc: ScopedGlossaryDocument): string {
     return entry;
   });
 
-  const ctxObj: Record<string, unknown> = {
-    name: doc.name,
-    scope: doc.scope,
-    domainVisionStatement: doc.domainVisionStatement,
-  };
+  const ctxObj: Record<string, unknown> = {};
+  if (contextiveCompat || !compact || (doc.name && doc.name !== doc.scope)) {
+    ctxObj.name = doc.name;
+  }
+  ctxObj.scope = doc.scope;
+  if (doc.domainVisionStatement) {
+    ctxObj.domainVisionStatement = doc.domainVisionStatement;
+  }
   if (doc.paths.length > 0) {
     ctxObj.paths = doc.paths;
   }
@@ -252,14 +339,16 @@ export function parseGlossaryYaml(content: string, filePath?: string): ScopedGlo
       const stem = (rawStem || inferStemFromTermName(termName, rawAliases)).toLowerCase();
       const english = asString(rawTerm.english).trim() || termName || stem;
       const zh = asString(rawTerm.zh).trim();
-      // Preserve intentional newlines in multiline block-scalar definitions; trim only trailing whitespace
-      const rawDef = asString(rawTerm.definition).replace(/\r\n/g, '\n').trim();
-      const definition = rawDef || (zh ? `${zh} (${english})` : english);
+      // Preserve intentional newlines in multiline block-scalar definitions; trim only trailing whitespace.
+      // Empty string when omitted in compact YAML (never fabricate a synthetic definition on load).
+      const definition = asString(rawTerm.definition).replace(/\r\n/g, '\n').trim();
 
       const categoryRaw = asString(rawTerm.category).trim().toLowerCase();
       const category: 'domain' | 'engineering' = categoryRaw === 'engineering' ? 'engineering' : 'domain';
       const verification = normalizeVerificationStatus(asString(rawTerm.verification).trim());
       const verificationReason = asString(rawTerm.verificationReason).trim() || undefined;
+      const confidence = normalizeConfidence(asString(rawTerm.confidence).trim());
+      const evidence = asString(rawTerm.evidence).trim() || undefined;
       const reviewed = asBoolean(rawTerm.reviewed);
       const locked = asBoolean(rawTerm.locked);
       const freqNum = typeof rawTerm.frequency === 'number'
@@ -288,6 +377,8 @@ export function parseGlossaryYaml(content: string, filePath?: string): ScopedGlo
         category,
         verification,
         ...(verificationReason ? { verificationReason } : {}),
+        ...(confidence ? { confidence } : {}),
+        ...(evidence ? { evidence } : {}),
         ...(reviewed ? { reviewed: true } : {}),
         ...(locked ? { locked: true } : {}),
         ...(frequency !== undefined ? { frequency } : {}),
@@ -316,6 +407,14 @@ function normalizeVerificationStatus(raw?: string): VerificationStatus {
     return raw;
   }
   return 'unverified';
+}
+
+function normalizeConfidence(raw?: string): GlossaryConfidence | undefined {
+  const lower = raw?.toLowerCase();
+  if (lower === 'high' || lower === 'medium' || lower === 'low') {
+    return lower;
+  }
+  return undefined;
 }
 
 function inferScopeFromPaths(paths: string[], fallbackName: string): string {

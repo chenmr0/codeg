@@ -5,6 +5,7 @@ import { afterEach, describe, it, expect } from 'vitest';
 import CodeGraph from '../src/index';
 import { removeDirectory } from '../src/directory';
 import {
+  buildBatchPrompt,
   clearGlossaryCache,
   expandQueryWithGlossary,
   extractGlossaryCandidates,
@@ -612,6 +613,177 @@ int pfcp_pdr_activate(pfcp_pdr_t *pdr) {
     expect(memberSample).toBeDefined();
     expect(memberSample?.parentName).toBeTruthy();
     expect((memberSample?.siblings ?? []).length).toBeGreaterThan(0);
+
+    cg.close();
+    await cg.whenIdle();
+  }, 30_000);
+
+  it('aligns scopes to module DESIGN.md, extracts multi-line C comments/Chinese logs/snippets, enforces maxTotalStems, and survives partial batch failures', async () => {
+    const repoRoot = makeTempRepo();
+    writeFiles(repoRoot, {
+      'hert_crsp/mm/DESIGN.md': `# 移动性管理模块 (MM) 设计文档
+
+## 1. 模块概述
+MM 模块负责基带单元 (BBU) 的无线移动性管理、切换控制与前传链路调度。
+
+## 2. 缩略语表
+| 缩写 | 英文全称 | 中文业务名 | 说明 |
+| --- | --- | --- | --- |
+| CPR | Common Public Radio | 通用公共无线接口 | 前传数据帧与光纤链路控制 |
+| RRM | Radio Resource Management | 无线资源管理 | 小区无线资源分配与切换判决 |
+`,
+      'hert_crsp/mm/cpr_ctrl.h': `
+/**
+ * 前传光纤链路配置结构体
+ * 负责维护 CPR 通道状态和定时参数
+ */
+typedef struct cpr_link_cfg_s {
+  int cpr_link_id;
+  int cpr_tx_power;
+  int rrm_cell_id;
+} cpr_link_cfg_t;
+
+int cpr_link_setup(cpr_link_cfg_t *cfg);
+int cpr_link_release(cpr_link_cfg_t *cfg);
+int rrm_cell_handover(cpr_link_cfg_t *cfg);
+int rrm_cell_measure(cpr_link_cfg_t *cfg);
+int rrm_cell_release(cpr_link_cfg_t *cfg);
+`,
+      'hert_crsp/mm/cpr_ctrl.c': `
+#include "cpr_ctrl.h"
+int cpr_link_setup(cpr_link_cfg_t *cfg) {
+  const char *msg = "前传链路配置初始化失败";
+  if (!cfg) return -1;
+  return cfg->cpr_link_id + cfg->cpr_tx_power + (int)msg[0];
+}
+int cpr_link_release(cpr_link_cfg_t *cfg) {
+  return cfg ? cfg->cpr_link_id : 0;
+}
+int rrm_cell_handover(cpr_link_cfg_t *cfg) {
+  return cfg ? cfg->rrm_cell_id : 0;
+}
+int rrm_cell_measure(cpr_link_cfg_t *cfg) {
+  return cfg ? cfg->rrm_cell_id + 1 : 0;
+}
+int rrm_cell_release(cpr_link_cfg_t *cfg) {
+  return cfg ? cfg->rrm_cell_id + 2 : 0;
+}
+`,
+      'hert_crsp/log/DESIGN.md': `【模块概述】
+LOG 日志子系统负责基带黑匣子日志采集与环形缓存落盘。
+BBL - Black Box Log (黑匣子日志)，用于单板异常复位现场记录。
+`,
+      'hert_crsp/log/bbl_ring.c': `
+typedef struct bbl_ring_s {
+  int bbl_head;
+  int bbl_tail;
+  int bbl_depth;
+} bbl_ring_t;
+int bbl_ring_write(bbl_ring_t *r) { return r ? r->bbl_head : 0; }
+int bbl_ring_flush(bbl_ring_t *r) { return r ? r->bbl_tail : 0; }
+`,
+    });
+
+    const cg = await CodeGraph.init(repoRoot, { silent: true });
+    await cg.indexAll();
+    const db = cg.getExploreQueryConnection();
+    const dataDir = cg.getDataDirectory();
+
+    // 1. Verify DESIGN.md scope alignment, two-layer DESIGN.md extraction, multi-line comments, Chinese logs, and code snippets
+    const extracted = extractGlossaryCandidates(db, {
+      projectRoot: repoRoot,
+      minFreq: 2,
+      maxTotalStems: 1000,
+    });
+    const mmScope = extracted.scopes.find(s => s.id === 'hert_crsp/mm');
+    const logScope = extracted.scopes.find(s => s.id === 'hert_crsp/log');
+    expect(mmScope).toBeDefined();
+    expect(logScope).toBeDefined();
+    expect(mmScope!.designDocPath).toBe('hert_crsp/mm/DESIGN.md');
+    expect(mmScope!.designDocSummary).toContain('无线移动性管理');
+    expect(logScope!.designDocPath).toBe('hert_crsp/log/DESIGN.md');
+    expect(logScope!.designDocSummary).toContain('黑匣子日志');
+
+    const cprCand = mmScope!.candidates.find(c => c.stem === 'cpr')!;
+    expect(cprCand).toBeDefined();
+    expect((cprCand.designDocEvidence ?? []).some(line => line.includes('通用公共无线接口'))).toBe(true);
+    // Multi-line C block comment and Chinese log string must both be captured
+    const allComments = cprCand.samples.flatMap(s => s.nearbyComments ?? []);
+    expect(allComments.some(c => c.includes('前传光纤链路配置结构体') || c.includes('前传链路配置初始化失败'))).toBe(true);
+    // Compact code snippet attached for struct/function samples
+    expect(cprCand.samples.some(s => Boolean(s.snippet && s.snippet.includes('cpr_link_id')))).toBe(true);
+
+    // Prompt contains DESIGN.md overview, stem evidence, snippet, confidence, and omits definition by default
+    const defaultPrompt = buildBatchPrompt(extracted.repoName, mmScope!, [cprCand], true, false);
+    expect(defaultPrompt).toContain('Module Design Document (hert_crsp/mm/DESIGN.md)');
+    expect(defaultPrompt).toContain('[DESIGN.md]');
+    expect(defaultPrompt).toContain('code:');
+    expect(defaultPrompt).toContain('"confidence":');
+    expect(defaultPrompt).not.toContain('"definition":');
+
+    const defPrompt = buildBatchPrompt(extracted.repoName, mmScope!, [cprCand], false, true);
+    expect(defPrompt).toContain('"definition":');
+
+    // 2. Enforce strict `maxTotalStems` global cap
+    const capped = extractGlossaryCandidates(db, {
+      projectRoot: repoRoot,
+      minFreq: 2,
+      maxTotalStems: 2,
+    });
+    const cappedTotal = capped.scopes.reduce((acc, s) => acc + s.candidates.length, 0);
+    expect(cappedTotal).toBeLessThanOrEqual(2);
+
+    // 3. Fault-tolerant batching: batch 1 succeeds, batch 2 fails -> partial results still written + cached!
+    const counterFile = path.join(repoRoot, '.batch-counter.txt');
+    const mockScriptPath = path.join(repoRoot, '.mock-llm.cjs');
+    fs.writeFileSync(
+      mockScriptPath,
+      `const fs = require('fs');
+const input = fs.readFileSync(0, 'utf8');
+const counterFile = ${JSON.stringify(counterFile)};
+const n = (fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8')) : 0) + 1;
+fs.writeFileSync(counterFile, String(n), 'utf8');
+if (n === 2) {
+  process.stderr.write('simulated transient stall\\n');
+  process.exit(1);
+}
+const m = input.match(/Marked stems to expand \\(\\d+\\): (.+)/);
+const stems = m ? [...m[1].matchAll(/"([^"]+)"/g)].map(x => x[1]) : [];
+const items = stems.map(stem => ({
+  stem,
+  english: stem === 'cpr' ? 'Common Public Radio' : stem === 'rrm' ? 'Radio Resource Management' : stem === 'bbl' ? 'Black Box Log' : stem.toUpperCase(),
+  zh: stem === 'cpr' ? '通用公共无线接口' : stem === 'rrm' ? '无线资源管理' : stem === 'bbl' ? '黑匣子日志' : stem,
+  aliases: stem === 'cpr' ? ['前传接口'] : [],
+  confidence: stem === 'cpr' || stem === 'rrm' || stem === 'bbl' ? 'high' : 'low',
+  evidence: 'DESIGN.md术语表',
+}));
+process.stdout.write(JSON.stringify({ scopeSummary: '测试模块', scopeAliases: ['测试模块'], items }));
+`,
+      'utf8',
+    );
+
+    const genRes = await generateRepoGlossary(db, {
+      projectRoot: repoRoot,
+      dataDir,
+      providerConfig: {
+        provider: 'cmd',
+        llmCmd: `"${process.execPath}" "${mockScriptPath}"`,
+      },
+      minFreq: 2,
+      batchSize: 1,
+      concurrency: 1,
+      scopes: ['hert_crsp/mm'],
+    });
+
+    expect(genRes.stats.batchesPlanned).toBeGreaterThanOrEqual(2);
+    expect(genRes.stats.failedBatches).toBe(1);
+    expect(genRes.stats.verifiedCount + genRes.stats.conventionalCount).toBeGreaterThanOrEqual(1);
+
+    // Local YAML is compact (no sampleSymbols, no definition, no duplicate aliases)
+    const mmYamlPath = path.join(dataDir, 'glossaries', 'hert_crsp-mm.glossary.yml');
+    const mmYaml = fs.readFileSync(mmYamlPath, 'utf8');
+    expect(mmYaml).not.toContain('sampleSymbols:');
+    expect(mmYaml).not.toContain('definition:');
 
     cg.close();
     await cg.whenIdle();

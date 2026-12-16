@@ -857,4 +857,154 @@ contexts:
       ),
     ).rejects.toBeInstanceOf(LLMTimeoutError);
   });
+
+  it('serializes compact YAML without redundant name/aliases/sampleSymbols/definition while preserving round-trip and confidence', () => {
+    const doc: ScopedGlossaryDocument = {
+      scope: 'hert_crsp/mm',
+      name: 'hert_crsp/mm',
+      domainVisionStatement: '移动性管理模块',
+      paths: ['hert_crsp/mm/**'],
+      scopeAliases: ['mm', '移动性管理'],
+      terms: [
+        {
+          stem: 'cpr',
+          name: 'CPR',
+          english: 'Common Public Radio',
+          zh: '通用公共无线接口',
+          definition: '',
+          aliases: ['cpr', 'CPR', 'Common Public Radio', '通用公共无线接口', '前传接口'],
+          category: 'domain',
+          verification: 'verified',
+          confidence: 'high',
+          evidence: 'DESIGN.md术语表',
+          frequency: 42,
+          sampleSymbols: ['cpr_link_init', 'cpr_cfg_t'],
+        },
+        {
+          stem: 'n4',
+          name: 'N4',
+          english: 'N4 Interface',
+          zh: 'N4接口',
+          definition: '',
+          aliases: ['n4', 'N4接口', 'N4参考点'],
+          category: 'domain',
+          verification: 'conventional',
+          verificationReason: 'Recognized standard/telecom convention: "n4" -> "N4 Interface".',
+          confidence: 'high',
+          frequency: 35,
+        },
+        {
+          stem: 'zjb',
+          name: 'ZJB',
+          english: 'ZJB',
+          zh: '主控板',
+          definition: '',
+          aliases: ['zjb', '主控板', '主机板'],
+          category: 'domain',
+          verification: 'needs_review',
+          verificationReason: 'Expansion mismatch.',
+          confidence: 'low',
+          evidence: '疑似拼音缩写，证据不足',
+          frequency: 7,
+          sampleSymbols: ['zjb_reset'],
+        },
+      ],
+    };
+
+    const compactYaml = serializeGlossaryYaml(doc, { compact: true });
+    // Compact YAML strips redundant term `name`, `sampleSymbols`, empty `definition`, high `confidence`, and duplicate aliases
+    expect(compactYaml).not.toContain('sampleSymbols:');
+    expect(compactYaml).not.toContain('definition:');
+    expect(compactYaml).not.toContain('name: CPR');
+    expect(compactYaml).not.toContain('confidence: high');
+    expect(compactYaml).toContain('前传接口');
+    expect(compactYaml).not.toContain('- cpr\n');
+    expect(compactYaml).not.toContain('- Common Public Radio\n');
+    // `verificationReason` is omitted for `conventional` (passing) and preserved only for `needs_review` / `unverified`
+    expect(compactYaml).not.toContain('Recognized standard/telecom convention');
+    expect(compactYaml).toContain('verificationReason: Expansion mismatch.');
+    // Low confidence + evidence ARE preserved so reviewers see why a term needs review
+    expect(compactYaml).toContain('confidence: low');
+    expect(compactYaml).toContain('evidence: 疑似拼音缩写，证据不足');
+
+    // Parsing compact YAML restores full in-memory aliases & keeps empty definition without fabricating one
+    const parsed = parseGlossaryYaml(compactYaml, 'hert_crsp-mm.glossary.yml');
+    expect(parsed).toHaveLength(1);
+    const cpr = parsed[0]!.terms.find(t => t.stem === 'cpr')!;
+    expect(cpr.name).toBe('CPR');
+    expect(cpr.definition).toBe('');
+    expect(cpr.aliases).toEqual(expect.arrayContaining(['cpr', 'Common Public Radio', '通用公共无线接口', '前传接口']));
+    const zjb = parsed[0]!.terms.find(t => t.stem === 'zjb')!;
+    expect(zjb.confidence).toBe('low');
+    expect(zjb.evidence).toBe('疑似拼音缩写，证据不足');
+
+    // Contextive mode (`--emit-in-repo`) preserves `name` and fallback `definition`
+    const contextiveYaml = serializeGlossaryYaml(doc, { compact: false, contextiveCompat: true });
+    expect(contextiveYaml).toContain('name: CPR');
+    expect(contextiveYaml).toContain('definition: 通用公共无线接口 (Common Public Radio)');
+  });
+
+  it('down-weights unreviewed low-confidence terms in online glossary matching while respecting reviewed terms', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-glossary-conf-'));
+    try {
+      const dataDir = path.join(tmpDir, '.codegraph-wx');
+      const glossDir = path.join(dataDir, 'glossaries');
+      fs.mkdirSync(glossDir, { recursive: true });
+
+      const doc: ScopedGlossaryDocument = {
+        scope: 'hert_crsp/mm',
+        name: 'hert_crsp/mm',
+        domainVisionStatement: '移动性管理',
+        paths: ['hert_crsp/mm/**'],
+        scopeAliases: ['mm', '移动性管理'],
+        terms: [
+          {
+            stem: 'cpr',
+            name: 'CPR',
+            english: 'Common Public Radio',
+            zh: '前传链路',
+            definition: '',
+            aliases: ['前传链路'],
+            category: 'domain',
+            verification: 'verified',
+            confidence: 'high',
+            frequency: 20,
+          },
+          {
+            stem: 'foo',
+            name: 'FOO',
+            english: 'Foo Over Optical',
+            zh: '前传链路',
+            definition: '',
+            aliases: ['前传链路'],
+            category: 'domain',
+            verification: 'verified',
+            confidence: 'low',
+            frequency: 20,
+          },
+        ],
+      };
+
+      fs.writeFileSync(path.join(glossDir, 'hert_crsp-mm.glossary.yml'), serializeGlossaryYaml(doc, { compact: true }), 'utf8');
+      clearGlossaryCache();
+      const loaded = loadRepoGlossary(dataDir, tmpDir)!;
+      const fakeDb = {
+        prepare: () => ({ all: () => [], get: () => undefined }),
+      } as unknown as import('../src/db/sqlite-adapter').SqliteDatabase;
+
+      const exp = expandQueryWithGlossary(loaded, fakeDb, '移动性管理 前传链路', {
+        onlyWhenCjkOrTranslated: false,
+      })!;
+      const cprMatch = exp.matches.find(m => m.stem === 'cpr')!;
+      const fooMatch = exp.matches.find(m => m.stem === 'foo')!;
+      expect(cprMatch).toBeDefined();
+      expect(fooMatch).toBeDefined();
+      expect(fooMatch.confidence).toBe('low');
+      // High-confidence match must decisively outrank unreviewed low-confidence guess
+      expect(cprMatch.matchStrength).toBeGreaterThan(fooMatch.matchStrength * 2);
+    } finally {
+      clearGlossaryCache();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
