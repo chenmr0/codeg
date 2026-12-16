@@ -10,10 +10,38 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { watchDisabledReason } from '../src/sync/watch-policy';
+import { isAutoSyncDisabled, watchDisabledReason } from '../src/sync/watch-policy';
+import { watchDisabledReason as upstreamWatchDisabledReason } from '../src/upstream-explore/sync/watch-policy';
 import { FileWatcher } from '../src/sync/watcher';
 
 describe('watchDisabledReason', () => {
+  it('returns a reason when CODEGRAPH_NO_AUTO_SYNC=1', () => {
+    expect(isAutoSyncDisabled({ CODEGRAPH_NO_AUTO_SYNC: '1' })).toBe(true);
+    expect(isAutoSyncDisabled({ CODEGRAPH_NO_AUTO_SYNC: '0' })).toBe(false);
+    expect(isAutoSyncDisabled({})).toBe(false);
+
+    const reason = watchDisabledReason('/home/me/project', {
+      env: { CODEGRAPH_NO_AUTO_SYNC: '1' },
+      isWsl: false,
+    });
+    expect(reason).toBeTruthy();
+    expect(reason).toMatch(/CODEGRAPH_NO_AUTO_SYNC/);
+    expect(
+      upstreamWatchDisabledReason('/home/me/project', {
+        env: { CODEGRAPH_NO_AUTO_SYNC: '1' },
+        isWsl: false,
+      }),
+    ).toMatch(/CODEGRAPH_NO_AUTO_SYNC/);
+  });
+
+  it('CODEGRAPH_NO_AUTO_SYNC wins over CODEGRAPH_FORCE_WATCH', () => {
+    const reason = watchDisabledReason('/home/me/project', {
+      env: { CODEGRAPH_NO_AUTO_SYNC: '1', CODEGRAPH_FORCE_WATCH: '1' },
+      isWsl: false,
+    });
+    expect(reason).toMatch(/CODEGRAPH_NO_AUTO_SYNC/);
+  });
+
   it('returns a reason when CODEGRAPH_NO_WATCH=1', () => {
     const reason = watchDisabledReason('/home/me/project', {
       env: { CODEGRAPH_NO_WATCH: '1' },
@@ -64,6 +92,7 @@ describe('FileWatcher honors the watch policy', () => {
 
   afterEach(() => {
     delete process.env.CODEGRAPH_NO_WATCH;
+    delete process.env.CODEGRAPH_NO_AUTO_SYNC;
     if (testDir && fs.existsSync(testDir)) {
       fs.rmSync(testDir, { recursive: true, force: true });
     }
@@ -72,6 +101,17 @@ describe('FileWatcher honors the watch policy', () => {
   it('does not start when CODEGRAPH_NO_WATCH=1', () => {
     testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-nowatch-'));
     process.env.CODEGRAPH_NO_WATCH = '1';
+
+    const syncFn = vi.fn().mockResolvedValue({ filesChanged: 0, durationMs: 0 });
+    const watcher = new FileWatcher(testDir, syncFn);
+
+    expect(watcher.start()).toBe(false);
+    expect(watcher.isActive()).toBe(false);
+  });
+
+  it('does not start when CODEGRAPH_NO_AUTO_SYNC=1', () => {
+    testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-noautosync-'));
+    process.env.CODEGRAPH_NO_AUTO_SYNC = '1';
 
     const syncFn = vi.fn().mockResolvedValue({ filesChanged: 0, durationMs: 0 });
     const watcher = new FileWatcher(testDir, syncFn);

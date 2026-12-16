@@ -14,7 +14,7 @@
  */
 
 export { FileWatcher, WatchOptions, PendingFile, LockUnavailableError } from './watcher';
-export { watchDisabledReason, detectWsl } from './watch-policy';
+export { watchDisabledReason, isAutoSyncDisabled, detectWsl } from './watch-policy';
 export {
   installGitSyncHook,
   removeGitSyncHook,

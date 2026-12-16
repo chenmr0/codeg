@@ -26,7 +26,7 @@ import { getGlyphs } from '../ui/glyphs';
 // Import the lightweight submodules directly (not the ../sync barrel, which
 // re-exports FileWatcher and would transitively pull in ../extraction — the
 // installer must stay importable even when native modules can't load).
-import { watchDisabledReason } from '../sync/watch-policy';
+import { watchDisabledReason, isAutoSyncDisabled } from '../sync/watch-policy';
 import { isGitRepo, isSyncHookInstalled, installGitSyncHook } from '../sync/git-hooks';
 import { getCodeGraphDir, codeGraphDirName } from '../directory';
 import { hasCommand } from '../upgrade';
@@ -530,6 +530,11 @@ export async function offerWatchFallback(
   projectPath: string,
   opts: { yes?: boolean } = {},
 ): Promise<void> {
+  if (isAutoSyncDisabled()) {
+    clack.log.info('Auto-sync is disabled (CODEGRAPH_NO_AUTO_SYNC=1) — run `codegraph sync` manually to refresh the index.');
+    return;
+  }
+
   const reason = watchDisabledReason(projectPath);
   if (!reason) return; // Watcher runs normally — nothing to set up.
 

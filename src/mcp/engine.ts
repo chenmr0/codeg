@@ -12,7 +12,7 @@
 
 import type CodeGraph from '../index';
 import { findNearestCodeGraphRoot, isInitialized } from '../directory';
-import { watchDisabledReason } from '../sync';
+import { watchDisabledReason, isAutoSyncDisabled } from '../sync';
 import { ToolHandler } from './tools';
 import { drainGenerationCollections } from '../sync/generation-store';
 
@@ -34,7 +34,7 @@ export interface MCPEngineOptions {
   watch?: boolean;
   /**
    * Whether to run the post-open background catch-up sync. Defaults to true
-   * unless `CODEGRAPH_NO_CATCHUP=1` is set.
+   * unless `CODEGRAPH_NO_CATCHUP=1` or `CODEGRAPH_NO_AUTO_SYNC=1` is set.
    */
   catchUp?: boolean;
 }
@@ -243,9 +243,11 @@ export class MCPEngine {
 
     const disabledReason = watchDisabledReason(this.projectPath ?? process.cwd());
     if (disabledReason) {
+      const hint = isAutoSyncDisabled()
+        ? 'The graph will not auto-update; run `codegraph sync` manually to refresh.'
+        : 'The graph will not auto-update; run `codegraph sync` (or install the git sync hooks via `codegraph init`) to refresh.';
       process.stderr.write(
-        `[CodeGraph MCP] File watcher disabled — ${disabledReason}. ` +
-        `The graph will not auto-update; run \`codegraph sync\` (or install the git sync hooks via \`codegraph init\`) to refresh.\n`
+        `[CodeGraph MCP] File watcher disabled — ${disabledReason}. ${hint}\n`
       );
       this.watcherStarted = true;
       return;
@@ -295,8 +297,9 @@ export class MCPEngine {
   private catchUpSync(): void {
     const cg = this.cg;
     if (!cg) return;
-    if (!this.opts.catchUp || process.env.CODEGRAPH_NO_CATCHUP === '1') {
-      process.stderr.write('[CodeGraph MCP] Startup catch-up sync disabled (CODEGRAPH_NO_CATCHUP=1)\n');
+    if (!this.opts.catchUp || isAutoSyncDisabled() || process.env.CODEGRAPH_NO_CATCHUP === '1') {
+      const reason = isAutoSyncDisabled() ? 'CODEGRAPH_NO_AUTO_SYNC=1' : 'CODEGRAPH_NO_CATCHUP=1';
+      process.stderr.write(`[CodeGraph MCP] Startup catch-up sync disabled (${reason})\n`);
       return;
     }
     // When file watching is explicitly disabled (e.g. `--no-watch` / `CODEGRAPH_NO_WATCH=1` on a

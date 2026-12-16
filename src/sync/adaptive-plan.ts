@@ -185,7 +185,7 @@ function nativeHelperIdentity(binary: string, status: () => { ready: boolean; re
 }
 export function adaptiveRuntimeKey(root: string, backend: string): string {
   const env = Object.entries(process.env).filter(([key]) => key.startsWith('CODEGRAPH_') &&
-    !['CODEGRAPH_ADAPTIVE_SYNC', 'CODEGRAPH_ADAPTIVE_CHILD'].includes(key)).sort(([a], [b]) => a.localeCompare(b));
+    !['CODEGRAPH_ADAPTIVE_SYNC', 'CODEGRAPH_ADAPTIVE_CHILD', 'CODEGRAPH_NO_AUTO_SYNC'].includes(key)).sort(([a], [b]) => a.localeCompare(b));
   return digest({ root: fs.realpathSync(root), backend, implementation: implementationKey(),
     nativeScan: nativeHelperIdentity(rustScanBinaryPath(), automaticRustScanStatus),
     nativeMacros: nativeHelperIdentity(rustMacroBinaryPath(), automaticRustMacroStatus),

@@ -69,19 +69,31 @@ export interface WatchProbe {
 }
 
 /**
+ * Whether automatic incremental syncing (file watcher, MCP startup catch-up,
+ * and git sync hooks) is globally disabled in favor of manual `codegraph sync`.
+ */
+export function isAutoSyncDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.CODEGRAPH_NO_AUTO_SYNC === '1';
+}
+
+/**
  * Decide whether the file watcher should be disabled for a project, and why.
  *
  * Returns a short human-readable reason when watching should be skipped, or
  * `null` when it should run normally.
  *
  * Precedence (first match wins):
- *  1. `CODEGRAPH_NO_WATCH=1`    → off  (explicit opt-out always wins)
- *  2. `CODEGRAPH_FORCE_WATCH=1` → on   (overrides auto-detection)
- *  3. WSL2 + `/mnt/*` drive     → off  (recursive fs.watch is too slow; #199)
+ *  1. `CODEGRAPH_NO_AUTO_SYNC=1` → off  (manual-sync-only mode always wins)
+ *  2. `CODEGRAPH_NO_WATCH=1`     → off  (explicit opt-out always wins)
+ *  3. `CODEGRAPH_FORCE_WATCH=1`  → on   (overrides auto-detection)
+ *  4. WSL2 + `/mnt/*` drive      → off  (recursive fs.watch is too slow; #199)
  */
 export function watchDisabledReason(projectRoot: string, probe: WatchProbe = {}): string | null {
   const env = probe.env ?? process.env;
 
+  if (isAutoSyncDisabled(env)) {
+    return 'CODEGRAPH_NO_AUTO_SYNC=1 is set';
+  }
   if (env.CODEGRAPH_NO_WATCH === '1') {
     return 'CODEGRAPH_NO_WATCH=1 is set';
   }

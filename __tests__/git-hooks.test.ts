@@ -52,6 +52,7 @@ describe('git sync hooks', () => {
       const body = fs.readFileSync(file, 'utf8');
       expect(body).toContain('codegraph sync');
       expect(body).toContain('command -v codegraph'); // no-op when not on PATH
+      expect(body).toContain('CODEGRAPH_NO_AUTO_SYNC');
       expect(isExecutable(file)).toBe(true);
     }
     expect(isSyncHookInstalled(repo)).toBe(true);

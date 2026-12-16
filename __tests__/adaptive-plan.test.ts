@@ -180,12 +180,19 @@ describe('read-only source plan', () => {
   });
   it('runtime identity changes with backend and parse options', () => {
     const dir = root(), previous = process.env.CODEGRAPH_PARSE_TIMEOUT_MS;
+    const prevNoAutoSync = process.env.CODEGRAPH_NO_AUTO_SYNC;
     try {
+      delete process.env.CODEGRAPH_NO_AUTO_SYNC;
       const first = adaptiveRuntimeKey(dir, 'node-sqlite');
+      process.env.CODEGRAPH_NO_AUTO_SYNC = '1';
+      expect(adaptiveRuntimeKey(dir, 'node-sqlite')).toBe(first);
       expect(adaptiveRuntimeKey(dir, 'sql.js')).not.toBe(first);
       process.env.CODEGRAPH_PARSE_TIMEOUT_MS = '12345';
       expect(adaptiveRuntimeKey(dir, 'node-sqlite')).not.toBe(first);
-    } finally { if (previous === undefined) delete process.env.CODEGRAPH_PARSE_TIMEOUT_MS; else process.env.CODEGRAPH_PARSE_TIMEOUT_MS = previous; }
+    } finally {
+      if (previous === undefined) delete process.env.CODEGRAPH_PARSE_TIMEOUT_MS; else process.env.CODEGRAPH_PARSE_TIMEOUT_MS = previous;
+      if (prevNoAutoSync === undefined) delete process.env.CODEGRAPH_NO_AUTO_SYNC; else process.env.CODEGRAPH_NO_AUTO_SYNC = prevNoAutoSync;
+    }
   });
 });
 
