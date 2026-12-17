@@ -24,7 +24,14 @@ import {
   verifyAbbreviationExpansion,
   type ScopedGlossaryDocument,
 } from '../src/glossary';
-import { tools as mcpStaticTools } from '../src/mcp/tools';
+import {
+  formatGlossaryQueryNote,
+  getStaticTools,
+  getStaticToolsForRoot,
+  readGlossaryNoteFromManifest,
+  tools as mcpStaticTools,
+} from '../src/mcp/tools';
+import { CODEGRAPH_INSTRUCTIONS_BLOCK } from '../src/installer/instructions-template';
 
 describe('Glossary Tokenizer (Stage 1 typos + Stage 2 Ronin + nostril filter)', () => {
   it('splits snake_case, CamelCase, acronym boundaries, and strips C typedef suffixes', () => {
@@ -1004,6 +1011,82 @@ contexts:
       expect(cprMatch.matchStrength).toBeGreaterThan(fooMatch.matchStrength * 2);
     } finally {
       clearGlossaryCache();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('builds compact manifest-backed glossary hints for proxy tools/list without SQLite and caps scope preview at 6', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-glossary-manifest-note-'));
+    const prevDisable = process.env.CODEGRAPH_DISABLE_GLOSSARY;
+    delete process.env.CODEGRAPH_DISABLE_GLOSSARY;
+    try {
+      const getExploreQueryDesc = (list: ReturnType<typeof getStaticTools>) =>
+        ((list.find(t => t.name === 'explore')?.inputSchema.properties.query as { description?: string } | undefined)?.description ?? '');
+
+      // 1. Missing manifest -> clean static description (no glossary/Chinese steering)
+      expect(readGlossaryNoteFromManifest(tmpDir)).toBe('');
+      expect(getExploreQueryDesc(getStaticToolsForRoot(tmpDir))).not.toContain('Active repo glossary');
+      expect(getExploreQueryDesc(getStaticToolsForRoot(tmpDir))).not.toContain('Chinese');
+
+      // 2. Helper caps scope preview at 6 non-_global scopes and adds ellipsis when > 6
+      const note = formatGlossaryQueryNote(1000, 9, [
+        '_global', 'hert/a', 'hert/b', 'hert/c', 'hert/d', 'hert/e', 'hert/f', 'hert/g', 'hert/h',
+      ]);
+      expect(note).toContain('1000 terms across 9 scopes: hert/a, hert/b, hert/c, hert/d, hert/e, hert/f, ...');
+      expect(note).not.toContain('hert/g');
+      expect(note).not.toContain('_global');
+      expect(note).toContain('pass Chinese business terms directly (alone or mixed with known exact symbols/file paths) instead of guessing unverified English snake_case identifiers.');
+      expect(formatGlossaryQueryNote(0, 3, ['src/a'])).toBe('');
+
+      // 3. Corrupt or zero-term manifest degrades silently to ''
+      const glossDir = path.join(tmpDir, '.codegraph-wx', 'glossaries');
+      fs.mkdirSync(glossDir, { recursive: true });
+      const manifestPath = path.join(glossDir, 'manifest.json');
+      fs.writeFileSync(manifestPath, '{not valid json', 'utf8');
+      expect(readGlossaryNoteFromManifest(tmpDir)).toBe('');
+      fs.writeFileSync(manifestPath, JSON.stringify({ totalTerms: 0, totalScopes: 1, files: [{ scope: 'src/upf' }] }), 'utf8');
+      expect(readGlossaryNoteFromManifest(tmpDir)).toBe('');
+
+      // 4. Valid manifest (with NO codegraph.db) attaches the glossary note without mutating getStaticTools()
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify({
+          version: 1,
+          totalTerms: 420,
+          totalScopes: 8,
+          files: [
+            { scope: '_global' },
+            { scope: 'hert_crsp/log' },
+            { scope: 'hert_crsp/mm' },
+            { scope: 'hert_crsp/mdw' },
+            { scope: 'hert_crsp/mtn' },
+            { scope: 'hert_crsp/cfg' },
+            { scope: 'hert_crsp/alm' },
+            { scope: 'hert_crsp/drv' },
+          ],
+        }),
+        'utf8',
+      );
+      const proxyTools = getStaticToolsForRoot(tmpDir);
+      const proxyDesc = getExploreQueryDesc(proxyTools);
+      expect(proxyDesc).toContain('Active repo glossary: 420 terms across 8 scopes: hert_crsp/log, hert_crsp/mm, hert_crsp/mdw, hert_crsp/mtn, hert_crsp/cfg, hert_crsp/alm, ...');
+      expect(proxyDesc).not.toContain('hert_crsp/drv');
+      expect(proxyDesc).toContain('alone or mixed with known exact symbols/file paths');
+      // Base static tools remain untouched
+      expect(getExploreQueryDesc(getStaticTools())).not.toContain('Active repo glossary');
+
+      // 5. CODEGRAPH_DISABLE_GLOSSARY=1 suppresses the hint
+      process.env.CODEGRAPH_DISABLE_GLOSSARY = '1';
+      expect(getExploreQueryDesc(getStaticToolsForRoot(tmpDir))).not.toContain('Active repo glossary');
+
+      // 6. AGENTS.md instructions template allows direct Chinese terms or mixed queries without waiting to guess symbols
+      expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('识别出关键符号或文件后');
+      expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('直接传中文业务名词');
+      expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('用空格混传');
+      expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('不要凭空猜英文标识符');
+    } finally {
+      if (prevDisable !== undefined) process.env.CODEGRAPH_DISABLE_GLOSSARY = prevDisable;
+      else delete process.env.CODEGRAPH_DISABLE_GLOSSARY;
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

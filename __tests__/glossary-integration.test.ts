@@ -515,6 +515,29 @@ int smf_sm_release_session(smf_sm_ctx_t *ctx) {
     const exploreWithGloss = listedWithGlossary.find(t => t.name === 'explore');
     const qDescWith = (exploreWithGloss?.inputSchema.properties.query as { description: string } | undefined)?.description ?? '';
     expect(qDescWith).toContain('Active repo glossary');
+    expect(qDescWith).toContain('alone or mixed with known exact symbols/file paths');
+
+    // Local-handshake proxy `tools/list` matches the same manifest-backed glossary note without opening SQLite
+    const proxyScript = `
+      const { runLocalHandshakeProxy } = require(${JSON.stringify(path.resolve(__dirname, '../dist/mcp/proxy.js'))});
+      runLocalHandshakeProxy({
+        root: ${JSON.stringify(repoRoot)},
+        getDaemonSocket: () => new Promise(() => {}),
+        makeEngine: () => { throw new Error('must not instantiate engine for tools/list'); },
+      });
+    `;
+    const { spawnSync } = require('node:child_process') as typeof import('node:child_process');
+    const proxyRun = spawnSync(process.execPath, ['-e', proxyScript], {
+      input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) + '\n',
+      encoding: 'utf8',
+      timeout: 5000,
+    });
+    expect(proxyRun.status).toBe(0);
+    const proxyReply = JSON.parse(proxyRun.stdout.trim().split(/\r?\n/)[0]!) as {
+      result?: { tools?: Array<{ name: string; inputSchema?: { properties?: { query?: { description?: string } } } }> };
+    };
+    const proxyExploreDesc = proxyReply.result?.tools?.find(t => t.name === 'explore')?.inputSchema?.properties?.query?.description ?? '';
+    expect(proxyExploreDesc).toBe(qDescWith);
     const prevDisable = process.env.CODEGRAPH_DISABLE_GLOSSARY;
     process.env.CODEGRAPH_DISABLE_GLOSSARY = '1';
     try {

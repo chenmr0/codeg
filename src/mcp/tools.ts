@@ -1001,6 +1001,101 @@ export function getStaticTools(): ToolDefinition[] {
   return tools.filter(tool => listed.has(tool.name));
 }
 
+const MAX_GLOSSARY_MANIFEST_BYTES = 512 * 1024;
+const MAX_GLOSSARY_SCOPE_PREVIEW = 6;
+
+/**
+ * Format the compact (~45-token) glossary hint appended to `explore.query.description`
+ * when a repository has an active glossary. Contains only counts and up to 6 scope
+ * names — never individual terms — so prompt size stays constant regardless of size.
+ */
+export function formatGlossaryQueryNote(
+  totalTerms: number,
+  totalScopes: number,
+  scopeIds: string[],
+): string {
+  if (!Number.isFinite(totalTerms) || totalTerms <= 0 || !Number.isFinite(totalScopes) || totalScopes <= 0) {
+    return '';
+  }
+  const nonGlobal = scopeIds.filter(s => Boolean(s) && s !== '_global');
+  const preview = nonGlobal.slice(0, MAX_GLOSSARY_SCOPE_PREVIEW);
+  const ellipsis = nonGlobal.length > MAX_GLOSSARY_SCOPE_PREVIEW ? ', ...' : '';
+  const scopePreview = preview.length > 0 ? `: ${preview.join(', ')}${ellipsis}` : '';
+  return ` [Active repo glossary: ${totalTerms} terms across ${totalScopes} scopes${scopePreview} — pass Chinese business terms directly (alone or mixed with known exact symbols/file paths) instead of guessing unverified English snake_case identifiers.]`;
+}
+
+/**
+ * Fast, read-only glossary note reader for `tools/list` (<1ms, no SQLite, no YAML parse).
+ * Reads only `<dataDir>/glossaries/manifest.json` and returns `''` when disabled, missing,
+ * empty, or malformed.
+ */
+export function readGlossaryNoteFromManifest(projectRoot: string, dataDir?: string): string {
+  if (process.env.CODEGRAPH_DISABLE_GLOSSARY === '1') return '';
+  try {
+    const resolvedDataDir = dataDir ?? getCodeGraphDir(projectRoot);
+    const manifestPath = joinPath(resolvedDataDir, 'glossaries', 'manifest.json');
+    const stat = lstatSync(manifestPath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size === 0 || stat.size > MAX_GLOSSARY_MANIFEST_BYTES) {
+      return '';
+    }
+    const raw = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      totalTerms?: unknown;
+      totalScopes?: unknown;
+      files?: unknown;
+    };
+    const totalTerms = typeof raw.totalTerms === 'number' ? raw.totalTerms : 0;
+    const files = Array.isArray(raw.files) ? raw.files : [];
+    const scopeIds = files
+      .map(entry => (entry && typeof entry === 'object' && typeof (entry as { scope?: unknown }).scope === 'string'
+        ? (entry as { scope: string }).scope
+        : ''))
+      .filter(Boolean);
+    const totalScopes = typeof raw.totalScopes === 'number' && raw.totalScopes > 0
+      ? raw.totalScopes
+      : scopeIds.length;
+    return formatGlossaryQueryNote(totalTerms, totalScopes, scopeIds);
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Return a shallow copy of `toolList` with `glossaryNote` appended to
+ * `explore.inputSchema.properties.query.description` (no-op when note is empty).
+ */
+export function attachGlossaryNoteToTools(toolList: ToolDefinition[], glossaryNote: string): ToolDefinition[] {
+  if (!glossaryNote) return toolList;
+  return toolList.map(tool => {
+    if (tool.name !== 'explore') return tool;
+    const queryProp = tool.inputSchema.properties.query as { type: string; description: string } | undefined;
+    if (!queryProp) return tool;
+    return {
+      ...tool,
+      inputSchema: {
+        ...tool.inputSchema,
+        properties: {
+          ...tool.inputSchema.properties,
+          query: {
+            ...queryProp,
+            description: `${queryProp.description}${glossaryNote}`,
+          },
+        },
+      },
+    };
+  });
+}
+
+/**
+ * Lightweight `tools/list` builder for the local-handshake proxy.
+ * Preserves instant cold start by reading only `<dataDir>/glossaries/manifest.json`
+ * (no SQLite open, no YAML parsing) while exposing the same glossary hint as `ToolHandler.getTools()`.
+ */
+export function getStaticToolsForRoot(projectRoot?: string): ToolDefinition[] {
+  const visible = getStaticTools();
+  if (!projectRoot) return visible;
+  return attachGlossaryNoteToTools(visible, readGlossaryNoteFromManifest(projectRoot));
+}
+
 /**
  * Tool handler that executes tools against a CodeGraph instance
  *
@@ -1194,47 +1289,37 @@ export class ToolHandler {
 
       let glossaryNote = '';
       if (process.env.CODEGRAPH_DISABLE_GLOSSARY !== '1') {
-        try {
-          const { loadRepoGlossary } = require('../glossary') as typeof import('../glossary');
-          const glossary = loadRepoGlossary(this.cg.getDataDirectory(), this.cg.getProjectRoot());
-          if (glossary && glossary.documents.length > 0) {
-            const totalTerms = glossary.documents.reduce((sum, d) => sum + d.terms.length, 0);
-            if (totalTerms > 0) {
-              const subScopes = glossary.documents
-                .map(d => d.scope)
-                .filter(s => s !== '_global')
-                .slice(0, 6);
-              const scopePreview = subScopes.length > 0 ? `: ${subScopes.join(', ')}` : '';
-              glossaryNote = ` [Active repo glossary: ${totalTerms} terms across ${glossary.documents.length} scopes${scopePreview} — pass Chinese business terms directly instead of guessing English snake_case identifiers.]`;
+        const dataDir = this.cg.getDataDirectory();
+        const projectRoot = this.cg.getProjectRoot();
+        glossaryNote = readGlossaryNoteFromManifest(projectRoot, dataDir);
+        if (!glossaryNote) {
+          try {
+            const { loadRepoGlossary } = require('../glossary') as typeof import('../glossary');
+            const glossary = loadRepoGlossary(dataDir, projectRoot);
+            if (glossary && glossary.documents.length > 0) {
+              const totalTerms = glossary.documents.reduce((sum, d) => sum + d.terms.length, 0);
+              glossaryNote = formatGlossaryQueryNote(
+                totalTerms,
+                glossary.documents.length,
+                glossary.documents.map(d => d.scope),
+              );
             }
+          } catch {
+            // Optional glossary check must never fail tools/list.
           }
-        } catch {
-          // Optional glossary check must never fail tools/list.
         }
       }
 
-      return visible.map(tool => {
+      const withBudget = visible.map(tool => {
         if (tool.name === 'explore') {
-          const queryProp = tool.inputSchema.properties.query as { type: string; description: string } | undefined;
           return {
             ...tool,
             description: `${tool.description} Exploration guidance — advisory only, NOT a quota: ~${budget} focused calls usually cover this project (${fileCount.toLocaleString()} files indexed), and extra calls are never rejected or rate-limited.`,
-            inputSchema: glossaryNote && queryProp
-              ? {
-                  ...tool.inputSchema,
-                  properties: {
-                    ...tool.inputSchema.properties,
-                    query: {
-                      ...queryProp,
-                      description: `${queryProp.description}${glossaryNote}`,
-                    },
-                  },
-                }
-              : tool.inputSchema,
           };
         }
         return tool;
       });
+      return attachGlossaryNoteToTools(withBudget, glossaryNote);
     } catch {
       return visible;
     }
