@@ -32,6 +32,7 @@ import { GLOSSARIES_SUBDIR } from './generator';
 import type {
   GlossaryMatch,
   GlossaryQueryExpansion,
+  GlossaryRelevance,
   GlossaryScopeHint,
   GlossarySeedCandidate,
   GlossaryTermEntry,
@@ -42,6 +43,17 @@ import { parseGlossaryYaml } from './yaml-format';
 const MAX_GLOSSARY_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_GLOSSARY_FILES = 512;
 const MAX_CACHE_PROJECTS = 16;
+
+function getRelevanceMultiplier(relevance: GlossaryRelevance | undefined, isReviewed: boolean): number {
+  if (relevance === undefined) return 1.0;
+  switch (relevance) {
+    case 5: return 1.35;
+    case 4: return 1.15;
+    case 3: return 0.95;
+    case 2: return 0.3;
+    case 1: return isReviewed ? 0.3 : 0;
+  }
+}
 
 const HAS_CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
 
@@ -583,6 +595,8 @@ export function loadRepoGlossary(
 
         // Register term aliases (Layer 1) and filtered definition features (Layer 3)
         for (const term of doc.terms) {
+          // Skip unreviewed noise entries (`relevance: 1`) if present in hand-edited/legacy YAML
+          if (term.relevance === 1 && !term.reviewed && !term.locked) continue;
           allStems.add(term.stem);
           const candidateAliases = new Set<string>([
             term.stem,
@@ -1443,8 +1457,12 @@ export function matchQueryAgainstGlossary(
         ? 1.1
         : 0.75;
 
+    const isReviewed = Boolean(hit.term.reviewed || hit.term.locked);
+    const relMult = getRelevanceMultiplier(hit.term.relevance, isReviewed);
+    if (relMult <= 0) continue;
+
     const confMult =
-      hit.term.reviewed || hit.term.locked
+      isReviewed
         ? 1.05
         : hit.term.confidence === 'low'
           ? 0.35
@@ -1458,7 +1476,7 @@ export function matchQueryAgainstGlossary(
     // (e.g. `pdr` resolves to `lib/pfcp` when `bar`+`far` also hit `lib/pfcp`, instead of `src/smf`).
     const scopeRankTieBreak = inRouted ? Math.min(0.4, (scopeScores.get(docScope) ?? 0) * 0.025) : 0;
 
-    const score = hit.strength * scopeMult * verMult * confMult * catMult * srcMult + scopeRankTieBreak;
+    const score = hit.strength * scopeMult * verMult * relMult * confMult * catMult * srcMult + scopeRankTieBreak;
     const existing = bestByStem.get(hit.term.stem);
     if (!existing || score > existing.matchStrength) {
       bestByStem.set(hit.term.stem, {
@@ -1471,6 +1489,7 @@ export function matchQueryAgainstGlossary(
         category: hit.term.category,
         verification: hit.term.verification,
         ...(hit.term.confidence ? { confidence: hit.term.confidence } : {}),
+        ...(hit.term.relevance !== undefined ? { relevance: hit.term.relevance } : {}),
         matchStrength: Number(score.toFixed(3)),
         matchSource: hit.source,
       });
@@ -2043,8 +2062,11 @@ export function expandQueryWithGlossary(
     const baseW = m.category === 'domain'
       ? (m.matchSource === 'fuzzy_definition' ? 2.4 : m.matchSource === 'fuzzy_alias' ? 3.5 : 4.2)
       : 2.2;
-    addStemWeight(m.stem, baseW);
-    if (m.category === 'domain' && m.matchSource !== 'fuzzy_definition') {
+    // Unreviewed `relevance: 1` entries were already dropped above; reviewed `relevance: 1` floors at 0.3x.
+    const relMult = getRelevanceMultiplier(m.relevance, true);
+    const confMult = m.confidence === 'low' ? 0.35 : m.confidence === 'medium' ? 0.85 : 1.0;
+    addStemWeight(m.stem, baseW * relMult * confMult);
+    if (m.category === 'domain' && m.matchSource !== 'fuzzy_definition' && (m.relevance ?? 3) >= 3) {
       exclusiveDomainStems.add(m.stem);
     }
   }

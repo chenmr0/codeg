@@ -508,6 +508,10 @@ interface ParsedDesignDoc {
   relPath: string;
   summary: string;
   lines: ParsedDesignDocLine[];
+  /** Lowercase ASCII tokens appearing anywhere in indexed doc lines (for O(1) pre-cutoff boost) */
+  tokenSet: Set<string>;
+  /** Lowercase ASCII tokens appearing in headings, glossary sections, tables, or definition lines */
+  glossaryTokenSet: Set<string>;
 }
 
 const DESIGN_OVERVIEW_SECTION_RE =
@@ -609,6 +613,19 @@ class DesignDocReader {
       const overviewChunks: string[] = [];
       const fallbackLeadChunks: string[] = [];
       const parsedLines: ParsedDesignDocLine[] = [];
+      const tokenSet = new Set<string>();
+      const glossaryTokenSet = new Set<string>();
+      const indexLineTokens = (text: string, isHighSignal: boolean) => {
+        const matches = text.match(/[A-Za-z][A-Za-z0-9]{1,24}|[2-6][gG][A-Za-z0-9]{0,6}/g);
+        if (!matches) return;
+        for (const tok of matches) {
+          const lower = tok.toLowerCase();
+          // Guard 2-char stems against generic lowercase prose (e.g. `to`, `in`, `go`)
+          if (lower.length === 2 && tok !== tok.toUpperCase() && !isHighSignal) continue;
+          tokenSet.add(lower);
+          if (isHighSignal) glossaryTokenSet.add(lower);
+        }
+      };
 
       for (const rawLine of rawLines) {
         const trimmed = rawLine.trim();
@@ -634,6 +651,7 @@ class DesignDocReader {
             isTableOrDef: false,
             hasCjk: HAS_CJK_RE.test(heading),
           });
+          indexLineTokens(heading, true);
           continue;
         }
 
@@ -655,13 +673,15 @@ class DesignDocReader {
 
         // Index prose, tables, lists, and commented code lines for per-stem lookup
         if (!inFence || hasCjk || isTableRow || isKeyValueDef) {
+          const isTableOrDef = isTableRow || isKeyValueDef;
           parsedLines.push({
             text: cleaned,
             sectionTitle: currentSection,
             inGlossarySection,
-            isTableOrDef: isTableRow || isKeyValueDef,
+            isTableOrDef,
             hasCjk,
           });
+          indexLineTokens(cleaned, isTableOrDef || inGlossarySection);
         }
       }
 
@@ -677,13 +697,38 @@ class DesignDocReader {
       }
 
       const summary = summaryParts.join('\n').slice(0, 1000).trim();
-      const parsed: ParsedDesignDoc = { relPath, summary, lines: parsedLines };
+      const parsed: ParsedDesignDoc = { relPath, summary, lines: parsedLines, tokenSet, glossaryTokenSet };
       this.docCache.set(relPath, parsed);
       return parsed;
     } catch {
       this.docCache.set(relPath, null);
       return null;
     }
+  }
+
+  /**
+   * O(1) pre-cutoff boost rewarding stems documented in the module's own `DESIGN.md`
+   * (especially headings, glossary sections, and tables) so genuine business terms
+   * like `dpm` beat generic code boilerplate like `def`/`glob` under `--max-total-stems`.
+   */
+  getStemDocBoost(scopeId: string, stem: string): number {
+    if (!stem || stem.length < 2) return 1.0;
+    const docPaths = this.getCandidateDocPaths(scopeId);
+    if (docPaths.length === 0) return 1.0;
+    const lower = stem.toLowerCase();
+    let best = 1.0;
+    for (let i = 0; i < docPaths.length; i++) {
+      const doc = this.loadDoc(docPaths[i]!);
+      if (!doc) continue;
+      if (i === 0) {
+        if (doc.glossaryTokenSet.has(lower)) return 1.6;
+        if (doc.tokenSet.has(lower)) best = Math.max(best, 1.3);
+      } else {
+        if (doc.glossaryTokenSet.has(lower)) best = Math.max(best, 1.25);
+        else if (doc.tokenSet.has(lower)) best = Math.max(best, 1.1);
+      }
+    }
+    return best;
   }
 
   getScopeDesignInfo(scopeId: string): { path: string; summary: string } | null {
@@ -1665,12 +1710,14 @@ export function extractGlossaryCandidates(
           continue;
         }
 
+        const docStemBoost = designDocReader.getStemDocBoost(scopeId, stem);
         const priorityScore =
           Math.log2(bucket.symbolCount + 1) *
           Math.log2(bucket.files.size + 1) *
           idf *
           scopeDominance *
-          acronymBonus;
+          acronymBonus *
+          docStemBoost;
 
         scored.push({
           scopeId,

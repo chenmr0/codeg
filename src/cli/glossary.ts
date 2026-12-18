@@ -196,6 +196,9 @@ export async function runGlossaryGenerate(
     console.log(`  Reviewed locked:    ${result.stats.preservedReviewedCount} human-reviewed term(s) preserved`);
   }
   console.log(`  Needs review:       ${result.stats.needsReviewCount}${result.stats.lowConfidenceCount > 0 ? ` (${result.stats.lowConfidenceCount} low-confidence)` : ''}`);
+  if (result.stats.droppedNoiseCount > 0) {
+    console.log(`  Noise dropped:      ${result.stats.droppedNoiseCount} stem(s) with relevance=1 omitted from YAML (cached)`);
+  }
   if (result.stats.failedBatches > 0) {
     console.log(`  Warning:            ${result.stats.failedBatches} batch(es) timed out or failed; partial results saved — re-run to resume from cache.`);
   }
@@ -405,7 +408,8 @@ export function runGlossaryLookup(
     console.log('\nMatched Glossary Terms:');
     for (const m of expansion.matches) {
       const src = m.matchSource && m.matchSource !== 'exact_alias' ? `, ${m.matchSource}` : '';
-      console.log(`  - "${m.queryTerm}" -> ${m.stem} (${m.english}${m.zh ? ` / ${m.zh}` : ''}) [${m.scope}, ${m.verification}${src}]`);
+      const rel = m.relevance !== undefined ? `, rel=${m.relevance}` : '';
+      console.log(`  - "${m.queryTerm}" -> ${m.stem} (${m.english}${m.zh ? ` / ${m.zh}` : ''}) [${m.scope}, ${m.verification}${rel}${src}]`);
     }
   }
 
@@ -478,9 +482,10 @@ export function runGlossaryExportReview(
 
   let exportedTerms = 0;
   for (const doc of docs) {
+    const reviewRank = (t: typeof doc.terms[number]) => (t.relevance ?? 3) * Math.log2((t.frequency ?? 0) + 2);
     const candidates = doc.terms
       .filter(t => !options.onlyUnreviewed || (!t.reviewed && !t.locked))
-      .sort((a, b) => (b.frequency ?? 0) - (a.frequency ?? 0) || a.stem.localeCompare(b.stem))
+      .sort((a, b) => reviewRank(b) - reviewRank(a) || (b.frequency ?? 0) - (a.frequency ?? 0) || a.stem.localeCompare(b.stem))
       .slice(0, topN);
 
     if (candidates.length === 0) continue;
@@ -489,8 +494,8 @@ export function runGlossaryExportReview(
     if (doc.filePath) lines.push(`File: \`${doc.filePath}\``);
     if (doc.domainVisionStatement) lines.push(`> ${doc.domainVisionStatement}`);
     lines.push('');
-    lines.push('| Reviewed | Stem | English | 中文 | Aliases | Freq | Confidence | Evidence | Status |');
-    lines.push('| :---: | :--- | :--- | :--- | :--- | ---: | :--- | :--- | :--- |');
+    lines.push('| Reviewed | Stem | English | 中文 | Aliases | Freq | Rel | Confidence | Evidence | Status |');
+    lines.push('| :---: | :--- | :--- | :--- | :--- | ---: | :---: | :--- | :--- | :--- |');
 
     for (const term of candidates) {
       exportedTerms++;
@@ -499,6 +504,7 @@ export function runGlossaryExportReview(
         .filter(a => a.toLowerCase() !== term.stem && a !== term.english && a !== term.zh)
         .slice(0, 5)
         .join(', ');
+      const rel = term.relevance !== undefined ? `${term.relevance}/5` : '-';
       const conf = term.confidence ?? 'high';
       const evidence = term.evidence ?? '';
       const status = term.locked
@@ -507,7 +513,7 @@ export function runGlossaryExportReview(
           ? `${term.verification} (reviewed)`
           : term.verification;
       lines.push(
-        `| ${mark} | \`${escapeMdCell(term.stem)}\` | ${escapeMdCell(term.english)} | ${escapeMdCell(term.zh)} | ${escapeMdCell(displayAliases)} | ${term.frequency ?? 0} | ${escapeMdCell(conf)} | ${escapeMdCell(evidence)} | ${escapeMdCell(status)} |`,
+        `| ${mark} | \`${escapeMdCell(term.stem)}\` | ${escapeMdCell(term.english)} | ${escapeMdCell(term.zh)} | ${escapeMdCell(displayAliases)} | ${term.frequency ?? 0} | ${rel} | ${escapeMdCell(conf)} | ${escapeMdCell(evidence)} | ${escapeMdCell(status)} |`,
       );
     }
     lines.push('');

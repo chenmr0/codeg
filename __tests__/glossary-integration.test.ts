@@ -811,4 +811,115 @@ process.stdout.write(JSON.stringify({ scopeSummary: '测试模块', scopeAliases
     cg.close();
     await cg.whenIdle();
   }, 30_000);
+
+  it('boosts DESIGN.md stems before maxTotalStems cutoff, drops relevance=1 from YAML (cached), keeps relevance=2, and ranks export-review by relevance', async () => {
+    const repoRoot = makeTempRepo();
+    writeFiles(repoRoot, {
+      'hert_crsp/dpm/DESIGN.md': `# 数据面管理模块 (DPM)
+## 缩略语表
+| 缩写 | 英文全称 | 中文 |
+| --- | --- | --- |
+| DPM | Data Plane Manager | 数据面管理 |
+`,
+      'hert_crsp/dpm/dpm_core.c': `
+int dpm_open(void) { return 1; }
+int dpm_read(void) { return 2; }
+int dpm_free(void) { return 3; }
+int brm_open(void) { return 1; }
+int brm_read(void) { return 2; }
+int brm_free(void) { return 3; }
+int lmt_open(void) { return 1; }
+int lmt_read(void) { return 2; }
+int lmt_free(void) { return 3; }
+`,
+    });
+
+    const cg = await CodeGraph.init(repoRoot, { silent: true });
+    await cg.indexAll();
+    const db = cg.getExploreQueryConnection();
+    const dataDir = cg.getDataDirectory();
+
+    // 1. Pre-cutoff DESIGN.md boost: `dpm` (in DESIGN.md table) beats equal-frequency `brm` and `lmt`
+    const extracted = extractGlossaryCandidates(db, {
+      projectRoot: repoRoot,
+      scopes: ['hert_crsp/dpm'],
+      minFreq: 3,
+    });
+    const dpmScope = extracted.scopes.find(s => s.id === 'hert_crsp/dpm')!;
+    const dpmCand = dpmScope.candidates.find(c => c.stem === 'dpm')!;
+    const brmCand = dpmScope.candidates.find(c => c.stem === 'brm')!;
+    expect(dpmCand.priorityScore).toBeGreaterThan(brmCand.priorityScore * 1.4);
+
+    // Prompt requests `relevance` 1..5
+    const prompt = buildBatchPrompt(extracted.repoName, dpmScope, [dpmCand], false, false);
+    expect(prompt).toContain('"relevance":');
+    expect(prompt).toContain('Separate accuracy');
+
+    // Tight maxTotalStems=1 keeps `dpm` over equal-frequency undocumented stems
+    const capped = extractGlossaryCandidates(db, {
+      projectRoot: repoRoot,
+      scopes: ['hert_crsp/dpm'],
+      minFreq: 3,
+      maxTotalStems: 1,
+    });
+    expect(capped.scopes[0]!.candidates.map(c => c.stem)).toEqual(['dpm']);
+
+    // 2. Generate with mock LLM returning relevance=5 (dpm), relevance=2 (brm), relevance=1 (lmt)
+    const mockScriptPath = path.join(repoRoot, '.mock-rel-llm.cjs');
+    fs.writeFileSync(
+      mockScriptPath,
+      `process.stdout.write(JSON.stringify({
+        scopeSummary: '数据面管理',
+        scopeAliases: ['dpm', '数据面管理'],
+        items: [
+          { stem: 'dpm', english: 'Data Plane Manager', zh: '数据面管理', aliases: ['数据面'], confidence: 'high', relevance: 5, evidence: 'DESIGN.md术语表' },
+          { stem: 'brm', english: 'Buffer Resource Module', zh: '缓冲资源模块', aliases: ['缓冲模块'], confidence: 'high', relevance: 2, evidence: '通用工程词' },
+          { stem: 'lmt', english: 'Limit Marker Tag', zh: '临时标记', aliases: [], confidence: 'high', relevance: 1, evidence: '无检索价值噪音' }
+        ]
+      }));`,
+      'utf8',
+    );
+
+    const first = await generateRepoGlossary(db, {
+      projectRoot: repoRoot,
+      dataDir,
+      providerConfig: { provider: 'cmd', llmCmd: `"${process.execPath}" "${mockScriptPath}"` },
+      scopes: ['hert_crsp/dpm'],
+      minFreq: 3,
+      retryFailedVerification: false,
+    });
+    expect(first.stats.droppedNoiseCount).toBe(1);
+    const yamlPath = path.join(dataDir, 'glossaries', 'hert_crsp-dpm.glossary.yml');
+    const yamlText = fs.readFileSync(yamlPath, 'utf8');
+    expect(yamlText).toContain('stem: dpm');
+    expect(yamlText).toContain('relevance: 5');
+    expect(yamlText).toContain('stem: brm');
+    expect(yamlText).toContain('relevance: 2');
+    // relevance=1 is omitted from emitted YAML
+    expect(yamlText).not.toContain('stem: lmt');
+
+    // 3. Re-running hits cache for ALL 3 stems (including dropped relevance=1!) -> 0 LLM calls
+    const second = await generateRepoGlossary(db, {
+      projectRoot: repoRoot,
+      dataDir,
+      providerConfig: { provider: 'cmd', llmCmd: `"${process.execPath}" -e "process.exit(99)"` },
+      scopes: ['hert_crsp/dpm'],
+      minFreq: 3,
+    });
+    expect(second.stats.batchesCalled).toBe(0);
+    expect(second.stats.cacheHits).toBe(3);
+    expect(second.stats.droppedNoiseCount).toBe(1);
+
+    // 4. export-review displays `Rel` column and ranks relevance=5 ahead of relevance=2
+    const reviewPath = path.join(dataDir, 'glossaries', 'review-rel.md');
+    runGlossaryExportReview(repoRoot, dataDir, { output: reviewPath });
+    const reviewMd = fs.readFileSync(reviewPath, 'utf8');
+    expect(reviewMd).toContain('| Rel |');
+    expect(reviewMd).toContain('5/5');
+    expect(reviewMd).toContain('2/5');
+    expect(reviewMd.indexOf('`dpm`')).toBeLessThan(reviewMd.indexOf('`brm`'));
+
+    cg.close();
+    await cg.whenIdle();
+  }, 30_000);
 });

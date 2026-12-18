@@ -13,6 +13,7 @@ import {
   LLMTimeoutError,
   loadRepoGlossary,
   matchQueryAgainstGlossary,
+  normalizeRelevance,
   parseGlossaryYaml,
   resolveCliBinary,
   resolveHarnessBinary,
@@ -1089,5 +1090,135 @@ contexts:
       else delete process.env.CODEGRAPH_DISABLE_GLOSSARY;
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('normalizes relevance 1..5, skips unreviewed relevance=1 in matcher, and down-weights relevance=2 to 0.3x vs core relevance=5', () => {
+    expect(normalizeRelevance(5)).toBe(5);
+    expect(normalizeRelevance('2')).toBe(2);
+    expect(normalizeRelevance(4.6)).toBe(5);
+    expect(normalizeRelevance(0)).toBeUndefined();
+    expect(normalizeRelevance(6)).toBeUndefined();
+    expect(normalizeRelevance('abc')).toBeUndefined();
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-glossary-rel-'));
+    try {
+      const dataDir = path.join(tmpDir, '.codegraph-wx');
+      const glossDir = path.join(dataDir, 'glossaries');
+      fs.mkdirSync(glossDir, { recursive: true });
+
+      const doc: ScopedGlossaryDocument = {
+        scope: 'hert_crsp/dpm',
+        name: 'hert_crsp/dpm',
+        domainVisionStatement: '数据面管理模块',
+        paths: ['hert_crsp/dpm/**'],
+        scopeAliases: ['dpm', '数据面管理'],
+        terms: [
+          {
+            stem: 'dpm',
+            name: 'DPM',
+            english: 'Data Plane Manager',
+            zh: '核心调度',
+            definition: '',
+            aliases: ['核心调度'],
+            category: 'domain',
+            verification: 'verified',
+            confidence: 'high',
+            relevance: 5,
+            frequency: 20,
+          },
+          {
+            stem: 'def',
+            name: 'DEF',
+            english: 'Definition',
+            zh: '核心调度',
+            definition: '',
+            aliases: ['核心调度'],
+            category: 'domain',
+            verification: 'verified',
+            confidence: 'high',
+            relevance: 2,
+            frequency: 20,
+          },
+          {
+            stem: 'noiseword',
+            name: 'NOISEWORD',
+            english: 'Noise Word',
+            zh: '核心调度',
+            definition: '',
+            aliases: ['核心调度'],
+            category: 'domain',
+            verification: 'verified',
+            confidence: 'high',
+            relevance: 1,
+            frequency: 20,
+          },
+          {
+            stem: 'keptone',
+            name: 'KEPTONE',
+            english: 'Kept One',
+            zh: '核心调度',
+            definition: '',
+            aliases: ['核心调度'],
+            category: 'domain',
+            verification: 'verified',
+            confidence: 'high',
+            relevance: 1,
+            reviewed: true,
+            frequency: 20,
+          },
+        ],
+      };
+
+      const yamlText = serializeGlossaryYaml(doc, { compact: true });
+      expect(yamlText).toContain('relevance: 5');
+      expect(yamlText).toContain('relevance: 2');
+      fs.writeFileSync(path.join(glossDir, 'hert_crsp-dpm.glossary.yml'), yamlText, 'utf8');
+      clearGlossaryCache();
+      const loaded = loadRepoGlossary(dataDir, tmpDir)!;
+      const fakeDb = {
+        prepare: () => ({ all: () => [], get: () => undefined }),
+      } as unknown as import('../src/db/sqlite-adapter').SqliteDatabase;
+
+      const exp = expandQueryWithGlossary(loaded, fakeDb, '数据面管理 核心调度', {
+        onlyWhenCjkOrTranslated: false,
+      })!;
+      const dpm = exp.matches.find(m => m.stem === 'dpm');
+      const def = exp.matches.find(m => m.stem === 'def');
+      const noise = exp.matches.find(m => m.stem === 'noiseword');
+      const kept = exp.matches.find(m => m.stem === 'keptone');
+
+      expect(dpm?.relevance).toBe(5);
+      expect(def?.relevance).toBe(2);
+      // Unreviewed relevance=1 is completely excluded from online matches
+      expect(noise).toBeUndefined();
+      // Reviewed relevance=1 stays matchable (floored at 0.3x)
+      expect(kept).toBeDefined();
+      // relevance=5 (1.35x) vs relevance=2 (0.3x) is > 3.5x stronger even after tie-break offset
+      expect(dpm!.matchStrength).toBeGreaterThan(def!.matchStrength * 3.5);
+    } finally {
+      clearGlossaryCache();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('drops ultra-generic stems and embedded C primitive aliases via expanded low-value lists while preserving domain stems', () => {
+    for (const s of ['get', 'set', 'add', 'del', 'id', 'tmp', 'len', 'idx', 'ptr', 'ret', 'ok', 'fail']) {
+      expect(classifyStem(s, { uppercaseRatio: 0.9, specificity: 0.9 })).toBe('standard');
+    }
+    for (const s of ['uint', 'uchar', 'ulong', 'ushort', 'dword', 'rsvd', 'resv', 'dummy']) {
+      expect(isNoiseToken(s)).toBe(true);
+    }
+    for (const s of ['def', 'glob', 'iter', 'dup', 'avail', 'ctr', 'trie', 'rbtree']) {
+      expect(classifyStem(s, { uppercaseRatio: 0.5, specificity: 0.8 })).toBe('engineering');
+    }
+    for (const s of ['area', 'step', 'kind', 'word', 'byte', 'pair']) {
+      expect(classifyStem(s, { uppercaseRatio: 0.8, specificity: 0.9 })).toBe('standard');
+    }
+    // Genuine telecom/domain acronyms must still stay `domain`
+    for (const s of ['dpm', 'urr', 'pfcp', 'rrm', 'cpr']) {
+      expect(classifyStem(s, { uppercaseRatio: 0.5, specificity: 0.8 })).toBe('domain');
+    }
+    expect(classifyStem('ran', { uppercaseRatio: 0.8, specificity: 0.8 })).toBe('domain');
+    expect(classifyStem('far', { uppercaseRatio: 0.8, specificity: 0.8 })).toBe('domain');
   });
 });

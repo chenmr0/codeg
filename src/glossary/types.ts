@@ -9,6 +9,16 @@ export type VerificationStatus = 'verified' | 'conventional' | 'needs_review' | 
 
 export type GlossaryConfidence = 'high' | 'medium' | 'low';
 
+/**
+ * Business/domain retrieval relevance on a 1–5 integer scale:
+ *   5 = core domain entity / protocol / module (e.g. `dpm`, `urr`, `rrm`)
+ *   4 = common business / domain term
+ *   3 = weak domain / module-specific helper
+ *   2 = generic engineering / data-structure / abbrev (e.g. `def`, `glob`, `iter`) — kept at 0.3x weight
+ *   1 = noise / non-domain stopword — dropped from emitted YAML (cached only)
+ */
+export type GlossaryRelevance = 1 | 2 | 3 | 4 | 5;
+
 export type VerificationMatchKind =
   | 'exact_word'
   | 'prefix_match'
@@ -126,6 +136,7 @@ export interface RawStemExpansion {
   aliases: string[];
   definition?: string;
   confidence?: GlossaryConfidence;
+  relevance?: GlossaryRelevance;
   evidence?: string;
 }
 
@@ -151,6 +162,8 @@ export interface GlossaryTermEntry {
   verificationReason?: string;
   /** LLM grounding confidence (`high` | `medium` | `low`) */
   confidence?: GlossaryConfidence;
+  /** Business/domain relevance score (`1`..`5`; 1 = noise dropped from YAML, 2 = 0.3x down-weighted) */
+  relevance?: GlossaryRelevance;
   /** Short provenance clue explaining how the term was grounded (e.g. DESIGN.md / comment / code) */
   evidence?: string;
   /** Symbol frequency in this scope when generated */
@@ -280,6 +293,7 @@ export interface GlossaryMatch {
   category: 'domain' | 'engineering';
   verification: VerificationStatus;
   confidence?: GlossaryConfidence;
+  relevance?: GlossaryRelevance;
   matchStrength: number;
   matchSource?: GlossaryMatchSource;
 }

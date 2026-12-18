@@ -32,6 +32,7 @@ import type {
   GlossaryConfidence,
   GlossaryGenerationOptions,
   GlossaryManifest,
+  GlossaryRelevance,
   GlossaryTermEntry,
   RawStemExpansion,
   ScopedGlossaryDocument,
@@ -42,6 +43,7 @@ import type {
 import { verifyAbbreviationExpansion } from './verifier';
 import {
   dedupeAliases,
+  normalizeRelevance,
   parseGlossaryYaml,
   scopeToGlossaryFilename,
   serializeGlossaryYaml,
@@ -61,6 +63,7 @@ interface CachedExpansionRecord {
   aliases: string[];
   definition?: string;
   confidence?: GlossaryConfidence;
+  relevance?: GlossaryRelevance;
   evidence?: string;
   verification: VerificationResult;
   updatedAt: string;
@@ -100,6 +103,7 @@ export interface GlossaryGenerationResult {
     conventionalCount: number;
     needsReviewCount: number;
     lowConfidenceCount: number;
+    droppedNoiseCount: number;
     durationMs: number;
   };
 }
@@ -436,6 +440,7 @@ export function buildBatchPrompt(
       ? ['      "definition": "1 concise sentence (Chinese + English key term) explaining its role in this subsystem",']
       : []),
     '      "confidence": "high | medium | low",',
+    '      "relevance": "integer 1-5 business retrieval value (5=core domain entity/protocol/module e.g. dpm/urr/rrm, 4=common domain term, 3=weak domain/module helper, 2=generic engineering/data-structure/abbrev e.g. def/glob/iter/trie, 1=noise/non-domain stopword with zero retrieval value)",',
     '      "evidence": "brief 3-15 word source cue (e.g. DESIGN.md术语表 / struct中文注释 / 枚举字段 / 3GPP常识 / 证据不足)"',
   ].join('\n');
 
@@ -477,7 +482,8 @@ ${itemSchemaLines}
     '3. `english` MUST be the concise canonical English expansion whose letters match the abbreviation in order (supersequence / initialism / prefix rule). Do NOT put `(STEM)` in parentheses inside `english`.',
     '4. Respect subsystem scope isolation: if a stem is polysemous (e.g. `sm` = State Machine vs Session Management, `mm` = Mobility Management vs Memory Management), choose the exact meaning evidenced by THIS scope\'s DESIGN.md and code samples.',
     '5. Honesty / anti-hallucination: If a proprietary internal abbreviation or Chinese pinyin acronym has NO clear support in DESIGN.md, comments, or code context, do NOT invent a confident fake expansion — set `"confidence": "low"` and note `"证据不足"` in `evidence`. For clear pinyin abbreviations supported by Chinese comments/DESIGN.md, provide the exact Chinese term in `zh` and set `"confidence": "medium"`.',
-    '6. Output ONLY valid JSON matching the exact schema below. No markdown explanation outside JSON.',
+    '6. Separate accuracy (`confidence`) from business value (`relevance`): a generic word like `def` ("定义") or `glob` ("全局") may be `confidence: "high"` because its translation is certain, yet `relevance: 2` (or `1` for pure noise like `go`/`tmp`) because it has little or no domain retrieval value. Reserve `4`–`5` strictly for genuine business/domain concepts of this repository (note: `relevance: 1` items are automatically dropped from the YAML).',
+    '7. Output ONLY valid JSON matching the exact schema below. No markdown explanation outside JSON.',
     '',
     `Marked stems to expand (${candidates.length}): ${stemList}`,
     '',
@@ -522,7 +528,7 @@ function buildRetryPrompt(
     '',
     blocks,
     '',
-    `Return ONLY JSON: { "items": [{ "stem": "...", "english": "...", "zh": "...", "aliases": ["..."]${defField}, "confidence": "high|medium|low", "evidence": "..." }] }`,
+    `Return ONLY JSON: { "items": [{ "stem": "...", "english": "...", "zh": "...", "aliases": ["..."]${defField}, "confidence": "high|medium|low", "relevance": 1, "evidence": "..." }] }`,
   ].join('\n');
 }
 
@@ -567,11 +573,12 @@ function parseBatchLLMResponse(
     const zh = typeof e.zh === 'string' ? e.zh.trim() : '';
     const definition = typeof e.definition === 'string' ? e.definition.trim() : '';
     const confidence = normalizeConfidenceValue(e.confidence);
+    const relevance = normalizeRelevance(e.relevance);
     const evidence = typeof e.evidence === 'string' ? e.evidence.trim().slice(0, 120) : undefined;
     const aliases = Array.isArray(e.aliases)
       ? e.aliases.filter((a): a is string => typeof a === 'string' && a.trim().length > 0).map(a => a.trim())
       : [];
-    if (!stem || (!english && !zh)) continue;
+    if (!stem || (!english && !zh && relevance !== 1)) continue;
     items.push({
       stem,
       scope: scopeId,
@@ -580,6 +587,7 @@ function parseBatchLLMResponse(
       aliases,
       ...(definition ? { definition } : {}),
       ...(confidence ? { confidence } : {}),
+      ...(relevance !== undefined ? { relevance } : {}),
       ...(evidence ? { evidence } : {}),
     });
   }
@@ -707,6 +715,7 @@ function toGlossaryTermEntry(
     verification: verification.status,
     verificationReason: verification.reason,
     ...(exp.confidence ? { confidence: exp.confidence } : {}),
+    ...(exp.relevance !== undefined ? { relevance: exp.relevance } : {}),
     ...(exp.evidence ? { evidence: exp.evidence } : {}),
     frequency: cand.symbolFreq,
     ...(options.includeSampleSymbols && sampleNames.length > 0 ? { sampleSymbols: sampleNames } : {}),
@@ -896,6 +905,7 @@ export async function generateRepoGlossary(
         conventionalCount: 0,
         needsReviewCount: 0,
         lowConfidenceCount: 0,
+        droppedNoiseCount: 0,
         durationMs: Date.now() - startedAt,
       },
     };
@@ -993,7 +1003,7 @@ export async function generateRepoGlossary(
       const cand = candByStem.get(item.stem);
       if (!cand) continue;
       const ver = verifyAbbreviationExpansion(cand.stem, item.english);
-      if (!ver.passed && item.confidence !== 'low' && retryFailedVerification && provider) {
+      if (!ver.passed && item.confidence !== 'low' && item.relevance !== 1 && retryFailedVerification && provider) {
         failedForRetry.push({ candidate: cand, previous: item, failureReason: ver.reason });
       } else {
         const rec: CachedExpansionRecord = {
@@ -1006,6 +1016,7 @@ export async function generateRepoGlossary(
           aliases: item.aliases,
           ...(item.definition ? { definition: item.definition } : {}),
           ...(item.confidence ? { confidence: item.confidence } : {}),
+          ...(item.relevance !== undefined ? { relevance: item.relevance } : {}),
           ...(item.evidence ? { evidence: item.evidence } : {}),
           verification: ver,
           updatedAt: new Date().toISOString(),
@@ -1047,6 +1058,7 @@ export async function generateRepoGlossary(
           aliases: finalExp.aliases,
           ...(finalExp.definition ? { definition: finalExp.definition } : {}),
           ...(finalExp.confidence ? { confidence: finalExp.confidence } : {}),
+          ...(finalExp.relevance !== undefined ? { relevance: finalExp.relevance } : {}),
           ...(finalExp.evidence ? { evidence: finalExp.evidence } : {}),
           verification: finalVer,
           updatedAt: new Date().toISOString(),
@@ -1082,6 +1094,7 @@ export async function generateRepoGlossary(
   let conventionalCount = 0;
   let needsReviewCount = 0;
   let lowConfidenceCount = 0;
+  let droppedNoiseCount = 0;
   let reviewedTotalCount = 0;
   const manifestFiles: GlossaryManifest['files'] = [];
   const emittedScopeIds = new Set<string>();
@@ -1143,6 +1156,12 @@ export async function generateRepoGlossary(
             : {}),
         };
       } else if (cached) {
+        if (cached.relevance === 1) {
+          // Drop unreviewed noise stems (`relevance: 1`) from emitted YAML; keep in `.cache/expansions.jsonl`
+          // so future runs hit cache and do not re-query the LLM.
+          droppedNoiseCount++;
+          continue;
+        }
         entry = toGlossaryTermEntry(
           cand,
           {
@@ -1153,6 +1172,7 @@ export async function generateRepoGlossary(
             aliases: cached.aliases,
             definition: cached.definition,
             confidence: cached.confidence,
+            relevance: cached.relevance,
             evidence: cached.evidence,
           },
           cached.verification,
@@ -1188,6 +1208,11 @@ export async function generateRepoGlossary(
       || (scope.id === GLOBAL_SCOPE_ID
         ? `Repository-wide shared domain and engineering terminology for ${snapshot.repoName}.`
         : `Domain terminology scoped to ${scope.id} in ${snapshot.repoName}.`);
+
+    // If all candidates in this scope were dropped as noise (and no reviewed terms exist), skip emitting an empty file
+    if (terms.length === 0 && !existingDoc && scope.candidates.length > 0) {
+      continue;
+    }
 
     const fileName = scopeToGlossaryFilename(scope.id);
     const outPath = path.join(glossaryDir, fileName);
@@ -1303,6 +1328,7 @@ export async function generateRepoGlossary(
       conventionalCount,
       needsReviewCount,
       lowConfidenceCount,
+      droppedNoiseCount,
       durationMs: Date.now() - startedAt,
     },
   };

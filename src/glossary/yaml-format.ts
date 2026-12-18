@@ -18,6 +18,7 @@
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 import type {
   GlossaryConfidence,
+  GlossaryRelevance,
   GlossaryTermEntry,
   ScopedGlossaryDocument,
   VerificationStatus,
@@ -54,6 +55,7 @@ const KNOWN_TERM_KEYS = new Set<string>([
   'verification',
   'verificationReason',
   'confidence',
+  'relevance',
   'evidence',
   'reviewed',
   'locked',
@@ -188,6 +190,9 @@ export function serializeGlossaryYaml(
 
     if (term.confidence && (!compact || term.confidence !== 'high')) {
       entry.confidence = term.confidence;
+    }
+    if (term.relevance !== undefined) {
+      entry.relevance = term.relevance;
     }
     if (
       term.verificationReason &&
@@ -348,6 +353,7 @@ export function parseGlossaryYaml(content: string, filePath?: string): ScopedGlo
       const verification = normalizeVerificationStatus(asString(rawTerm.verification).trim());
       const verificationReason = asString(rawTerm.verificationReason).trim() || undefined;
       const confidence = normalizeConfidence(asString(rawTerm.confidence).trim());
+      const relevance = normalizeRelevance(rawTerm.relevance);
       const evidence = asString(rawTerm.evidence).trim() || undefined;
       const reviewed = asBoolean(rawTerm.reviewed);
       const locked = asBoolean(rawTerm.locked);
@@ -378,6 +384,7 @@ export function parseGlossaryYaml(content: string, filePath?: string): ScopedGlo
         verification,
         ...(verificationReason ? { verificationReason } : {}),
         ...(confidence ? { confidence } : {}),
+        ...(relevance !== undefined ? { relevance } : {}),
         ...(evidence ? { evidence } : {}),
         ...(reviewed ? { reviewed: true } : {}),
         ...(locked ? { locked: true } : {}),
@@ -414,6 +421,18 @@ function normalizeConfidence(raw?: string): GlossaryConfidence | undefined {
   if (lower === 'high' || lower === 'medium' || lower === 'low') {
     return lower;
   }
+  return undefined;
+}
+
+export function normalizeRelevance(raw: unknown): GlossaryRelevance | undefined {
+  const n = typeof raw === 'number'
+    ? raw
+    : typeof raw === 'string' && raw.trim() !== ''
+      ? Number(raw.trim())
+      : NaN;
+  if (!Number.isFinite(n)) return undefined;
+  const rounded = Math.round(n);
+  if (rounded >= 1 && rounded <= 5) return rounded as GlossaryRelevance;
   return undefined;
 }
 

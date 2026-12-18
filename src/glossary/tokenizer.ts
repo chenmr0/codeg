@@ -50,6 +50,30 @@ const CODE_KEYWORDS = new Set<string>([
   'likely', 'unlikely', 'deprecated', 'weak', 'always', 'never',
   // Common include guard / file suffixes & synthetic parser names
   'hpp', 'cpp', 'cxx', 'hxx', 'cc', 'hh', 'inl', 'anonymous',
+  // Common embedded/C/C++ primitive aliases & reserved placeholder tokens
+  'uint', 'uchar', 'ulong', 'ushort', 'sint', 'schar', 'dword', 'boolean',
+  'int128', 'uint128', 'longlong', 'ulonglong', 'float32', 'float64', 'f32', 'f64',
+  'rsvd', 'resv', 'rsv', 'dummy', 'padding', 'pretty', 'lineno', 'builtin',
+]);
+
+/**
+ * Ultra-generic programming verbs/variables/placeholders that carry virtually zero
+ * business or domain retrieval value. Checked in `classifyStem` (returning `'standard'`)
+ * so they are excluded from LLM expansion and do NOT crowd out `_global` slots, while
+ * remaining intact in Stage-1 tokenization for identifier-splitting integrity.
+ */
+export const LOW_VALUE_DROP_STEMS = new Set<string>([
+  'get', 'set', 'add', 'del', 'rm', 'rem', 'ins', 'put',
+  'ok', 'fail', 'tmp', 'temp', 'len', 'idx', 'ptr', 'num', 'cnt', 'val', 'vals',
+  'str', 'strs', 'arg', 'args', 'opt', 'opts', 'param', 'params', 'var', 'vars',
+  'ret', 'rc', 'rv', 'res', 'id', 'ids', 'pos', 'off', 'ofs',
+  'cur', 'curr', 'prev', 'next', 'nxt', 'src', 'dst', 'dest',
+  'fn', 'func', 'funcs', 'cpy', 'copy', 'mv', 'clr', 'chk', 'check', 'vfy', 'verify',
+  'max', 'min', 'avg', 'sum', 'tot', 'obj', 'objs', 'inst', 'ref', 'refs',
+  'in', 'out', 'dn', 'ver', 'rev', 'aux', 'misc',
+  'ctor', 'dtor', 'cmp', 'diff', 'typ', 'cls',
+  'retcode', 'retval', 'errcode', 'errmsg', 'errstr', 'buflen', 'bufsize', 'maxlen', 'minlen',
+  'test', 'tst', 'mock', 'stub', 'ut', 'it', 'bench', 'perf',
 ]);
 
 /**
@@ -88,6 +112,14 @@ export const GENERIC_ENGINEERING_STEMS = new Set<string>([
   'db', 'sql', 'cli', 'srv', 'svr', 'svc', 'api', 'rpc', 'ipc', 'io', 'fs', 'os',
   'sys', 'dev', 'drv', 'hw', 'sw', 'fw', 'lib', 'app', 'pkg', 'bin', 'exe',
   'test', 'tst', 'mock', 'stub', 'ut', 'it', 'bench', 'perf',
+  // Common generic engineering/data-structure abbreviations kept in `_global`
+  'def', 'defs', 'glob', 'iter', 'dup', 'dups', 'avail', 'ctr',
+  'priv', 'prot', 'iface', 'intf', 'sockopt', 'tok', 'toks',
+  'elem', 'elems', 'ent', 'ents', 'rec', 'recs', 'fld', 'flds',
+  'seq', 'seqno', 'grp', 'grps', 'ctrl', 'ctl', 'comm',
+  'rcount', 'refcnt', 'refcount', 'part', 'parts',
+  'rbtree', 'btree', 'trie', 'getopt', 'epoll', 'kqueue', 'uuid',
+  'unreach', 'dstip', 'srcip',
 ]);
 
 /**
@@ -455,6 +487,11 @@ const NEVER_RESCUE_AS_ACRONYM = new Set<string>([
   'even', 'ever', 'here', 'back', 'down', 'away', 'near', 'next', 'last', 'past', 'well', 'very', 'much', 'less',
   'most', 'best', 'good', 'bad', 'big', 'tiny', 'wide', 'deep', 'flat', 'soft', 'hard', 'warm', 'cold', 'live',
   'dead', 'idle', 'busy', 'safe', 'pure', 'rich', 'thin', 'slim', 'bold', 'gray', 'blue', 'cyan', 'gold', 'pink',
+  'area', 'span', 'step', 'kind', 'form', 'term', 'unit', 'zone', 'rule', 'plan', 'view', 'page', 'body',
+  'text', 'note', 'word', 'byte', 'sign', 'mark', 'rank', 'turn', 'hold', 'help', 'hint', 'meta', 'void', 'orig',
+  'onto', 'upon', 'such', 'your', 'they', 'them', 'nine', 'east', 'west', 'bool', 'char', 'enum', 'goto', 'yes',
+  'off', 'part', 'pair', 'dump', 'rest', 'need', 'want', 'know', 'take', 'give', 'tell', 'work', 'play', 'look',
+  'seen', 'able', 'once', 'size',
 ]);
 
 /**
@@ -928,11 +965,16 @@ export function classifyStem(
   options: { uppercaseRatio?: number; specificity?: number } = {},
 ): StemCategory {
   const lower = stem.toLowerCase();
+  if (LOW_VALUE_DROP_STEMS.has(lower)) {
+    return 'standard';
+  }
   if (GENERIC_ENGINEERING_STEMS.has(lower)) {
     return 'engineering';
   }
+  if (NEVER_RESCUE_AS_ACRONYM.has(lower)) {
+    return 'standard';
+  }
   if (STANDARD_ENGLISH_WORDS.has(lower)) {
-    if (NEVER_RESCUE_AS_ACRONYM.has(lower)) return 'standard';
     const upper = options.uppercaseRatio ?? 0;
     const spec = options.specificity ?? 0;
     // Short acronyms that happen to spell an English word (RAN, FAR, BAR, MAR, RAT, MAC, CAP, ...).
