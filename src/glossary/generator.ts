@@ -528,7 +528,7 @@ function buildRetryPrompt(
     '',
     blocks,
     '',
-    `Return ONLY JSON: { "items": [{ "stem": "...", "english": "...", "zh": "...", "aliases": ["..."]${defField}, "confidence": "high|medium|low", "relevance": 1, "evidence": "..." }] }`,
+    `Return ONLY JSON: { "items": [{ "stem": "...", "english": "...", "zh": "...", "aliases": ["..."]${defField}, "confidence": "high|medium|low", "evidence": "..." }] }`,
   ].join('\n');
 }
 
@@ -1046,6 +1046,9 @@ export async function generateRepoGlossary(
       for (const failed of failedForRetry) {
         const corrected = retryItems.get(failed.candidate.stem);
         const finalExp = corrected ?? failed.previous;
+        // Supersequence retry only fixes English spelling — preserve the first-pass `relevance`
+        // scored under the full 1-5 rubric so a retry can never downgrade a core stem to noise.
+        const preservedRelevance = failed.previous.relevance ?? corrected?.relevance;
         const finalVer = verifyAbbreviationExpansion(failed.candidate.stem, finalExp.english);
         if (corrected && finalVer.passed) recoveredOnRetry++;
         const rec: CachedExpansionRecord = {
@@ -1058,7 +1061,7 @@ export async function generateRepoGlossary(
           aliases: finalExp.aliases,
           ...(finalExp.definition ? { definition: finalExp.definition } : {}),
           ...(finalExp.confidence ? { confidence: finalExp.confidence } : {}),
-          ...(finalExp.relevance !== undefined ? { relevance: finalExp.relevance } : {}),
+          ...(preservedRelevance !== undefined ? { relevance: preservedRelevance } : {}),
           ...(finalExp.evidence ? { evidence: finalExp.evidence } : {}),
           verification: finalVer,
           updatedAt: new Date().toISOString(),

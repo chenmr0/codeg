@@ -919,6 +919,51 @@ int lmt_free(void) { return 3; }
     expect(reviewMd).toContain('2/5');
     expect(reviewMd.indexOf('`dpm`')).toBeLessThan(reviewMd.indexOf('`brm`'));
 
+    // 5. Supersequence retry preserves first-pass `relevance` and never asks for literal `"relevance": 1`
+    const retryPromptCapture = path.join(repoRoot, '.retry-prompt.txt');
+    const retryMockPath = path.join(repoRoot, '.mock-retry-rel.cjs');
+    fs.writeFileSync(
+      retryMockPath,
+      `const fs = require('fs');
+const input = fs.readFileSync(0, 'utf8');
+if (input.includes('failed the deterministic supersequence verifier')) {
+  fs.writeFileSync(${JSON.stringify(retryPromptCapture)}, input, 'utf8');
+  // Even if retry omits or echoes relevance=1, generator must keep first-pass relevance=5
+  process.stdout.write(JSON.stringify({
+    items: [
+      { stem: 'dpm', english: 'Data Plane Manager', zh: '数据面管理', aliases: ['数据面'], confidence: 'high', relevance: 1, evidence: 'retry fix' }
+    ]
+  }));
+} else {
+  process.stdout.write(JSON.stringify({
+    scopeSummary: '数据面管理',
+    scopeAliases: ['dpm', '数据面管理'],
+    items: [
+      { stem: 'dpm', english: 'Wrong Plane Manager', zh: '数据面管理', aliases: ['数据面'], confidence: 'high', relevance: 5, evidence: 'DESIGN.md术语表' },
+      { stem: 'brm', english: 'Buffer Resource Module', zh: '缓冲资源模块', aliases: ['缓冲模块'], confidence: 'high', relevance: 2, evidence: '通用工程词' },
+      { stem: 'lmt', english: 'Limit Marker Tag', zh: '临时标记', aliases: [], confidence: 'high', relevance: 1, evidence: '无检索价值噪音' }
+    ]
+  }));
+}`,
+      'utf8',
+    );
+    const retryRun = await generateRepoGlossary(db, {
+      projectRoot: repoRoot,
+      dataDir,
+      providerConfig: { provider: 'cmd', llmCmd: `"${process.execPath}" "${retryMockPath}"` },
+      scopes: ['hert_crsp/dpm'],
+      minFreq: 3,
+      refreshCache: true,
+      retryFailedVerification: true,
+    });
+    expect(retryRun.stats.retriedItems).toBe(1);
+    expect(retryRun.stats.recoveredOnRetry).toBe(1);
+    expect(fs.readFileSync(retryPromptCapture, 'utf8')).not.toContain('"relevance"');
+    const retryYaml = fs.readFileSync(yamlPath, 'utf8');
+    expect(retryYaml).toContain('stem: dpm');
+    expect(retryYaml).toContain('relevance: 5');
+    expect(retryYaml).not.toContain('stem: lmt');
+
     cg.close();
     await cg.whenIdle();
   }, 30_000);
