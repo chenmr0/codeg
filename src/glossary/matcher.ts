@@ -109,6 +109,21 @@ const QUERY_FILLER_EN = new Set<string>([
 ]);
 
 /**
+ * Generic structural directory leaf names excluded from symmetric `stem === scopeLeaf`
+ * ownership boosting so layout folders (`src`, `common`, `util`, `api`, etc.) never steal
+ * routing when a homonymous stem is matched.
+ */
+const GENERIC_STRUCTURAL_SCOPE_LEAVES = new Set<string>([
+  'src', 'source', 'sources', 'inc', 'include', 'includes', 'hdr', 'hdrs', 'header', 'headers',
+  'lib', 'libs', 'pkg', 'app', 'apps', 'cmd', 'bin', 'common', 'core', 'base', 'shared',
+  'util', 'utils', 'helper', 'helpers', 'internal', 'detail', 'details', 'private', 'public',
+  'api', 'apis', 'interface', 'interfaces', 'type', 'types', 'model', 'models', 'msg', 'msgs',
+  'message', 'messages', 'proto', 'protos', 'config', 'configs', 'cfg', 'doc', 'docs',
+  'test', 'tests', 'example', 'examples', 'tool', 'tools', 'script', 'scripts', 'vendor',
+  'third-party', 'third_party', 'log', 'logs',
+]);
+
+/**
  * Compact English engineering synonym groups used ONLY inside fuzzy Layer 1/3
  * matching so an Agent guessing `"downlink cache"` or `"billing report"` still
  * connects to `"Buffering Action Rule"` (`bar`) or `"Usage Reporting Rule"` (`urr`).
@@ -1352,7 +1367,18 @@ export function matchQueryAgainstGlossary(
     }
   }
 
+  // Deduplicate term-driven scope votes by `(scope, aliasCompact)` so a single matched
+  // query phrase (for `exact_alias`) cannot vote multiple times for the same scope via
+  // several sibling stems sharing that alias (e.g. `ra` + `rach` both bound to the same term).
   const coActivatedByMultiScopeTerm = new Set<string>();
+  const bestPhraseBoostByScope = new Map<string, number>();
+  const addScopePhraseBoost = (scopeId: string, phraseKey: string, delta: number): void => {
+    const key = `${scopeId}\0${phraseKey}`;
+    const prev = bestPhraseBoostByScope.get(key);
+    if (prev === undefined || delta > prev) {
+      bestPhraseBoostByScope.set(key, delta);
+    }
+  };
   for (const hit of rawHits) {
     if (hit.doc.scope === GLOBAL_SCOPE_ID || hit.term.category !== 'domain') continue;
     if (hit.source === 'fuzzy_definition') continue;
@@ -1361,7 +1387,7 @@ export function matchQueryAgainstGlossary(
     if (isGlobalShadowedHit(hit)) {
       // Gentle tie-breaking nudge only; never activates a subsystem solo or triggers co-activation.
       const nudge = (hit.source === 'exact_alias' ? 0.35 : 0.2) / Math.sqrt(spread);
-      scopeScores.set(hit.doc.scope, (scopeScores.get(hit.doc.scope) ?? 0) + nudge);
+      addScopePhraseBoost(hit.doc.scope, hit.aliasCompact, nudge);
       continue;
     }
     if (spread <= 4) {
@@ -1374,16 +1400,51 @@ export function matchQueryAgainstGlossary(
       const isIncidentalRef = spread >= 2 && maxStemFreq >= 10 && hitFreq > 0 && hitFreq / maxStemFreq < 0.12;
       if (isIncidentalRef) {
         const damped = (hit.source === 'exact_alias' ? 0.45 : 0.25) / Math.sqrt(spread);
-        scopeScores.set(hit.doc.scope, (scopeScores.get(hit.doc.scope) ?? 0) + damped);
+        addScopePhraseBoost(hit.doc.scope, hit.aliasCompact, damped);
         continue;
       }
       // Multi-scope domain phrase (e.g. "移动性管理" in src/mme + lib/nas + src/amf)
       // explicitly co-activates sibling scopes so single-scope bias cannot bury MME!
       const boost = hit.source === 'exact_alias' ? (2.8 / Math.sqrt(spread)) : (1.5 / Math.sqrt(spread));
-      scopeScores.set(hit.doc.scope, (scopeScores.get(hit.doc.scope) ?? 0) + boost);
+      addScopePhraseBoost(hit.doc.scope, hit.aliasCompact, boost);
       if (spread >= 2 && spread <= 3 && hit.source === 'exact_alias' && hit.isCjk) {
         coActivatedByMultiScopeTerm.add(hit.doc.scope);
       }
+    }
+  }
+  for (const [key, delta] of bestPhraseBoostByScope) {
+    const scopeId = key.slice(0, key.indexOf('\0'));
+    scopeScores.set(scopeId, (scopeScores.get(scopeId) ?? 0) + delta);
+  }
+
+  // Symmetric directory-leaf ownership boost across all scopes: direct ASCII leaf mentions
+  // already get +5.5 in `scopeTriggers` (and CJK `scopeAliases` get +3.5), whereas a
+  // translated exact domain alias whose resolved stem equals a scope's directory leaf
+  // (even when the alias itself matched inside a caller scope) would otherwise be dampened
+  // by `_global` shadowing or `spread > 4` and lose to callers.
+  const scopesByLeaf = new Map<string, string[]>();
+  for (const doc of glossary.documents) {
+    if (doc.scope === GLOBAL_SCOPE_ID) continue;
+    const leaf = doc.scope.split('/').filter(Boolean).pop()?.toLowerCase() ?? '';
+    if (leaf.length < 2 || GENERIC_STRUCTURAL_SCOPE_LEAVES.has(leaf)) continue;
+    const list = scopesByLeaf.get(leaf);
+    if (list) list.push(doc.scope);
+    else scopesByLeaf.set(leaf, [doc.scope]);
+  }
+  const ownerBoostedStems = new Set<string>();
+  for (const hit of rawHits) {
+    if (hit.source !== 'exact_alias' || hit.term.category !== 'domain') continue;
+    // Skip bare ASCII stem self-hits already counted by `scopeTriggers` above.
+    if (!hit.isCjk && hit.aliasCompact === hit.term.stem) continue;
+    const stem = hit.term.stem.toLowerCase();
+    if (ownerBoostedStems.has(stem)) continue;
+    const owners = scopesByLeaf.get(stem);
+    if (!owners || owners.length === 0 || owners.length > 2) continue;
+    ownerBoostedStems.add(stem);
+    for (const ownerScope of owners) {
+      if (explicitTriggerScopes.has(ownerScope)) continue;
+      scopeScores.set(ownerScope, (scopeScores.get(ownerScope) ?? 0) + 3.5);
+      explicitTriggerScopes.add(ownerScope);
     }
   }
 
@@ -1421,16 +1482,20 @@ export function matchQueryAgainstGlossary(
     const siblingExactCount = exactDomainStemsByScope.get(scopeId)?.size ?? 0;
 
     if (isTop) {
-      if (sc >= 1.5) routedSet.add(scopeId);
+      // After per-phrase deduplication, a single exact domain term shared across 4 scopes
+      // scores 2.8 / sqrt(4) = 1.4; keep 1.5 for pure vision/fuzzy/global-shadowed hits.
+      const minTopScore = topScopeExactCount > 0 ? 1.35 : 1.5;
+      if (sc >= minTopScore) routedSet.add(scopeId);
       continue;
     }
 
     // Prevent a single stray shared stem (e.g. `sched [srsgnb]` when `srsenb` matched 4+ domain stems)
     // from co-activating an unrelated sibling scope and stealing guaranteed seed slots.
+    const minSiblingScore = siblingExactCount > 0 ? 1.35 : 1.5;
     const overwhelmedByTop = !isExplicit && !isCoActivated && topScopeExactCount >= 3 && siblingExactCount <= 1;
     if (overwhelmedByTop) {
-      if (sc >= Math.max(1.5, topScopeScore * 0.88)) routedSet.add(scopeId);
-    } else if (sc >= Math.max(1.5, topScopeScore * 0.68)) {
+      if (sc >= Math.max(minSiblingScore, topScopeScore * 0.88)) routedSet.add(scopeId);
+    } else if (sc >= Math.max(minSiblingScore, topScopeScore * 0.68)) {
       routedSet.add(scopeId);
     } else if (isCoActivated && sc >= Math.max(1.2, topScopeScore * 0.32)) {
       routedSet.add(scopeId);
@@ -2780,13 +2845,13 @@ export function expandQueryWithGlossary(
   const seenNames = new Set<string>();
   const fileCounts = new Map<string, number>();
 
-  const tryAddSeed = (cand: GlossarySeedCandidate, respectFloor: boolean): boolean => {
+  const tryAddSeed = (cand: GlossarySeedCandidate, respectFloor: boolean, maxPerFile: number): boolean => {
     if (finalSeeds.length >= maxSeeds) return false;
     if (respectFloor && finalSeeds.length >= 2 && cand.score < scoreFloor) return false;
     const nameKey = `${cand.filePath}:${cand.name}`;
     if (seenNames.has(nameKey)) return false;
     const fc = fileCounts.get(cand.filePath) ?? 0;
-    if (fc >= 4 && finalSeeds.length < maxSeeds - 2) return false;
+    if (fc >= maxPerFile) return false;
     seenNames.add(nameKey);
     fileCounts.set(cand.filePath, fc + 1);
     finalSeeds.push(cand);
@@ -2802,7 +2867,7 @@ export function expandQueryWithGlossary(
         if (taken >= 2) break;
         if (item.scopePrefix !== prefix) continue;
         if (item.cand.score < topSeedScore * 0.35) break;
-        if (tryAddSeed(item.cand, false)) taken++;
+        if (tryAddSeed(item.cand, false, 2)) taken++;
       }
     }
   }
@@ -2813,13 +2878,18 @@ export function expandQueryWithGlossary(
     if (takenExempt >= 2) break;
     if (!item.cand.exemptedCrossScope) continue;
     if (item.cand.score < topSeedScore * 0.35) break;
-    if (tryAddSeed(item.cand, false)) takenExempt++;
+    if (tryAddSeed(item.cand, false, 2)) takenExempt++;
   }
 
-  // Fill remaining slots by global score descending
-  for (const item of rankedWithScope) {
+  // Two-pass file-diversity fill (preserving the 0.30 * topSeedScore floor in both passes):
+  //   Pass 1: cap each file at 2 seeds so giant struct/context tables cannot monopolize all slots.
+  //   Pass 2: if slots remain unfilled (e.g. a query concentrated in 1-2 files), backfill up to 4 per file.
+  for (const maxPerFile of [2, 4]) {
+    for (const item of rankedWithScope) {
+      if (finalSeeds.length >= maxSeeds) break;
+      tryAddSeed(item.cand, true, maxPerFile);
+    }
     if (finalSeeds.length >= maxSeeds) break;
-    tryAddSeed(item.cand, true);
   }
 
   // Final sort by score descending so Top-1..Top-4 seed order is preserved cleanly

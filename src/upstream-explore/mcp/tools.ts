@@ -2635,7 +2635,11 @@ export class ToolHandler {
       n.kind !== 'export' &&
       (n.kind !== 'import' || namedIncludeIds.has(n.id)) &&
       !(isCppForwardTypeDecl(n) && !pinnedSet.has(n.filePath) && concreteCppTypeNames.has(n.name));
-    const topGlossarySeedIds = new Set(glossaryExpansion?.seedNodeIds.slice(0, 4) ?? []);
+    // Canonicalize C/C++ header declarations onto their paired definitions in `cppAliases`
+    // so glossary Top-4 seed weight stays aligned with the deduplication check below.
+    const topGlossarySeedIds = new Set(
+      (glossaryExpansion?.seedNodeIds.slice(0, 4) ?? []).map((id) => cppAliases.get(id) ?? id),
+    );
     for (const node of subgraph.nodes.values()) {
       if (!isListedSymbol(node)) continue;
       // SECURITY (#383): never render the on-disk source of a config-leaf
@@ -2728,11 +2732,29 @@ export class ToolHandler {
       )
       * (isLowValue(filePath) ? LOW_VALUE_RANK_PENALTY : 1);
 
+    // C/C++ implementation files whose aliased declaration lives inside a routed scope
+    // inherit the glossary scope boost without assuming any directory layout convention.
+    const aliasedRoutedDefFiles = new Set<string>();
+    const routedPrefixes = glossaryExpansion && glossaryExpansion.routedScopes.length > 0
+      ? glossaryExpansion.routedScopes.map(s => `${s.toLowerCase()}/`)
+      : [];
+    if (routedPrefixes.length > 0 && cppAliases.size > 0) {
+      for (const [declId, defId] of cppAliases) {
+        const declNode = subgraph.nodes.get(declId);
+        const defNode = subgraph.nodes.get(defId);
+        if (!declNode || !defNode) continue;
+        const normDecl = declNode.filePath.replace(/\\/g, '/').toLowerCase();
+        if (routedPrefixes.some(p => normDecl.startsWith(p))) {
+          aliasedRoutedDefFiles.add(defNode.filePath);
+        }
+      }
+    }
     for (const [filePath, group] of fileGroups) {
       let scopeBoost = 1;
-      if (glossaryExpansion && glossaryExpansion.routedScopes.length > 0) {
+      if (routedPrefixes.length > 0) {
         const normFp = filePath.replace(/\\/g, '/').toLowerCase();
-        const inScope = glossaryExpansion.routedScopes.some(s => normFp.startsWith(`${s.toLowerCase()}/`));
+        const inScope = aliasedRoutedDefFiles.has(filePath)
+          || routedPrefixes.some(p => normFp.startsWith(p));
         if (inScope) scopeBoost = 1.35;
       }
       group.score = (group.score + Math.min(PERIPHERAL_SCORE_CAP, group.peripheral))

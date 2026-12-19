@@ -1221,4 +1221,205 @@ contexts:
     expect(classifyStem('ran', { uppercaseRatio: 0.8, specificity: 0.8 })).toBe('domain');
     expect(classifyStem('far', { uppercaseRatio: 0.8, specificity: 0.8 })).toBe('domain');
   });
+
+  it('deduplicates scopeScores per (scope, alias) phrase and keeps spread=4 exact domain hits active', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-scope-dedup-'));
+    try {
+      const glossDir = path.join(tmpDir, 'glossaries');
+      fs.mkdirSync(glossDir, { recursive: true });
+      const mkDoc = (scope: string, terms: ScopedGlossaryDocument['terms']): ScopedGlossaryDocument => ({
+        scope,
+        name: scope,
+        domainVisionStatement: '',
+        paths: [`${scope}/**`],
+        scopeAliases: [],
+        terms,
+      });
+
+      // Scope A binds TWO sibling stems (`ra`, `rach`) to the exact same Chinese phrase "随机接入".
+      // Scope B binds ONE stem (`prach`) to "前导码信道".
+      // Without per-phrase dedup, Scope A would get 5.6 vs Scope B 2.8 (2.8 < 5.6*0.68=3.81) and drop Scope B.
+      fs.writeFileSync(
+        path.join(glossDir, 'mod-a.glossary.yml'),
+        serializeGlossaryYaml(mkDoc('mod/alpha', [
+          {
+            stem: 'ra', name: 'RA', english: 'Random Access', zh: '随机接入',
+            definition: '', aliases: ['ra', '随机接入'],
+            category: 'domain', verification: 'verified', frequency: 20,
+          },
+          {
+            stem: 'rach', name: 'RACH', english: 'Random Access Channel', zh: '随机接入',
+            definition: '', aliases: ['rach', '随机接入'],
+            category: 'domain', verification: 'verified', frequency: 18,
+          },
+        ])),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(glossDir, 'mod-b.glossary.yml'),
+        serializeGlossaryYaml(mkDoc('mod/beta', [
+          {
+            stem: 'prach', name: 'PRACH', english: 'Physical Random Access Channel', zh: '前导码信道',
+            definition: '', aliases: ['prach', '前导码信道'],
+            category: 'domain', verification: 'verified', frequency: 15,
+          },
+        ])),
+        'utf8',
+      );
+
+      // Single exact domain term shared across 4 scopes -> 2.8 / sqrt(4) = 1.4 >= 1.35 threshold
+      for (const s of ['s1', 's2', 's3', 's4']) {
+        fs.writeFileSync(
+          path.join(glossDir, `${s}.glossary.yml`),
+          serializeGlossaryYaml(mkDoc(`pkg/${s}`, [
+            {
+              stem: 'qzv', name: 'QZV', english: 'Quartz Vector', zh: '石英矢量',
+              definition: '', aliases: ['qzv', '石英矢量'],
+              category: 'domain', verification: 'verified', frequency: 10,
+            },
+          ])),
+          'utf8',
+        );
+      }
+
+      clearGlossaryCache();
+      const loaded = loadRepoGlossary(tmpDir)!;
+
+      const both = matchQueryAgainstGlossary(loaded, '随机接入 前导码信道');
+      expect(both.routedScopes).toContain('mod/alpha');
+      expect(both.routedScopes).toContain('mod/beta');
+
+      const spread4 = matchQueryAgainstGlossary(loaded, '石英矢量');
+      expect(spread4.routedScopes.length).toBeGreaterThan(0);
+    } finally {
+      clearGlossaryCache();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('applies symmetric stem===scopeLeaf owner boost across scopes with structural-leaf and ambiguity guards', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-leaf-owner-'));
+    try {
+      const glossDir = path.join(tmpDir, 'glossaries');
+      fs.mkdirSync(glossDir, { recursive: true });
+      const mkDoc = (scope: string, terms: ScopedGlossaryDocument['terms'], scopeAliases: string[] = []): ScopedGlossaryDocument => ({
+        scope,
+        name: scope,
+        domainVisionStatement: '',
+        paths: [`${scope}/**`],
+        scopeAliases,
+        terms,
+      });
+
+      // `_global` shadows `nrf` and caller `src/amf` owns the alternate Chinese spelling "网络仓储功能",
+      // while the actual owning module `src/nrf` only lists "网络存储功能".
+      fs.writeFileSync(
+        path.join(glossDir, '_global.glossary.yml'),
+        serializeGlossaryYaml(mkDoc('_global', [
+          {
+            stem: 'nrf', name: 'NRF', english: 'NF Repository Function', zh: '网络存储功能',
+            definition: '', aliases: ['nrf', '网络存储功能'],
+            category: 'domain', verification: 'verified', frequency: 100,
+          },
+        ])),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(glossDir, 'src-nrf.glossary.yml'),
+        serializeGlossaryYaml(mkDoc('src/nrf', [
+          {
+            stem: 'nrf', name: 'NRF', english: 'NF Repository Function', zh: '网络存储功能',
+            definition: '', aliases: ['nrf', '网络存储功能'],
+            category: 'domain', verification: 'verified', frequency: 40,
+          },
+        ])),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(glossDir, 'src-amf.glossary.yml'),
+        serializeGlossaryYaml(mkDoc('src/amf', [
+          {
+            stem: 'nrf', name: 'NRF', english: 'NF Repository Function', zh: '网络仓储功能',
+            definition: '', aliases: ['nrf', '网络仓储功能'],
+            category: 'domain', verification: 'verified', frequency: 12,
+          },
+        ])),
+        'utf8',
+      );
+      // Generic structural leaf `src/common` must NOT be owner-boosted when matched via another scope
+      fs.writeFileSync(
+        path.join(glossDir, 'src-common.glossary.yml'),
+        serializeGlossaryYaml(mkDoc('src/common', [])),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(glossDir, 'src-biz.glossary.yml'),
+        serializeGlossaryYaml(mkDoc('src/biz', [
+          {
+            stem: 'common', name: 'COMMON', english: 'Common', zh: '公共总表',
+            definition: '', aliases: ['common', '公共总表'],
+            category: 'domain', verification: 'verified', frequency: 5,
+          },
+        ])),
+        'utf8',
+      );
+      // Ambiguous leaf shared by 3 scopes (`> 2`) must NOT be owner-boosted
+      for (const p of ['a', 'b', 'c']) {
+        fs.writeFileSync(
+          path.join(glossDir, `${p}-dup.glossary.yml`),
+          serializeGlossaryYaml(mkDoc(`${p}/dup`, [])),
+          'utf8',
+        );
+      }
+      fs.writeFileSync(
+        path.join(glossDir, 'src-caller.glossary.yml'),
+        serializeGlossaryYaml(mkDoc('src/caller', [
+          {
+            stem: 'dup', name: 'DUP', english: 'Duplicate Engine', zh: '重复引擎',
+            definition: '', aliases: ['dup', '重复引擎'],
+            category: 'domain', verification: 'verified', frequency: 10,
+          },
+        ])),
+        'utf8',
+      );
+      // Fuzzy alias match must NOT trigger owner boost for `src/zqx`
+      fs.writeFileSync(
+        path.join(glossDir, 'src-zqx.glossary.yml'),
+        serializeGlossaryYaml(mkDoc('src/zqx', [])),
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(glossDir, 'src-other.glossary.yml'),
+        serializeGlossaryYaml(mkDoc('src/other', [
+          {
+            stem: 'zqx', name: 'ZQX', english: 'ZQX Controller', zh: '高频量子控制引擎',
+            definition: '', aliases: ['zqx', '高频量子控制引擎'],
+            category: 'domain', verification: 'verified', frequency: 10,
+          },
+        ])),
+        'utf8',
+      );
+
+      clearGlossaryCache();
+      const loaded = loadRepoGlossary(tmpDir)!;
+
+      const nrfRes = matchQueryAgainstGlossary(loaded, '网络仓储功能');
+      expect(nrfRes.routedScopes[0]).toBe('src/nrf');
+
+      const commonRes = matchQueryAgainstGlossary(loaded, '公共总表');
+      expect(commonRes.routedScopes).toContain('src/biz');
+      expect(commonRes.routedScopes).not.toContain('src/common');
+
+      const dupRes = matchQueryAgainstGlossary(loaded, '重复引擎');
+      expect(dupRes.routedScopes).not.toContain('a/dup');
+      expect(dupRes.routedScopes).not.toContain('b/dup');
+      expect(dupRes.routedScopes).not.toContain('c/dup');
+
+      const fuzzyRes = matchQueryAgainstGlossary(loaded, '量子控制');
+      expect(fuzzyRes.routedScopes).not.toContain('src/zqx');
+    } finally {
+      clearGlossaryCache();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

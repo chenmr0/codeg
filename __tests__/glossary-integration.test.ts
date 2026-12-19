@@ -967,4 +967,111 @@ if (input.includes('failed the deterministic supersequence verifier')) {
     cg.close();
     await cg.whenIdle();
   }, 30_000);
+
+  it('caps per-file seeds at 2 in pass 1 before backfilling to 4, and aligns C++ header-to-definition glossary boosts via cppAliases', async () => {
+    const repoRoot = makeTempRepo();
+    const write = (rel: string, content: string) => {
+      const abs = path.join(repoRoot, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, content, 'utf8');
+    };
+
+    // 1. Three dense context files (5 `qrz_*` symbols each) + two sparse implementation files
+    for (const i of [1, 2, 3]) {
+      write(
+        `src/ctx/ctx_${i}.c`,
+        [1, 2, 3, 4, 5].map(j => `int qrz_ctx_${i}_item_${j}(int x) { return x + ${j}; }`).join('\n') + '\n',
+      );
+    }
+    write('src/ctx/rule_match.c', 'int z_qrz_apply(int x) { return x * 2; }\n');
+    write('src/ctx/handler.c', 'int z_qrz_handle(int x) { return x * 3; }\n');
+
+    // 2. C++ header-only glossary scope (`inc/qwx`) paired with an implementation file (`impl/qwx`)
+    //    plus a decoy file (`other/decoy.cpp`) that is NOT in the glossary scope.
+    write(
+      'inc/qwx/engine.hpp',
+      'namespace demo {\nclass QwxEngine {\npublic:\n  int qwx_dispatch(int value);\n};\n}\n',
+    );
+    write(
+      'impl/qwx/engine.cpp',
+      '#include "../../inc/qwx/engine.hpp"\nnamespace demo {\nint QwxEngine::qwx_dispatch(int value) { return value + 42; }\n}\n',
+    );
+    write(
+      'other/decoy.cpp',
+      'int qwx_decoy(int v) { return v + 1; }\n',
+    );
+
+    const cg = await CodeGraph.init(repoRoot);
+    try {
+      await cg.indexAll();
+      const dataDir = cg.getDataDirectory();
+      const glossDir = path.join(dataDir, 'glossaries');
+      fs.mkdirSync(glossDir, { recursive: true });
+
+      const writeDoc = (fname: string, doc: import('../src/glossary').ScopedGlossaryDocument) => {
+        fs.writeFileSync(path.join(glossDir, fname), serializeGlossaryYaml(doc), 'utf8');
+      };
+      writeDoc('src-ctx.glossary.yml', {
+        scope: 'src/ctx',
+        name: 'src/ctx',
+        domainVisionStatement: 'QRZ context and matching',
+        paths: ['src/ctx/**'],
+        scopeAliases: ['src/ctx', 'ctx'],
+        terms: [
+          {
+            stem: 'qrz', name: 'QRZ', english: 'Query Rule Zone', zh: '规则区域',
+            definition: '', aliases: ['qrz', '规则区域'],
+            category: 'domain', verification: 'verified', frequency: 17,
+          },
+        ],
+      });
+      writeDoc('inc-qwx.glossary.yml', {
+        scope: 'inc/qwx',
+        name: 'inc/qwx',
+        domainVisionStatement: 'QWX engine interface',
+        paths: ['inc/qwx/**'],
+        scopeAliases: ['inc/qwx'],
+        terms: [
+          {
+            stem: 'qwx', name: 'QWX', english: 'Quantum Wire Exchange', zh: '量子交换',
+            definition: '', aliases: ['qwx', '量子交换'],
+            category: 'domain', verification: 'verified', frequency: 5,
+          },
+        ],
+      });
+
+      clearGlossaryCache();
+      const db = cg.getExploreQueryConnection();
+      const loaded = loadRepoGlossary(dataDir, repoRoot)!;
+
+      // Pass 1 keeps 2 per dense context file (2*3=6), leaving room for the 2 sparse files
+      const exp = expandQueryWithGlossary(loaded, db, '规则区域', { maxSeeds: 10 })!;
+      const seedFiles = exp.seedCandidates.map(s => s.filePath.replace(/\\/g, '/'));
+      const uniqueFiles = new Set(seedFiles);
+      expect(uniqueFiles.has('src/ctx/rule_match.c')).toBe(true);
+      expect(uniqueFiles.has('src/ctx/handler.c')).toBe(true);
+      expect(exp.seedCandidates).toHaveLength(10);
+      // Pass 2 backfills remaining 2 slots up to <= 4 per file
+      const counts = new Map<string, number>();
+      for (const f of seedFiles) counts.set(f, (counts.get(f) ?? 0) + 1);
+      for (const c of counts.values()) expect(c).toBeLessThanOrEqual(4);
+
+      // C++ declaration in `inc/qwx/engine.hpp` -> definition in `impl/qwx/engine.cpp` keeps glossary boost
+      const exploreRes = await new UpstreamExplore(createUpstreamExploreGraph(cg, { likePrefilter: false }), {
+        names: { explore: 'codegraph explore', node: 'codegraph node' },
+        served: new Set(['explore', 'node']),
+      }).execute('codegraph_explore', { query: '量子交换', includeCode: false });
+      const text = exploreRes.content.map(c => c.text).join('\n');
+      const implIdx = text.indexOf('impl/qwx/engine.cpp');
+      const decoyIdx = text.indexOf('other/decoy.cpp');
+      expect(implIdx).toBeGreaterThan(-1);
+      if (decoyIdx !== -1) {
+        expect(implIdx).toBeLessThan(decoyIdx);
+      }
+    } finally {
+      clearGlossaryCache();
+      cg.close();
+      await cg.whenIdle();
+    }
+  }, 30_000);
 });
