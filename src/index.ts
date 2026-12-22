@@ -978,12 +978,14 @@ export class CodeGraph {
           process.env.CODEGRAPH_NO_WAL_DEFER !== '1' &&
           this.db.getJournalMode() === 'wal';
         let priorAutocheckpoint = 0;
-        const walValve = deferWal
+        let restoreAutocheckpoint = false;
+        let walValve: WalCheckpointValve | null = deferWal
           ? new WalCheckpointValve(this.db, undefined, undefined, options.verbose ? (msg: string) => console.log(`[wal] ${msg}`) : undefined)
           : null;
         if (deferWal) {
           priorAutocheckpoint = this.db.getWalAutocheckpoint();
           this.db.setWalAutocheckpoint(0);
+          restoreAutocheckpoint = true;
           walValve!.start();
         }
         // Bulk indexing on 10+ GB databases can experience transient >5s WAL
@@ -994,6 +996,34 @@ export class CodeGraph {
         if (priorBusyTimeout < BULK_INDEX_BUSY_TIMEOUT_MS) {
           this.db.setBusyTimeout(BULK_INDEX_BUSY_TIMEOUT_MS);
         }
+
+        // Transition a `fastInit` (`MEMORY`/`OFF`) candidate to WAL right before
+        // spawning read-only resolver workers. Parsing + core index builds keep
+        // zero-WAL `MEMORY` speed, while resolution gains WAL concurrent reads,
+        // double-buffered pipelining, periodic worker recycling, and off-thread
+        // checkpointing instead of rollback-journal lock serialization.
+        const transitionFastInitBeforePool = fastInit
+          ? () => {
+              if (!fastInit) return;
+              restoreCandidateDurability();
+              fastInit = false;
+              if (
+                process.env.CODEGRAPH_NO_WAL_DEFER !== '1' &&
+                this.db.getJournalMode() === 'wal'
+              ) {
+                priorAutocheckpoint = this.db.getWalAutocheckpoint();
+                this.db.setWalAutocheckpoint(0);
+                restoreAutocheckpoint = true;
+                walValve = new WalCheckpointValve(
+                  this.db,
+                  undefined,
+                  undefined,
+                  options.verbose ? (msg: string) => console.log(`[wal] ${msg}`) : undefined
+                );
+                walValve.start();
+              }
+            }
+          : undefined;
 
         try {
           const bulkFts =
@@ -1028,7 +1058,7 @@ export class CodeGraph {
               options.onProgress,
               options.signal,
               options.verbose,
-              walValve ? () => walValve.backpressure() : undefined,
+              walValve ? () => walValve!.backpressure() : undefined,
               freshDb
                 ? {
                     dbPath: this.db.getPath(),
@@ -1161,7 +1191,8 @@ export class CodeGraph {
                 },
                 {
                   freshIndex: freshDb,
-                  afterWrite: walValve ? () => walValve.backpressure() : undefined,
+                  afterWrite: () => walValve?.backpressure() ?? null,
+                  beforePool: transitionFastInitBeforePool,
                   resolutionIndexesDeferred,
                 },
               );
@@ -1272,6 +1303,9 @@ export class CodeGraph {
             this.queries.applyMetadataChanges({
               indexed_with_version: CodeGraphPackageVersion,
               indexed_with_extraction_version: String(EXTRACTION_VERSION),
+              ...(this.shadowCandidate && freshEmptyDb
+                ? { 'repair:cpp-include-targets-v1': 'done' }
+                : {}),
             });
           }
           // A base-only macro fallback still applied the language selection.
@@ -1336,7 +1370,7 @@ export class CodeGraph {
           try {
             if (walValve) { walValve.stop(); await walValve.drain(); }
           } finally {
-            if (deferWal) {
+            if (restoreAutocheckpoint) {
               try { this.db.setWalAutocheckpoint(priorAutocheckpoint); } catch { /* best-effort */ }
             }
             if (priorBusyTimeout < BULK_INDEX_BUSY_TIMEOUT_MS) {
@@ -2764,7 +2798,12 @@ export class CodeGraph {
   private async resolveReferencesBatchedLocked(
     onProgress?: (current: number, total: number) => void,
     onSynthesisProgress?: (current: number, total: number) => void,
-    options: { freshIndex?: boolean; afterWrite?: () => Promise<void> | null; resolutionIndexesDeferred?: boolean } = {},
+    options: {
+      freshIndex?: boolean;
+      afterWrite?: () => Promise<void> | null;
+      beforePool?: () => void;
+      resolutionIndexesDeferred?: boolean;
+    } = {},
   ): Promise<ResolutionResult> {
     const deferResolutionIndexes =
       process.env.CODEGRAPH_NO_RESOLVE_INDEX_DEFER !== '1';
@@ -2801,6 +2840,7 @@ export class CodeGraph {
         onSynthesisProgress,
         replaySynthesis,
         afterWrite: options.afterWrite,
+        beforePool: options.beforePool,
         resolutionIndexesDeferred: options.resolutionIndexesDeferred,
       });
       this.resolver.resolveChainedCallsViaConformance();

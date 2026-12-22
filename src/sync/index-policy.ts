@@ -34,19 +34,21 @@ const digest = (inputs: unknown) => crypto.createHash('sha256').update(JSON.stri
 function fingerprints(root: string, files: SourceFiles, broad: boolean, semantic: boolean) {
   const inventory: ControlRow[] = [], policy: ControlRow[] = [];
   const directories = new Set<string>();
-  for (const file of files) {
-    let dir = path.posix.dirname(file.path.replace(/\\/g, '/'));
-    while (dir !== '.' && !directories.has(dir)) {
+  for (let i = 0; i < files.length; i++) {
+    const rawPath = files[i]!.path;
+    const normalized = rawPath.includes('\\') ? rawPath.replace(/\\/g, '/') : rawPath;
+    let slash = normalized.lastIndexOf('/');
+    while (slash > 0) {
+      const dir = normalized.slice(0, slash);
+      if (directories.has(dir)) break;
       directories.add(dir);
-      const parent = path.posix.dirname(dir);
-      if (parent === dir) throw new Error('Invalid indexed source path');
-      dir = parent;
+      slash = normalized.lastIndexOf('/', slash - 1);
     }
+    if (slash === 0) throw new Error('Invalid indexed source path');
   }
   const base = path.resolve(root);
-  const read = (relative: string): string | null => {
-    const absolute = path.resolve(base, relative);
-    if (!absolute.startsWith(base + path.sep)) throw new Error('Index policy path escapes root');
+  const basePrefix = base + path.sep;
+  const readAbsolute = (relative: string, absolute: string): string | null => {
     try {
       // On the common missing-file path, avoid allocating an Error and its stack
       // for each control. lstat keeps dangling links on the normal read path.
@@ -66,6 +68,11 @@ function fingerprints(root: string, files: SourceFiles, broad: boolean, semantic
       throw error;
     }
   };
+  const read = (relative: string): string | null => {
+    const absolute = path.resolve(base, relative);
+    if (!absolute.startsWith(basePrefix)) throw new Error('Index policy path escapes root');
+    return readAbsolute(relative, absolute);
+  };
   const controls = new Set([...(broad ? inventoryControls : []), ...(semantic ? semanticControls : [])]);
   for (const name of controls) {
     const inventoryInput = broad && inventoryControls.includes(name);
@@ -82,11 +89,13 @@ function fingerprints(root: string, files: SourceFiles, broad: boolean, semantic
   const nestedControls = [...(broad ? ['.gitignore', '.codegraphignore'] : []),
     ...(semantic ? ['package.json', 'Cargo.toml'] : [])];
   for (const dir of directories) {
+    const absDir = path.resolve(base, dir);
+    if (!absDir.startsWith(basePrefix)) throw new Error('Index policy path escapes root');
     for (const name of nestedControls) {
       const relative = `${dir}/${name}`;
       const inventoryInput = name.startsWith('.');
       if (inventoryInput && optionalInventoryControls.includes(relative)) continue;
-      const hash = read(relative);
+      const hash = readAbsolute(relative, `${absDir}${path.sep}${name}`);
       if (hash !== null) (inventoryInput ? inventory : policy).push([relative, hash]);
     }
   }

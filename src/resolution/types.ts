@@ -76,6 +76,14 @@ export interface ResolutionDiagnostic {
   code: string;
 }
 
+/** Serializable project-wide C++ namespace-opening macro summary (persisted in metadata). */
+export interface CppNamespaceMacrosSnapshot {
+  openers: Array<[string, string[]]>;
+  openerFns: string[];
+  closers: Array<[string, number]>;
+  aliases: Array<[string, string]>;
+}
+
 /**
  * Context for resolution - provides access to the graph
  */
@@ -93,6 +101,14 @@ export interface ResolutionContext {
   getNodeById?(id: string): Node | null | undefined;
   /** Get all nodes by name */
   getNodesByName(name: string): Node[];
+  /** O(1) negative check: returns true only when proven no node in the graph has this exact name. */
+  isAbsentName?(name: string): boolean;
+  /** Fast covering-index count of nodes sharing `name` (avoids hydrating mega-cardinality arrays). */
+  countNodesByName?(name: string): number;
+  /** Load cached project-wide C++ namespace-opening macros when macro evidence is clean. */
+  getCppNamespaceMacrosSnapshot?(): CppNamespaceMacrosSnapshot | null;
+  /** Persist project-wide C++ namespace-opening macros for future cold incremental syncs. */
+  saveCppNamespaceMacrosSnapshot?(snapshot: CppNamespaceMacrosSnapshot): void;
   /**
    * Get the method nodes whose qualified owner matches `typeName`.
    * Optional for external/test contexts; production memoizes the exact

@@ -54,6 +54,14 @@ interface PersistedMacroCache {
   };
 }
 
+interface MacroCacheSidecar {
+  version: number;
+  extractionVersion: string;
+  dbMacroInputSig: string;
+  payloadHash: string;
+  fileCount: number;
+}
+
 export interface LoadedMacroCache {
   perFile: Map<string, MacroContribution>;
   context: ParserMacroContext;
@@ -63,6 +71,7 @@ export interface LoadedMacroCache {
   deltaMergeMs: number;
   scannedFiles: number;
   contributionChanged: boolean;
+  payloadHash: string;
 }
 
 export function isMacroCacheEnabled(cLikeFileCount: number): boolean {
@@ -76,6 +85,41 @@ export function isMacroCacheEnabled(cLikeFileCount: number): boolean {
 
 export function macroCacheFilePath(rootDir: string): string {
   return path.join(getCodeGraphDir(rootDir), '.runtime', 'macro-context-v1.json.gz');
+}
+
+export function macroCacheSigFilePath(rootDir: string): string {
+  return path.join(getCodeGraphDir(rootDir), '.runtime', 'macro-context-v1.sig.json');
+}
+
+function sha256Buffer(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function writeFileAtomic(targetPath: string, data: Buffer | string): void {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  fs.writeFileSync(tmpPath, data);
+  fs.renameSync(tmpPath, targetPath);
+}
+
+function readSidecar(sigPath: string): MacroCacheSidecar | null {
+  try {
+    if (!fs.existsSync(sigPath)) return null;
+    const raw = JSON.parse(fs.readFileSync(sigPath, 'utf8')) as Partial<MacroCacheSidecar>;
+    if (
+      !raw ||
+      raw.version !== MACRO_CACHE_VERSION ||
+      raw.extractionVersion !== String(EXTRACTION_VERSION) ||
+      typeof raw.dbMacroInputSig !== 'string' ||
+      typeof raw.payloadHash !== 'string' ||
+      typeof raw.fileCount !== 'number'
+    ) {
+      return null;
+    }
+    return raw as MacroCacheSidecar;
+  } catch {
+    return null;
+  }
 }
 
 export function computeDbMacroInputSignature(
@@ -144,15 +188,16 @@ export function saveMacroCache(
 
   try {
     const cachePath = macroCacheFilePath(rootDir);
-    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    const sigPath = macroCacheSigFilePath(rootDir);
     const perFileObj: Record<string, MacroContribution> = Object.create(null);
     for (const [filePath, part] of perFile) {
       if (!isEmptyContribution(part)) perFileObj[filePath] = part;
     }
+    const dbMacroInputSig = computeDbMacroInputSignature(trackedFiles);
     const payload: PersistedMacroCache = {
       version: MACRO_CACHE_VERSION,
       extractionVersion: String(EXTRACTION_VERSION),
-      dbMacroInputSig: computeDbMacroInputSignature(trackedFiles),
+      dbMacroInputSig,
       fileCount: cLikeCount,
       perFile: perFileObj,
       merged: {
@@ -162,9 +207,47 @@ export function saveMacroCache(
       },
     };
     const compressed = zlib.gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'), { level: 1 });
-    const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpPath, compressed);
-    fs.renameSync(tmpPath, cachePath);
+    const payloadHash = sha256Buffer(compressed);
+    writeFileAtomic(cachePath, compressed);
+    const sidecar: MacroCacheSidecar = {
+      version: MACRO_CACHE_VERSION,
+      extractionVersion: String(EXTRACTION_VERSION),
+      dbMacroInputSig,
+      payloadHash,
+      fileCount: cLikeCount,
+    };
+    writeFileAtomic(sigPath, JSON.stringify(sidecar));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fast-path signature advance when an incremental sync modified C/C++/ObjC
+ * files without changing any `#define` macro contributions. Writes only the
+ * tiny `.sig.json` sidecar pinned to `payloadHash`, avoiding a multi-second
+ * re-serialization and re-gzip of the multi-megabyte macro payload.
+ */
+export function updateMacroCacheSignature(
+  rootDir: string,
+  trackedFiles: ReadonlyArray<Pick<FileRecord, 'path' | 'contentHash'>>,
+  payloadHash: string,
+): boolean {
+  const cLikeCount = trackedFiles.reduce((acc, f) => acc + (isMacroSource(f.path) ? 1 : 0), 0);
+  if (!isMacroCacheEnabled(cLikeCount)) return false;
+  const cachePath = macroCacheFilePath(rootDir);
+  if (!fs.existsSync(cachePath)) return false;
+
+  try {
+    const sidecar: MacroCacheSidecar = {
+      version: MACRO_CACHE_VERSION,
+      extractionVersion: String(EXTRACTION_VERSION),
+      dbMacroInputSig: computeDbMacroInputSignature(trackedFiles),
+      payloadHash,
+      fileCount: cLikeCount,
+    };
+    writeFileAtomic(macroCacheSigFilePath(rootDir), JSON.stringify(sidecar));
     return true;
   } catch {
     return false;
@@ -189,9 +272,24 @@ export async function tryLoadIncrementalMacroCache(
   if (!fs.existsSync(cachePath)) return null;
 
   const loadStarted = performance.now();
+  let compressed: Buffer;
+  try {
+    compressed = fs.readFileSync(cachePath);
+  } catch {
+    return null;
+  }
+
+  const expectedSig = computeDbMacroInputSignature(priorTrackedFiles);
+  const payloadHash = sha256Buffer(compressed);
+  const sidecar = readSidecar(macroCacheSigFilePath(rootDir));
+  const sidecarValid = sidecar !== null && sidecar.payloadHash === payloadHash;
+  if (sidecarValid && sidecar.dbMacroInputSig !== expectedSig) {
+    // Verified sidecar proves signature mismatch without gunzipping/parsing.
+    return null;
+  }
+
   let parsed: PersistedMacroCache;
   try {
-    const compressed = fs.readFileSync(cachePath);
     const json = zlib.gunzipSync(compressed).toString('utf8');
     parsed = JSON.parse(json) as PersistedMacroCache;
   } catch {
@@ -213,8 +311,8 @@ export async function tryLoadIncrementalMacroCache(
     return null;
   }
 
-  const expectedSig = computeDbMacroInputSignature(priorTrackedFiles);
-  if (parsed.dbMacroInputSig !== expectedSig) return null;
+  const effectiveSig = sidecarValid ? sidecar.dbMacroInputSig : parsed.dbMacroInputSig;
+  if (effectiveSig !== expectedSig) return null;
 
   const perFile = new Map<string, MacroContribution>();
   for (const [fp, part] of Object.entries(parsed.perFile)) {
@@ -282,6 +380,7 @@ export async function tryLoadIncrementalMacroCache(
     deltaMergeMs,
     scannedFiles,
     contributionChanged,
+    payloadHash,
   };
 }
 
@@ -298,5 +397,10 @@ export async function updateMacroCacheForRemovals(
   if (!removedFiles.some(isMacroSource)) return false;
   const loaded = await tryLoadIncrementalMacroCache(rootDir, priorTrackedFiles, [], removedFiles);
   if (!loaded) return false;
+  if (!loaded.contributionChanged) {
+    if (updateMacroCacheSignature(rootDir, postTrackedFiles, loaded.payloadHash)) {
+      return true;
+    }
+  }
   return saveMacroCache(rootDir, postTrackedFiles, loaded.perFile, loaded.context);
 }

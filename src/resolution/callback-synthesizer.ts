@@ -2449,6 +2449,7 @@ export async function synthesizeCallbackEdges(
   options: {
     replaceExisting?: boolean;
     onPassComplete?: (passName: string) => void;
+    onParallelWaveComplete?: () => Promise<void> | void;
     synthPool?: ParallelSynthPool | null;
     minParallelMemoryBytes?: number;
   } = {},
@@ -2665,6 +2666,7 @@ export async function synthesizeCallbackEdges(
       }
     }
   }
+  await options.onParallelWaveComplete?.();
 
   queries.beginSynthesisEdgeStaging();
   try {

@@ -42,6 +42,11 @@ export class IndexedNameLookup {
     return found;
   }
 
+  /** Read cached membership without mutating probe/hit diagnostic counters. */
+  peek(name: string): boolean | undefined {
+    return this.cache.get(name);
+  }
+
   get size(): number { return this.cache.size; }
 
   /** Checked between references; a single reference is never interrupted. */

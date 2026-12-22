@@ -37,7 +37,7 @@ import { estimateExtractionBytes, resolveParseBufferBudget } from './extraction-
 import { memoryBudgetBytes } from '../resolution/memory-budget';
 import type { CppMacroDefinition } from './declaration-macros';
 import { buildMacroContext, formatMacroScanMetrics, isMacroSource, type MacroContribution, type ParserMacroContext } from './macro-scan';
-import { isMacroCacheEnabled, saveMacroCache, tryLoadIncrementalMacroCache, updateMacroCacheForRemovals } from './macro-cache';
+import { isMacroCacheEnabled, saveMacroCache, tryLoadIncrementalMacroCache, updateMacroCacheForRemovals, updateMacroCacheSignature } from './macro-cache';
 import { isRetryableParseWorkerError } from './wasm-errors';
 import { detectGeneratedFile } from '../upstream-explore/extraction/generated-detection';
 import {
@@ -158,7 +158,7 @@ const PARSE_TIMEOUT_MS = resolveParseTimeoutMs(process.env.CODEGRAPH_PARSE_TIMEO
  * V8 isolate by terminating the worker thread and spawning a fresh one.
  * This interval balances memory usage against the cost of reloading grammars.
  */
-const WORKER_RECYCLE_INTERVAL = 250;
+const WORKER_RECYCLE_INTERVAL = 2_000;
 
 /**
  * Progress callback for indexing operations
@@ -715,8 +715,21 @@ function runScanGit(
  * embedded repo is its own git boundary, so we re-run `git ls-files` inside it.
  * (See issue #193.)
  */
+function resolveGitTimeoutMs(envVar: string, fallbackMs: number): number {
+  const configured = Number(process.env[envVar]);
+  return Number.isFinite(configured) && configured >= 1_000 ? Math.floor(configured) : fallbackMs;
+}
+
 function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, diagnostics?: ScanDiagnostics): void {
-  const gitOpts = { cwd: repoDir, encoding: 'utf-8' as const, timeout: 30000, maxBuffer: 50 * 1024 * 1024, stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'], windowsHide: true };
+  const gitOpts = {
+    cwd: repoDir,
+    encoding: 'utf-8' as const,
+    timeout: resolveGitTimeoutMs('CODEGRAPH_GIT_SCAN_TIMEOUT_MS', 180_000),
+    maxBuffer: 128 * 1024 * 1024,
+    stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+  };
 
   // Tracked files. --recurse-submodules pulls in files from active submodules,
   // which the index would otherwise represent only as a commit pointer.
@@ -843,8 +856,13 @@ function getGitVisibleFiles(rootDir: string, diagnostics?: ScanDiagnostics): Set
         rootIgnore: ig,
         readPatterns: readGitignorePatterns,
         git: args => runScanGit(args, {
-          cwd: rootDir, encoding: 'utf-8', timeout: 30000, maxBuffer: 50 * 1024 * 1024,
-          stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+          cwd: rootDir,
+          encoding: 'utf-8',
+          timeout: resolveGitTimeoutMs('CODEGRAPH_GIT_SCAN_TIMEOUT_MS', 180_000),
+          maxBuffer: 128 * 1024 * 1024,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
         }, diagnostics),
         supplement: () => scanDirectoryWalk(rootDir, undefined, diagnostics, {
           roots, rejectSymlinks: true, rootIgnore: ig,
@@ -926,7 +944,15 @@ function getGitChangedFiles(rootDir: string): GitChanges | null {
     const output = execFileSync(
       'git',
       ['status', '--porcelain', '--no-renames'],
-      { cwd: rootDir, encoding: 'utf-8', timeout: 10000, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }
+      {
+        cwd: rootDir,
+        encoding: 'utf-8',
+        timeout: resolveGitTimeoutMs('CODEGRAPH_GIT_STATUS_TIMEOUT_MS', 60_000),
+        maxBuffer: 32 * 1024 * 1024,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+      }
     );
 
     const modified: string[] = [];
@@ -1612,6 +1638,7 @@ export class ExtractionOrchestrator {
    */
   private globalMacroNames: Set<string> | null = null;
   private globalMacroPerFile: Map<string, MacroContribution> | null = null;
+  private macroCacheUnchangedPayloadHash: string | null = null;
   // Project-wide bodyless object-like macro names (`#define NAME` with empty
   // body, NOT function-like). Collected in the same pre-scan as
   // globalMacroNames and passed to extractFromSource so the C/C++ preParse
@@ -1660,6 +1687,7 @@ export class ExtractionOrchestrator {
     this.globalBodylessMacroNames = null;
     this.globalMacroDefinitions = null;
     this.globalMacroPerFile = null;
+    this.macroCacheUnchangedPayloadHash = null;
   }
 
   private invalidateMacroContext(filePath: string, definesMacro = true): void {
@@ -1681,6 +1709,7 @@ export class ExtractionOrchestrator {
       this.globalBodylessMacroNames = null;
       this.globalMacroDefinitions = null;
       this.globalMacroPerFile = null;
+      this.macroCacheUnchangedPayloadHash = null;
     }
   }
 
@@ -1812,6 +1841,7 @@ export class ExtractionOrchestrator {
         this.globalBodylessMacroNames = cached.context.bodyless;
         this.globalMacroDefinitions = cached.context.definitions;
         this.globalMacroPerFile = cached.perFile;
+        this.macroCacheUnchangedPayloadHash = !cached.contributionChanged ? cached.payloadHash : null;
         return cached.context.names;
       }
     }
@@ -1832,6 +1862,7 @@ export class ExtractionOrchestrator {
     this.globalBodylessMacroNames = context.bodyless;
     this.globalMacroDefinitions = context.definitions;
     this.globalMacroPerFile = context.perFile ?? null;
+    this.macroCacheUnchangedPayloadHash = null;
     if (cLikeFiles.length) onBuilt?.(context);
     return context.names;
   }
@@ -1940,6 +1971,7 @@ export class ExtractionOrchestrator {
     this.globalBodylessMacroNames = null;
     this.globalMacroDefinitions = null;
     this.globalMacroPerFile = null;
+    this.macroCacheUnchangedPayloadHash = null;
     const globalMacroNames = await this.ensureGlobalMacroNames(files, verbose ? log : undefined, options?.rebuild?.onMacroContext);
     const globalBodylessMacroNames = this.globalBodylessMacroNames!;
     const globalMacroDefinitions = this.globalMacroDefinitions!;
@@ -3815,6 +3847,7 @@ export class ExtractionOrchestrator {
           this.globalBodylessMacroNames = prepared.macros.bodyless;
           this.globalMacroDefinitions = prepared.macros.definitions;
           this.globalMacroPerFile = null;
+          this.macroCacheUnchangedPayloadHash = null;
         }
         const macros = this.ensureGlobalMacroNames(
           this.globalMacroNames === null ? getContextFiles() : undefined,
@@ -4259,11 +4292,21 @@ export class ExtractionOrchestrator {
         this.globalBodylessMacroNames &&
         this.globalMacroDefinitions
       ) {
-        saveMacroCache(this.rootDir, this.queries.getAllFiles(), this.globalMacroPerFile, {
-          names: this.globalMacroNames,
-          bodyless: this.globalBodylessMacroNames,
-          definitions: this.globalMacroDefinitions,
-        });
+        const postTrackedFiles = this.queries.getAllFiles();
+        const sigUpdated =
+          this.macroCacheUnchangedPayloadHash !== null &&
+          updateMacroCacheSignature(
+            this.rootDir,
+            postTrackedFiles,
+            this.macroCacheUnchangedPayloadHash,
+          );
+        if (!sigUpdated) {
+          saveMacroCache(this.rootDir, postTrackedFiles, this.globalMacroPerFile, {
+            names: this.globalMacroNames,
+            bodyless: this.globalBodylessMacroNames,
+            definitions: this.globalMacroDefinitions,
+          });
+        }
       }
     } else if (
       filesRemoved > 0 &&
@@ -4417,11 +4460,23 @@ export class ExtractionOrchestrator {
     }
 
     // Find added and modified files
+    const nowMs = Date.now();
+    const RACY_CLEAN_WINDOW_MS = 2_000;
     for (const filePath of currentFiles) {
+      const tracked = trackedMap.get(filePath);
       let content: string;
       try {
         const fullPath = validatePathWithinRoot(this.rootDir, filePath, true);
         if (!fullPath) throw new Error('Source outside configured roots: ' + filePath);
+        if (
+          !options.verifySource &&
+          tracked &&
+          Math.abs(nowMs - tracked.modifiedAt) > RACY_CLEAN_WINDOW_MS &&
+          Math.abs(nowMs - tracked.indexedAt) > RACY_CLEAN_WINDOW_MS
+        ) {
+          const st = fs.statSync(fullPath);
+          if (matchesTrackedStat(st, tracked)) continue;
+        }
         content = fs.readFileSync(fullPath, 'utf-8');
       } catch (error) {
         if (options.verifySource) {
@@ -4435,7 +4490,6 @@ export class ExtractionOrchestrator {
       }
 
       const contentHash = hashContent(content);
-      const tracked = trackedMap.get(filePath);
 
       if (!tracked) {
         added.push(filePath);

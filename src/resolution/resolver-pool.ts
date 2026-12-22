@@ -156,7 +156,11 @@ export class ResolverPool {
    * Create a pool only when the compiled worker exists and node:sqlite is in
    * use. Returning null is an intentional sequential fallback.
    */
-  static tryCreate(dbPath: string, projectRoot: string): ResolverPool | null {
+  static tryCreate(
+    dbPath: string,
+    projectRoot: string,
+    options?: { beforeStart?: () => void; maxWorkers?: number }
+  ): ResolverPool | null {
     if (process.env.CODEGRAPH_NO_PARALLEL_RESOLVE === '1') return null;
     if (process.env.CODEGRAPH_FORCE_WASM === '1') return null;
 
@@ -172,12 +176,16 @@ export class ResolverPool {
 
     const availableMemoryBytes = memoryBudgetBytes();
     const availableParallelism = os.availableParallelism();
-    const size = resolveResolverPoolSize({
+    const rawSize = resolveResolverPoolSize({
       explicit: process.env.CODEGRAPH_RESOLVE_WORKERS,
       availableParallelism,
       availableMemoryBytes,
       databaseSizeBytes,
     });
+    const size =
+      rawSize !== null && options?.maxWorkers !== undefined
+        ? Math.min(rawSize, Math.max(2, options.maxWorkers))
+        : rawSize;
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
       console.error(
         `[resolve-pool] ${size === null ? 'disabled' : `workers=${size}`} ` +
@@ -186,6 +194,8 @@ export class ResolverPool {
       );
     }
     if (size === null) return null;
+
+    options?.beforeStart?.();
 
     try {
       return new ResolverPool(workerScript, dbPath, projectRoot, size);
@@ -441,11 +451,20 @@ export class ResolverPool {
     const member = this.workers.reduce((a, b) => (b.busy < a.busy ? b : a));
     const id = this.nextId++;
     member.busy++;
-    const timeoutMs = Math.max(resolverTaskTimeoutMs(), 300_000);
+    const configuredSynth = Number.parseInt(process.env.CODEGRAPH_SYNTH_TIMEOUT_MS ?? '', 10);
+    const defaultSynthTimeout = Math.max(resolverTaskTimeoutMs(), 600_000);
+    const timeoutMs =
+      Number.isFinite(configuredSynth) && configuredSynth > 0
+        ? configuredSynth
+        : defaultSynthTimeout;
     return new Promise<SynthPassResult>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (!this.synthWaiters.delete(id)) return;
         member.busy = Math.max(0, member.busy - 1);
+        // Immediately terminate the timed-out worker so it cannot keep running
+        // in the background competing with the main-thread retry for CPU/RAM/I/O.
+        member.retired = true;
+        void member.worker.terminate().catch(() => undefined);
         const error = new Error(`resolver worker synth '${passName}' timed out after ${timeoutMs}ms`);
         this.fail(error);
         reject(error);

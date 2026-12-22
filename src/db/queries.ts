@@ -431,6 +431,7 @@ export class QueryBuilder {
     getUnresolvedByName?: SqliteStatement;
     getPendingSupertypes?: SqliteStatement;
     getNodesByName?: SqliteStatement;
+    countNodesByName?: SqliteStatement;
     getNodesByQualifiedNameExact?: SqliteStatement;
     getSupertypeNodesByName?: SqliteStatement;
     getSupertypeNodesByQualifiedName?: SqliteStatement;
@@ -1342,6 +1343,15 @@ export class QueryBuilder {
     // the first equally ranked candidate, so use stable symbol order rather
     // than insertion order (which made comment-only sync change targets).
     return rows.map(rowToNode).sort(compareNodesDeterministically);
+  }
+
+  /** Fast covering-index count of nodes sharing `name` (uses idx_nodes_name). */
+  countNodesByName(name: string): number {
+    if (!this.stmts.countNodesByName) {
+      this.stmts.countNodesByName = this.db.prepare('SELECT COUNT(*) AS c FROM nodes WHERE name = ?');
+    }
+    const row = this.stmts.countNodesByName.get(name) as { c: number } | undefined;
+    return row?.c ?? 0;
   }
 
   /** Fetch only eligible type nodes, before constructing/sorting Node objects. */
@@ -3705,7 +3715,7 @@ WHERE e.kind = 'imports'
           `DELETE FROM unresolved_refs
            WHERE status = 'pending'
              AND reference_kind = 'calls'
-             AND language IN ('c', 'cpp')
+             AND language IN ('c', 'cpp', 'objc')
              AND reference_name IN (SELECT name FROM temp._pure_cpp_macro_names)`
         )
         .run().changes;
@@ -4040,45 +4050,70 @@ WHERE e.kind = 'imports'
     // Groups failing this necessary condition unconditionally return `null` from
     // `refineCppOverload` regardless of active macros, so invalidating them or
     // re-queueing their `status='failed'` refs can never change any resolution result.
-    const candidateGroups = this.db.prepare(`
-      SELECT qualified_name, file_path, start_line, start_column, name
-      FROM nodes
-      WHERE language='cpp' AND (kind='function' OR (kind='method' AND is_static=1))
-      GROUP BY qualified_name, file_path, start_line, start_column
-      HAVING COUNT(*)>1
+    // Drive from `idx_nodes_file_line` as a covering index scan first so lines
+    // with a single node (99%+ of rows) never touch the `nodes` table heap, and
+    // fetch all member columns in the same query instead of N+1 per-group probes.
+    const groupedRows = this.db.prepare(`
+      WITH multi_anchors AS (
+        SELECT file_path, start_line
+        FROM nodes
+        GROUP BY file_path, start_line
+        HAVING COUNT(*) > 1
+      ),
+      candidate_groups AS (
+        SELECT n.qualified_name, n.file_path, n.start_line, n.start_column, n.name
+        FROM multi_anchors a
+        JOIN nodes n ON n.file_path = a.file_path AND n.start_line = a.start_line
+        WHERE n.language='cpp' AND (n.kind='function' OR (n.kind='method' AND n.is_static=1))
+        GROUP BY n.qualified_name, n.file_path, n.start_line, n.start_column
+        HAVING COUNT(*)>1
+      )
+      SELECT
+        g.qualified_name AS g_qn,
+        g.file_path AS g_file,
+        g.start_line AS g_line,
+        g.start_column AS g_col,
+        g.name AS g_name,
+        n.id, n.name, n.qualified_name, n.signature, n.is_declaration, n.type_parameters, n.kind, n.is_static
+      FROM candidate_groups g
+      JOIN nodes n
+        ON n.file_path = g.file_path
+       AND n.start_line = g.start_line
+       AND n.start_column = g.start_column
+       AND n.qualified_name = g.qualified_name
+       AND n.language = 'cpp'
+       AND n.kind IN ('function','method')
     `).all() as Array<{
-      qualified_name: string;
-      file_path: string;
-      start_line: number;
-      start_column: number;
+      g_qn: string;
+      g_file: string;
+      g_line: number;
+      g_col: number;
+      g_name: string;
+      id: string;
       name: string;
+      qualified_name: string;
+      signature: string | null;
+      is_declaration: number | null;
+      type_parameters: string | null;
+      kind: string;
+      is_static: number | null;
     }>;
 
-    const findGroupNodes = this.db.prepare(`
-      SELECT id, name, qualified_name, signature, is_declaration, type_parameters, kind, is_static
-      FROM nodes
-      WHERE language='cpp' AND kind IN ('function','method')
-        AND qualified_name=? AND file_path=? AND start_line=? AND start_column=?
-    `);
+    const groupsMap = new Map<string, { name: string; rows: typeof groupedRows }>();
+    for (const r of groupedRows) {
+      const gKey = `${r.g_file}\0${r.g_line}\0${r.g_col}\0${r.g_qn}`;
+      let bucket = groupsMap.get(gKey);
+      if (!bucket) {
+        bucket = { name: r.g_name, rows: [] };
+        groupsMap.set(gKey, bucket);
+      }
+      bucket.rows.push(r);
+    }
+
     const targetIds: string[] = [];
     const groupNames = new Set<string>();
-    for (const g of candidateGroups) {
-      const rawNodes = findGroupNodes.all(
-        g.qualified_name,
-        g.file_path,
-        g.start_line,
-        g.start_column,
-      ) as Array<{
-        id: string;
-        name: string;
-        qualified_name: string;
-        signature: string | null;
-        is_declaration: number | null;
-        type_parameters: string | null;
-        kind: string;
-        is_static: number | null;
-      }>;
-      const eligibilityNodes: CppOverloadEligibilityNode[] = rawNodes.map((r) => ({
+    for (const group of groupsMap.values()) {
+      const eligibilityNodes: CppOverloadEligibilityNode[] = group.rows.map((r) => ({
         name: r.name,
         qualifiedName: r.qualified_name,
         signature: r.signature ?? undefined,
@@ -4088,8 +4123,8 @@ WHERE e.kind = 'imports'
         isStatic: Boolean(r.is_static),
       }));
       if (!isCppOverloadGroupEligible(eligibilityNodes)) continue;
-      groupNames.add(g.name);
-      for (const r of rawNodes) targetIds.push(r.id);
+      groupNames.add(group.name);
+      for (const r of group.rows) targetIds.push(r.id);
     }
 
     if (targetIds.length === 0) {
@@ -4504,48 +4539,119 @@ WHERE e.kind = 'imports'
    * Get graph statistics
    */
   getStats(): GraphStats {
-    // Single query for all three aggregate counts
-    const counts = this.db.prepare(`
-      SELECT
-        (SELECT COUNT(*) FROM nodes) AS node_count,
-        (SELECT COUNT(*) FROM edges) AS edge_count,
-        (SELECT COUNT(*) FROM files) AS file_count
-    `).get() as { node_count: number; edge_count: number; file_count: number };
-
+    // Derive total counts from the GROUP BY scans directly instead of running
+    // three additional full-table COUNT(*) queries on multi-million-row tables.
     const nodesByKind = {} as Record<NodeKind, number>;
+    let nodeCount = 0;
     const nodeKindRows = this.db
       .prepare('SELECT kind, COUNT(*) as count FROM nodes GROUP BY kind')
       .all() as Array<{ kind: string; count: number }>;
     for (const row of nodeKindRows) {
       nodesByKind[row.kind as NodeKind] = row.count;
+      nodeCount += row.count;
     }
 
     const edgesByKind = {} as Record<EdgeKind, number>;
+    let edgeCount = 0;
     const edgeKindRows = this.db
       .prepare('SELECT kind, COUNT(*) as count FROM edges GROUP BY kind')
       .all() as Array<{ kind: string; count: number }>;
     for (const row of edgeKindRows) {
       edgesByKind[row.kind as EdgeKind] = row.count;
+      edgeCount += row.count;
     }
 
     const filesByLanguage = {} as Record<Language, number>;
+    let fileCount = 0;
     const languageRows = this.db
       .prepare('SELECT language, COUNT(*) as count FROM files GROUP BY language')
       .all() as Array<{ language: string; count: number }>;
     for (const row of languageRows) {
       filesByLanguage[row.language as Language] = row.count;
+      fileCount += row.count;
     }
 
     return {
-      nodeCount: counts.node_count,
-      edgeCount: counts.edge_count,
-      fileCount: counts.file_count,
+      nodeCount,
+      edgeCount,
+      fileCount,
       nodesByKind,
       edgesByKind,
       filesByLanguage,
       dbSizeBytes: 0, // Set by caller using DatabaseConnection.getSize()
       lastUpdated: Date.now(),
     };
+  }
+
+  /**
+   * Load the cached project-wide C++ namespace-opening macro summary when the
+   * database's macro evidence fingerprint is clean and matches the stored entry.
+   */
+  getCppNamespaceMacrosCache(): {
+    openers: Array<[string, string[]]>;
+    openerFns: string[];
+    closers: Array<[string, number]>;
+    aliases: Array<[string, string]>;
+  } | null {
+    const macroEvidence = this.getMetadata('resolution:cpp-macro-evidence-v1');
+    if (!macroEvidence || this.getMetadata('resolution:cpp-macro-evidence-clean-v1') !== macroEvidence) {
+      return null;
+    }
+    const raw = this.getMetadata('resolution:cpp-namespace-macros-v1');
+    if (!raw) return null;
+    const parsed = safeJsonParse<{
+      evidence?: string;
+      openers?: Array<[string, string[]]>;
+      openerFns?: string[];
+      closers?: Array<[string, number]>;
+      aliases?: Array<[string, string]>;
+    } | null>(raw, null);
+    if (
+      !parsed ||
+      parsed.evidence !== macroEvidence ||
+      !Array.isArray(parsed.openers) ||
+      !Array.isArray(parsed.openerFns) ||
+      !Array.isArray(parsed.closers) ||
+      !Array.isArray(parsed.aliases)
+    ) {
+      return null;
+    }
+    return {
+      openers: parsed.openers,
+      openerFns: parsed.openerFns,
+      closers: parsed.closers,
+      aliases: parsed.aliases,
+    };
+  }
+
+  /**
+   * Persist the compact C++ namespace-opening macro summary tied to the active
+   * clean macro evidence fingerprint. Best-effort no-op on read-only connections.
+   */
+  saveCppNamespaceMacrosCache(snapshot: {
+    openers: Array<[string, string[]]>;
+    openerFns: string[];
+    closers: Array<[string, number]>;
+    aliases: Array<[string, string]>;
+  }): void {
+    const macroEvidence = this.getMetadata('resolution:cpp-macro-evidence-v1');
+    if (!macroEvidence || this.getMetadata('resolution:cpp-macro-evidence-clean-v1') !== macroEvidence) {
+      return;
+    }
+    try {
+      this.setMetadata(
+        'resolution:cpp-namespace-macros-v1',
+        JSON.stringify({
+          evidence: macroEvidence,
+          openers: snapshot.openers,
+          openerFns: snapshot.openerFns,
+          closers: snapshot.closers,
+          aliases: snapshot.aliases,
+        }),
+      );
+    } catch {
+      // Read-only workers / query connections ignore persistence cleanly.
+    }
   }
 
   // ===========================================================================

@@ -44,6 +44,24 @@ import {
 import { timeStage } from './resolve-profile';
 import { LRUCache } from './lru-cache';
 
+const DEFAULT_AMBIGUOUS_NAME_CEILING = 500;
+function resolveAmbiguousNameCeiling(): number {
+  const raw = process.env.CODEGRAPH_AMBIGUOUS_NAME_CEILING;
+  if (!raw) return DEFAULT_AMBIGUOUS_NAME_CEILING;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_AMBIGUOUS_NAME_CEILING;
+}
+const AMBIGUOUS_NAME_CEILING = resolveAmbiguousNameCeiling();
+
+/** GoogleTest case-definition macros (`TEST_F(Fixture, Name) { ... }`). */
+export const GTEST_CASE_MACROS: ReadonlySet<string> = new Set([
+  'TEST',
+  'TEST_F',
+  'TEST_P',
+  'TYPED_TEST',
+  'TYPED_TEST_P',
+]);
+
 const CPP_CALLABLE_TARGET_KINDS: ReadonlySet<string> = new Set([
   'function',
   'method',
@@ -674,8 +692,48 @@ export function matchByExactName(
   ref: UnresolvedRef,
   context: ResolutionContext
 ): ResolvedRef | null {
+  // GoogleTest case-definition macros (`TEST_F(Fixture, Name) { ... }`) are
+  // preserved as `function` nodes named literally `TEST_F` in C++, producing
+  // 180k+ same-named nodes on Chromium. A bare `calls` reference to one (e.g.
+  // from ObjC++ `.mm` test files or unexpanded macros) is a macro expansion,
+  // never a real call to an unrelated test function across the codebase.
+  if (
+    ref.referenceKind === 'calls' &&
+    (ref.language === 'c' || ref.language === 'cpp' || ref.language === 'objc') &&
+    GTEST_CASE_MACROS.has(ref.referenceName) &&
+    isPruneMacroCallsEnabled()
+  ) {
+    return null;
+  }
+
+  if (context.isAbsentName?.(ref.referenceName)) {
+    return null;
+  }
+
+  // Avoid hydrating mega-cardinality candidate arrays (e.g. 10k-190k rows) from
+  // SQLite when only a same-file definition can disambiguate them. Keep C/C++
+  // type/inheritance/instantiation refs on the concrete-definition filter path
+  // because hundreds of `class Foo;` forward declarations can surround a single
+  // concrete definition (the post-gate AMBIGUOUS_NAME_CEILING check below still
+  // bounds concrete ties).
+  const mayHaveCppForwardDecls =
+    (ref.language === 'c' || ref.language === 'cpp') &&
+    (isCppTypeRef(ref) || isCppInheritance(ref) || ref.referenceKind === 'instantiates');
+  let namedNodes: Node[];
+  const totalCount = mayHaveCppForwardDecls ? undefined : context.countNodesByName?.(ref.referenceName);
+  if (totalCount !== undefined && totalCount > AMBIGUOUS_NAME_CEILING) {
+    namedNodes = context
+      .getNodesInFile(ref.filePath)
+      .filter((n) => n.name === ref.referenceName);
+    if (namedNodes.length === 0) {
+      return null;
+    }
+  } else {
+    namedNodes = context.getNodesByName(ref.referenceName);
+  }
+
   let rawCandidates = applyCppVisibilityGate(
-    applyCppMemberScopeGate(applyReferenceGates(context.getNodesByName(ref.referenceName), ref), ref, context),
+    applyCppMemberScopeGate(applyReferenceGates(namedNodes, ref), ref, context),
     ref,
     context,
   );
@@ -718,8 +776,18 @@ export function matchByExactName(
     };
   }
 
+  // Ubiquitous-name ceiling (#999): if > AMBIGUOUS_NAME_CEILING candidates
+  // remain (e.g. when `countNodesByName` is unavailable on mock contexts),
+  // resolve only against same-file definitions rather than O(K) scoring.
+  let pool = candidates;
+  if (pool.length > AMBIGUOUS_NAME_CEILING) {
+    const sameFile = pool.filter((c) => c.filePath === ref.filePath);
+    if (sameFile.length === 0) return null;
+    pool = sameFile;
+  }
+
   // Multiple matches - try to narrow down
-  const bestMatch = findBestMatch(ref, candidates, context);
+  const bestMatch = pool.length === 1 ? pool[0]! : findBestMatch(ref, pool, context);
   if (bestMatch) {
     // Lower confidence when the match is from a distant/unrelated module
     const proximity = computePathProximity(ref.filePath, bestMatch.filePath);
@@ -956,6 +1024,26 @@ function matchCppMacroNamespaced(
   lookupName: string,
   context: ResolutionContext,
 ): ResolvedRef | null {
+  // Trailing symbol name never changes under head-segment namespace alias
+  // expansion (`py::str` -> `pybind11::str`). Check existence before invoking
+  // expensive project-wide macro scans or transitive `#include` graph walks.
+  const name = lookupName.slice(lookupName.lastIndexOf('::') + 2);
+  if (!/^[A-Za-z_~]\w*$/.test(name)) return null;
+  if (context.isAbsentName?.(name)) return null;
+
+  const dropLowValueRef = ref.referenceKind === 'references' && isRefTargetGateEnabled();
+  const typeRefOnly = isCppTypeRef(ref);
+  const eligible: Node[] = [];
+  for (const n of context.getNodesByName(name)) {
+    if (n.language !== 'cpp' && n.language !== 'c') continue;
+    if (!MACRO_NS_ALLOWED_KINDS.has(n.kind)) continue;
+    if (typeRefOnly && (!CPP_TYPE_TARGET_KINDS.has(n.kind) || n.id === ref.fromNodeId)) continue;
+    if (dropLowValueRef && CPP_LOW_VALUE_REF_TARGET_KINDS.has(n.kind)) continue;
+    if (ref.referenceKind === 'instantiates' && !isValidInstantiationTarget(n, ref)) continue;
+    eligible.push(n);
+  }
+  if (eligible.length === 0) return null;
+
   let target = lookupName;
   const head = target.slice(0, target.indexOf('::'));
   const alias = cppNamespaceAliasesForFile(ref.filePath, context).get(head);
@@ -972,18 +1060,8 @@ function matchCppMacroNamespaced(
     (hasCppFunctionMacroNamespaces(context) || cppMacroNamespaceHeadSet(context).has(targetHead));
   if (!alias && !canUseMacroPrefix) return null;
 
-  const name = target.slice(target.lastIndexOf('::') + 2);
-  if (!/^[A-Za-z_~]\w*$/.test(name)) return null;
-
   const matches: Node[] = [];
-  const dropLowValueRef = ref.referenceKind === 'references' && isRefTargetGateEnabled();
-  const typeRefOnly = isCppTypeRef(ref);
-  for (const n of context.getNodesByName(name)) {
-    if (n.language !== 'cpp' && n.language !== 'c') continue;
-    if (!MACRO_NS_ALLOWED_KINDS.has(n.kind)) continue;
-    if (typeRefOnly && (!CPP_TYPE_TARGET_KINDS.has(n.kind) || n.id === ref.fromNodeId)) continue;
-    if (dropLowValueRef && CPP_LOW_VALUE_REF_TARGET_KINDS.has(n.kind)) continue;
-    if (ref.referenceKind === 'instantiates' && !isValidInstantiationTarget(n, ref)) continue;
+  for (const n of eligible) {
     if (alias && n.qualifiedName === target) {
       matches.push(n);
       continue;
@@ -2317,6 +2395,16 @@ export function matchMethodCall(
 
   const [, objectOrClass, methodName] = match;
 
+  // In C/C++/ObjC, every method call resolves to a node whose exact name is
+  // `methodName`. When no node in the index has that name (e.g. external STL or
+  // generated protobuf methods), skip receiver typing and all class strategies.
+  if (
+    (ref.language === 'cpp' || ref.language === 'c' || ref.language === 'objc') &&
+    context.isAbsentName?.(methodName!)
+  ) {
+    return null;
+  }
+
   if (ref.language === 'cpp' && colonMatch) {
     const aliased = resolveCppAliasedType(objectOrClass!, ref, context);
     if (aliased === null) return null;
@@ -2431,22 +2519,63 @@ export function matchMethodCall(
     }
   }
 
+  // On real SQLite-backed contexts (`getMethodMatches` present), pre-index
+  // candidate methods for `methodName` by `filePath` so Strategy 1 & Strategy 2
+  // never issue hundreds/thousands of `getNodesInFile(classNode.filePath)`
+  // queries (which thrash `nodeCache` on ubiquitous class names like `Profile`).
+  // When `methodName` itself exceeds AMBIGUOUS_NAME_CEILING (e.g. `empty`,
+  // `size`, `begin`, `end` with 10k+ methods), avoid hydrating all rows —
+  // Strategy 1/2 only touch `getNodesInFile` if the receiver class actually
+  // exists, and Strategy 3 bails immediately.
+  const useIndexedMethodScan = Boolean(context.getMethodMatches);
+  const methodNameCount = methodName ? context.countNodesByName?.(methodName) : undefined;
+  const ubiquitousMethodName =
+    methodNameCount !== undefined && methodNameCount > AMBIGUOUS_NAME_CEILING;
+  let preloadedMethodCandidates: Node[] | null = null;
+  let methodsByFile: Map<string, Node[]> | null = null;
+  if (useIndexedMethodScan && methodName && !ubiquitousMethodName) {
+    if (context.isAbsentName?.(methodName)) return null;
+    preloadedMethodCandidates = context.getNodesByName(methodName);
+    let anyMethod = false;
+    for (const candidate of preloadedMethodCandidates) {
+      if (candidate.kind !== 'method' || candidate.name !== methodName) continue;
+      anyMethod = true;
+      methodsByFile ??= new Map<string, Node[]>();
+      const bucket = methodsByFile.get(candidate.filePath);
+      if (bucket) bucket.push(candidate);
+      else methodsByFile.set(candidate.filePath, [candidate]);
+    }
+    if (!anyMethod) return null;
+  }
+
+  const findClassMethodInFile = (classNode: Node): Node | undefined => {
+    if (methodsByFile) {
+      const bucket = methodsByFile.get(classNode.filePath);
+      if (!bucket) return undefined;
+      for (let i = 0; i < bucket.length; i++) {
+        const candidate = bucket[i]!;
+        if (candidate.qualifiedName.includes(classNode.name)) return candidate;
+      }
+      return undefined;
+    }
+    const nodesInFile = context.getNodesInFile(classNode.filePath);
+    return nodesInFile.find(
+      (n) =>
+        n.kind === 'method' &&
+        n.name === methodName &&
+        n.qualifiedName.includes(classNode.name)
+    );
+  };
+
   // Strategy 1: Direct class name match (existing logic)
   const classCandidates = context.getNodesByName(objectOrClass!);
 
   for (const classNode of classCandidates) {
     if (classNode.kind === 'class' || classNode.kind === 'struct' || classNode.kind === 'interface') {
-      // Skip cross-language class matches
-      if (classNode.language !== ref.language) continue;
+      // Skip cross-language class matches and C/C++ forward declarations (no body/methods)
+      if (classNode.language !== ref.language || isCppForwardTypeDecl(classNode)) continue;
 
-      const nodesInFile = context.getNodesInFile(classNode.filePath);
-      const methodNode = nodesInFile.find(
-        (n) =>
-          n.kind === 'method' &&
-          n.name === methodName &&
-          n.qualifiedName.includes(classNode.name)
-      );
-
+      const methodNode = findClassMethodInFile(classNode);
       if (methodNode) {
         return {
           original: ref,
@@ -2465,17 +2594,10 @@ export function matchMethodCall(
     const fuzzyClassCandidates = context.getNodesByName(capitalizedReceiver);
     for (const classNode of fuzzyClassCandidates) {
       if (classNode.kind === 'class' || classNode.kind === 'struct' || classNode.kind === 'interface') {
-        // Skip cross-language class matches
-        if (classNode.language !== ref.language) continue;
+        // Skip cross-language class matches and C/C++ forward declarations (no body/methods)
+        if (classNode.language !== ref.language || isCppForwardTypeDecl(classNode)) continue;
 
-        const nodesInFile = context.getNodesInFile(classNode.filePath);
-        const methodNode = nodesInFile.find(
-          (n) =>
-            n.kind === 'method' &&
-            n.name === methodName &&
-            n.qualifiedName.includes(classNode.name)
-        );
-
+        const methodNode = findClassMethodInFile(classNode);
         if (methodNode) {
           return {
             original: ref,
@@ -2492,7 +2614,15 @@ export function matchMethodCall(
   // name similarity with the containing class. Handles abbreviated variable
   // names like permissionEngine → PermissionRuleEngine.
   if (methodName) {
-    const methodCandidates = context.getNodesByName(methodName!);
+    if (ubiquitousMethodName) {
+      return null;
+    }
+    const methodCandidates = preloadedMethodCandidates ?? context.getNodesByName(methodName!);
+    // Ubiquitous-method ceiling (#999): bail before O(K) scoring when a method
+    // name is re-declared across hundreds of classes (Strategy 1/2 already ran).
+    if (methodCandidates.length > AMBIGUOUS_NAME_CEILING) {
+      return null;
+    }
     let methodCount = 0;
     let sameLanguageCount = 0;
     let singleSameLanguage: Node | undefined;
@@ -2633,16 +2763,28 @@ export function matchMethodCall(
  * Higher score = closer in directory tree.
  */
 function computePathProximity(filePath1: string, filePath2: string): number {
-  const dir1 = filePath1.split('/').slice(0, -1);
-  const dir2 = filePath2.split('/').slice(0, -1);
-
+  let pos1 = 0;
+  let pos2 = 0;
   let shared = 0;
-  for (let i = 0; i < Math.min(dir1.length, dir2.length); i++) {
-    if (dir1[i] === dir2[i]) {
-      shared++;
-    } else {
-      break;
+  // Cap at 6 shared segments since 6 * 15 = 90 already saturates the 80-point cap.
+  while (shared < 6) {
+    const slash1 = filePath1.indexOf('/', pos1);
+    if (slash1 < 0) break;
+    const slash2 = filePath2.indexOf('/', pos2);
+    if (slash2 < 0) break;
+    const len = slash1 - pos1;
+    if (len !== slash2 - pos2) break;
+    let equal = true;
+    for (let i = 0; i < len; i++) {
+      if (filePath1.charCodeAt(pos1 + i) !== filePath2.charCodeAt(pos2 + i)) {
+        equal = false;
+        break;
+      }
     }
+    if (!equal) break;
+    shared++;
+    pos1 = slash1 + 1;
+    pos2 = slash2 + 1;
   }
 
   // Each shared directory segment contributes 15 points, capped at 80
@@ -2667,13 +2809,37 @@ function findBestMatch(
 
   let bestScore = -1;
   let bestNode: Node | null = null;
+  const isCppRef = ref.language === 'c' || ref.language === 'cpp';
   // Cap include-closure scoring to bounded candidate pools so mega-overloaded
   // names (`init`, `reset`, `is_valid` with 1,000+ candidates) never thrash
   // the include/node caches on large C++ repos.
   const checkCppInclude =
-    (ref.language === 'c' || ref.language === 'cpp') &&
+    isCppRef &&
     candidates.length > 1 &&
     candidates.length <= 32;
+
+  // For large candidate pools (`checkCppInclude === false`), a different-file
+  // cross-language-family candidate scores at most:
+  //   - non-C/C++: -80 (lang) + 80 (prox) + 25 (kind) + 10 (exported) = 35
+  //   - C/C++ `calls`: 35 + 15 (non-decl) = 50
+  // Any same-family candidate scores >= 45 (and >= 60 if non-decl or >= 70 if
+  // callable), so dominated cross-family rows can be skipped without scoring.
+  let skipCrossFamilyDiffFile = false;
+  if (candidates.length > 32 && (!isCppRef || ref.referenceKind === 'calls')) {
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i]!;
+      if (!sameLanguageFamily(c.language, ref.language)) continue;
+      if (
+        !isCppRef ||
+        c.isDeclaration !== true ||
+        c.kind === 'function' ||
+        c.kind === 'method'
+      ) {
+        skipCrossFamilyDiffFile = true;
+        break;
+      }
+    }
+  }
 
   // When a caller `#include`s a header that declares a candidate (`api.h`),
   // any definition `.cpp` that ALSO `#include`s that same header (even with a
@@ -2691,10 +2857,21 @@ function findBestMatch(
   }
 
   for (const candidate of candidates) {
-    let score = 0;
+    const sameFile = candidate.filePath === ref.filePath;
+    // Language matching: strongly prefer same language / same language family
+    // (e.g. C `.h` headers included by C++ `.cpp` files), penalize cross-language.
+    let score: number;
+    if (candidate.language === ref.language) {
+      score = 50;
+    } else if (sameLanguageFamily(candidate.language, ref.language)) {
+      score = 45;
+    } else {
+      if (skipCrossFamilyDiffFile && !sameFile) continue;
+      score = -80;
+    }
 
     // Same file bonus
-    if (candidate.filePath === ref.filePath) {
+    if (sameFile) {
       score += 100;
     } else if (
       checkCppInclude &&
@@ -2710,26 +2887,16 @@ function findBestMatch(
     // Directory proximity bonus — strongly prefer same module/package
     score += computePathProximity(ref.filePath, candidate.filePath);
 
-    // Language matching: strongly prefer same language / same language family
-    // (e.g. C `.h` headers included by C++ `.cpp` files), penalize cross-language.
-    if (candidate.language === ref.language) {
-      score += 50;
-    } else if (sameLanguageFamily(candidate.language, ref.language)) {
-      score += 45;
-    } else {
-      score -= 80;
-    }
-
     // For call references, prefer functions/methods, and in C/C++ break ties
     // in favor of definitions over forward declarations.
     if (ref.referenceKind === 'calls') {
       if (candidate.kind === 'function' || candidate.kind === 'method') {
         score += 25;
       }
-      if ((ref.language === 'c' || ref.language === 'cpp') && candidate.isDeclaration !== true) {
+      if (isCppRef && candidate.isDeclaration !== true) {
         score += 15;
       }
-    } else if ((ref.language === 'c' || ref.language === 'cpp') && !isCppForwardTypeDecl(candidate)
+    } else if (isCppRef && !isCppForwardTypeDecl(candidate)
       && (candidate.kind === 'class' || candidate.kind === 'struct' || candidate.kind === 'enum')) {
       // Concrete class/struct/enum definitions always beat forward declarations.
       score += 120;
@@ -2759,7 +2926,7 @@ function findBestMatch(
     }
 
     // Closer line number (within same file)
-    if (candidate.filePath === ref.filePath && candidate.startLine) {
+    if (sameFile && candidate.startLine) {
       const distance = Math.abs(candidate.startLine - ref.line);
       score += Math.max(0, 20 - distance / 10);
     }
@@ -2780,6 +2947,26 @@ export function matchFuzzy(
   ref: UnresolvedRef,
   context: ResolutionContext
 ): ResolvedRef | null {
+  if (
+    ref.referenceKind === 'calls' &&
+    (ref.language === 'c' || ref.language === 'cpp' || ref.language === 'objc') &&
+    GTEST_CASE_MACROS.has(ref.referenceName) &&
+    isPruneMacroCallsEnabled()
+  ) {
+    return null;
+  }
+
+  // `matchFuzzy` only emits a match when a single unique candidate survives.
+  // When the exact-case symbol name already exceeds AMBIGUOUS_NAME_CEILING,
+  // `getNodesByLowerName` would hydrate tens/hundreds of thousands of rows
+  // (e.g. `TEST_F`, `empty`, `size`, `GURL`) only to discard them.
+  if (
+    context.countNodesByName &&
+    context.countNodesByName(ref.referenceName) > AMBIGUOUS_NAME_CEILING
+  ) {
+    return null;
+  }
+
   const lowerName = ref.referenceName.toLowerCase();
 
   // Use pre-built lowercase index for O(1) lookup instead of scanning all nodes
@@ -2839,11 +3026,16 @@ function matchCppImplicitThisCall(
   if (ref.language !== 'cpp' || ref.referenceKind !== 'calls' || !/^\w+$/.test(ref.referenceName)) {
     return null;
   }
-  if (isVisibleCppMacro(ref, context)) return null;
   const caller =
     context.getNodeById?.(ref.fromNodeId) ??
     context.getNodesInFile(ref.filePath).find((n) => n.id === ref.fromNodeId);
   if (!caller || caller.kind !== 'method' || !caller.qualifiedName.includes('::')) {
+    return null;
+  }
+  if (
+    (!context.hasCppFunctionMacroName || context.hasCppFunctionMacroName(ref.referenceName)) &&
+    isVisibleCppMacro(ref, context)
+  ) {
     return null;
   }
   const stripped = stripCppTemplateArguments(caller.qualifiedName);
@@ -2880,6 +3072,14 @@ export function matchReference(
   // and leave symbol imports in all other languages on their normal path.
   if (ref.referenceKind === 'imports' && (ref.language === 'c' || ref.language === 'cpp')) {
     return matchByFilePath(ref, context);
+  }
+  if (
+    ref.referenceKind === 'calls' &&
+    (ref.language === 'c' || ref.language === 'cpp' || ref.language === 'objc') &&
+    GTEST_CASE_MACROS.has(ref.referenceName) &&
+    isPruneMacroCallsEnabled()
+  ) {
+    return null;
   }
   // Try strategies in order of confidence
   let result: ResolvedRef | null;

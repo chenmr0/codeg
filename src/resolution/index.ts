@@ -40,6 +40,7 @@ import {
   clearNameMatcherSupertypeMemos,
   CPP_LOW_VALUE_REF_TARGET_KINDS,
   CPP_TYPE_TARGET_KINDS,
+  GTEST_CASE_MACROS,
 } from './name-matcher';
 import { resolveViaImport, resolveJvmImport, extractImportMappings, extractReExports, loadCppIncludeDirs, clearImportMappingCache, clearImportPathCache, isPhpIncludePathRef } from './import-resolver';
 import { detectFrameworks, isFrameworkEnabled } from './frameworks';
@@ -327,7 +328,7 @@ export class ReferenceResolver {
   // codebases with 20k+ files (see issue: unbounded cache growth).
   private nodeCache: LRUCache<string, Node[]>; // per-file node cache
   private nodeByIdCache: LRUCache<string, Node | null>; // node id -> node cache
-  private nodeKindCache = new Map<string, Node['kind']>(); // compact id -> kind cache for createEdges
+  private nodeKindCache: LRUCache<string, Node['kind']>; // bounded id -> kind cache for createEdges
   private activeBatchEdgeDedup: LRUCache<string, true> | null = null; // per-run edge dedup across batches
   private cppMacroNames: Set<string> | null = null; // lazy superset of C/C++ macro names for O(1) gate
   private cppPureMacroNames: Set<string> | null = null; // lazy C/C++ macro names with no callable collision
@@ -352,6 +353,8 @@ export class ReferenceResolver {
   private importMappingCache: LRUCache<string, ImportMapping[]>;
   private reExportCache: LRUCache<string, ReExport[]>;
   private nameCache: LRUCache<string, Node[]>; // name → nodes cache
+  private nameCacheTotalRows = 0;
+  private nameCountCache: LRUCache<string, number>; // name → covering-index row count cache
   private lowerNameCache: LRUCache<string, Node[]>; // lower(name) → nodes cache
   private qualifiedNameCache: LRUCache<string, Node[]>; // qualified_name → nodes cache
   private supertypeNodeCache: LRUCache<string, Node[]>;
@@ -389,10 +392,12 @@ export class ReferenceResolver {
     const contentLimit = Math.max(64, Math.floor(limit / 5));
     this.nodeCache = new LRUCache(Math.min(limit, 2_000));
     this.nodeByIdCache = new LRUCache(Math.max(limit * 4, 20_000));
+    this.nodeKindCache = new LRUCache(200_000);
     this.fileCache = new LRUCache(Math.min(contentLimit, 256));
     this.importMappingCache = new LRUCache(limit);
     this.reExportCache = new LRUCache(limit);
     this.nameCache = new LRUCache(limit);
+    this.nameCountCache = new LRUCache(Math.max(limit * 4, 16_384));
     this.lowerNameCache = new LRUCache(Math.min(limit, 1_000));
     this.qualifiedNameCache = new LRUCache(limit);
     this.supertypeNodeCache = new LRUCache(limit);
@@ -591,6 +596,8 @@ export class ReferenceResolver {
     this.importMappingCache.clear();
     this.reExportCache.clear();
     this.nameCache.clear();
+    this.nameCacheTotalRows = 0;
+    this.nameCountCache.clear();
     this.lowerNameCache.clear();
     this.qualifiedNameCache.clear();
     this.supertypeNodeCache.clear();
@@ -622,6 +629,57 @@ export class ReferenceResolver {
     }
   }
 
+  private static readonly NAME_CACHE_MAX_ROWS_PER_KEY = 2_000;
+  private static readonly NAME_CACHE_MAX_TOTAL_ROWS = 250_000;
+
+  private cacheNameEntry(name: string, nodes: Node[]): void {
+    this.nameCountCache.set(name, nodes.length);
+    if (nodes.length > ReferenceResolver.NAME_CACHE_MAX_ROWS_PER_KEY) {
+      return;
+    }
+    if (this.nameCacheTotalRows + nodes.length > ReferenceResolver.NAME_CACHE_MAX_TOTAL_ROWS) {
+      this.nameCache.clear();
+      this.nameCacheTotalRows = 0;
+    }
+    this.nameCache.set(name, nodes);
+    this.nameCacheTotalRows += nodes.length;
+  }
+
+  /**
+   * True when `name` is provably absent from `nodes`. Uses `knownNames` in bulk
+   * mode, or `indexedNames.peek()` + `nameCountCache` + covering-index
+   * `hasNodeName` in indexed sync mode without skewing `IndexedNameLookup`
+   * probe/hit diagnostics.
+   */
+  private isKnownAbsentName(name: string): boolean {
+    if (this.knownNames !== null) {
+      if (!this.knownNames.has(name)) {
+        this.nameCountCache.set(name, 0);
+        return true;
+      }
+      return false;
+    }
+    if (this.indexedNames !== null) {
+      const peeked = this.indexedNames.peek(name);
+      if (peeked !== undefined) {
+        if (!peeked) this.nameCountCache.set(name, 0);
+        return !peeked;
+      }
+      const cachedCount = this.nameCountCache.get(name);
+      if (cachedCount !== undefined) {
+        return cachedCount === 0;
+      }
+      if (typeof this.queries.hasNodeName === 'function') {
+        const exists = this.queries.hasNodeName(name);
+        if (!exists) {
+          this.nameCountCache.set(name, 0);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   /** Fast canonical path: indexed paths in `knownFiles` are already canonical POSIX paths. */
   private canonicalIndexedPath(filePath: string): string {
     return this.knownFiles?.has(filePath) ? filePath : canonicalFilePath(this.projectRoot, filePath);
@@ -648,9 +706,44 @@ export class ReferenceResolver {
       getNodesByName: (name: string) => {
         const cached = this.nameCache.get(name);
         if (cached !== undefined) return cached;
+        if (this.isKnownAbsentName(name)) {
+          return [];
+        }
         const result = this.queries.getNodesByName(name);
-        this.nameCache.set(name, result);
+        this.cacheNameEntry(name, result);
         return result;
+      },
+
+      isAbsentName: (name: string) => this.isKnownAbsentName(name),
+
+      countNodesByName: (name: string) => {
+        const cachedCount = this.nameCountCache.get(name);
+        if (cachedCount !== undefined) return cachedCount;
+        const cachedNodes = this.nameCache.get(name);
+        if (cachedNodes !== undefined) {
+          this.nameCountCache.set(name, cachedNodes.length);
+          return cachedNodes.length;
+        }
+        if (this.isKnownAbsentName(name)) {
+          return 0;
+        }
+        const count =
+          typeof this.queries.countNodesByName === 'function'
+            ? this.queries.countNodesByName(name)
+            : this.queries.getNodesByName(name).length;
+        this.nameCountCache.set(name, count);
+        return count;
+      },
+
+      getCppNamespaceMacrosSnapshot: () =>
+        typeof this.queries.getCppNamespaceMacrosCache === 'function'
+          ? this.queries.getCppNamespaceMacrosCache()
+          : null,
+
+      saveCppNamespaceMacrosSnapshot: (snapshot) => {
+        if (typeof this.queries.saveCppNamespaceMacrosCache === 'function') {
+          this.queries.saveCppNamespaceMacrosCache(snapshot);
+        }
       },
 
       getMethodMatches: (typeName: string, methodName: string, language) => {
@@ -684,8 +777,12 @@ export class ReferenceResolver {
           if (!ownerIndex) {
             let candidates = this.nameCache.get(methodName);
             if (candidates === undefined) {
-              candidates = this.queries.getNodesByName(methodName);
-              this.nameCache.set(methodName, candidates);
+              if (this.isKnownAbsentName(methodName)) {
+                candidates = [];
+              } else {
+                candidates = this.queries.getNodesByName(methodName);
+                this.cacheNameEntry(methodName, candidates);
+              }
             }
             ownerIndex = new Map<string, Node[]>();
             for (const candidate of candidates) {
@@ -734,8 +831,12 @@ export class ReferenceResolver {
           // degenerate trailing-`::` shapes.
           let candidates = this.nameCache.get(methodName);
           if (candidates === undefined) {
-            candidates = this.queries.getNodesByName(methodName);
-            this.nameCache.set(methodName, candidates);
+            if (this.isKnownAbsentName(methodName)) {
+              candidates = [];
+            } else {
+              candidates = this.queries.getNodesByName(methodName);
+              this.cacheNameEntry(methodName, candidates);
+            }
           }
           matches = [];
           for (const candidate of candidates) {
@@ -1508,18 +1609,22 @@ export class ReferenceResolver {
       return pruneMacros ? { outcome: 'discarded' } : { outcome: 'unresolved' };
     }
 
-    // Part 1: Prune C/C++ macro expansion calls cleanly (0 edges, deleted from
-    // unresolved_refs so they do not bloat `status='failed'` rows).
+    // Part 1: Prune C/C++/ObjC macro expansion calls cleanly (0 edges, deleted
+    // from unresolved_refs so they do not bloat `status='failed'` rows).
     if (
       pruneMacros &&
       ref.referenceKind === 'calls' &&
-      (ref.language === 'c' || ref.language === 'cpp') &&
+      (ref.language === 'c' || ref.language === 'cpp' || ref.language === 'objc') &&
       /^\w+$/.test(ref.referenceName)
     ) {
+      if (GTEST_CASE_MACROS.has(ref.referenceName)) {
+        return { outcome: 'discarded' };
+      }
       if (timeStage('prune:pureMacroSet', () => this.isPureCppMacroName(ref.referenceName))) {
         return { outcome: 'discarded' };
       }
       if (
+        (ref.language === 'c' || ref.language === 'cpp') &&
         (!this.context.hasCppFunctionMacroName || this.context.hasCppFunctionMacroName(ref.referenceName)) &&
         timeStage('prune:isVisibleCppMacro', () => isVisibleCppMacro(ref, this.context))
       ) {
@@ -2222,6 +2327,7 @@ export class ReferenceResolver {
       onSynthesisProgress?: (current: number, total: number) => void;
       replaySynthesis?: boolean;
       afterWrite?: () => Promise<void> | null;
+      beforePool?: () => void;
     }
   ): Promise<ResolutionResult> {
     this.warmCaches();
@@ -2244,7 +2350,9 @@ export class ReferenceResolver {
     let pool: ResolverPool | null = null;
     let poolReady = false;
     if (options?.dbPath && total >= minRefsForResolverPool()) {
-      pool = ResolverPool.tryCreate(options.dbPath, this.projectRoot);
+      pool = ResolverPool.tryCreate(options.dbPath, this.projectRoot, {
+        beforeStart: options.beforePool,
+      });
       const startingPool = pool;
       if (startingPool) {
         void startingPool.ready().then(
@@ -2535,6 +2643,16 @@ export class ReferenceResolver {
       if (prefetched) {
         await prefetched.inFlight.catch(() => undefined);
       }
+      // Release main-thread caches and worker RSS before rebuilding the 8
+      // deferred indexes so the OS page cache has maximum headroom for SQLite
+      // B-tree index sorts.
+      this.clearCaches();
+      const finishedPool = pool;
+      pool = null;
+      poolReady = false;
+      if (finishedPool) {
+        await finishedPool.destroy().catch(() => undefined);
+      }
       const bulkEndT0 = Date.now();
       try {
         if (bulkRefsActive) await options!.bulkRefLoad!.end();
@@ -2579,25 +2697,28 @@ export class ReferenceResolver {
       this.frameworkDiagnostics.splice(0);
     let synthPool: ResolverPool | null = null;
     if (
-      pool &&
-      poolReady &&
-      pool.isHealthy &&
+      options?.dbPath &&
+      total >= minRefsForResolverPool() &&
       !options?.replaySynthesis &&
       process.env.CODEGRAPH_NO_PARALLEL_SYNTH !== '1'
     ) {
-      try {
-        await pool.trimWorkers(3);
-        await pool.recycleWorkers({ clearCaches: true });
-        synthPool = pool;
-      } catch (err) {
-        if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
-          console.error(
-            `[synth-pool] prep failed; falling back to sequential: ${err instanceof Error ? err.message : String(err)}`
-          );
+      const candidateSynthPool = ResolverPool.tryCreate(
+        options.dbPath,
+        this.projectRoot,
+        { maxWorkers: 3 }
+      );
+      if (candidateSynthPool) {
+        try {
+          await candidateSynthPool.ready();
+          synthPool = candidateSynthPool;
+        } catch (err) {
+          if (process.env.CODEGRAPH_SYNTH_TIMINGS) {
+            console.error(
+              `[synth-pool] prep failed; falling back to sequential: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
+          await candidateSynthPool.destroy().catch(() => undefined);
         }
-        const failedPool = pool;
-        pool = null;
-        await failedPool.destroy().catch(() => undefined);
       }
     }
     try {
@@ -2608,6 +2729,11 @@ export class ReferenceResolver {
           replaceExisting: options?.replaySynthesis,
           onPassComplete: () => this.clearCaches(),
           synthPool,
+          onParallelWaveComplete: async () => {
+            const wavePool = synthPool;
+            synthPool = null;
+            if (wavePool) await wavePool.destroy().catch(() => undefined);
+          },
         },
       );
       aggregateStats.byMethod['callback-synthesis'] = synthesis.edgesAdded;
@@ -2622,6 +2748,10 @@ export class ReferenceResolver {
         code: 'synthesis_failed',
         message,
       });
+    } finally {
+      const activeSynthPool = synthPool;
+      synthPool = null;
+      if (activeSynthPool) await activeSynthPool.destroy().catch(() => undefined);
     }
     // A valve failure is load-bearing. Keep it outside the best-effort
     // synthesis catch so it cannot be reported as a successful base index.

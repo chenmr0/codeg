@@ -144,43 +144,91 @@ function createCachedLegacyRealpath(detail?: ScanDiagnostics): (p: string) => st
   };
 }
 
+function createCachedNativeRealpath(detail?: ScanDiagnostics): (p: string) => string {
+  const dirRealpathCache = new Map<string, string | null>();
+  const nativeWithFallback = (target: string): string => {
+    try {
+      if (detail) detail.gitNativeCalls++;
+      return fs.realpathSync.native(target);
+    } catch {
+      if (detail) detail.gitNativeFallbacks++;
+      return fs.realpathSync(target);
+    }
+  };
+  const resolveDir = (dir: string): string | null => {
+    const cached = dirRealpathCache.get(dir);
+    if (cached !== undefined) return cached;
+    try {
+      const real = nativeWithFallback(dir);
+      dirRealpathCache.set(dir, real);
+      return real;
+    } catch {
+      dirRealpathCache.set(dir, null);
+      return null;
+    }
+  };
+  const resolveOne = (p: string): string => {
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(p);
+    } catch {
+      // Preserve exact realpath behavior (and test mocks) when lstat fails.
+      return nativeWithFallback(p);
+    }
+    if (st.isSymbolicLink()) {
+      return nativeWithFallback(p);
+    }
+    const dir = path.dirname(p);
+    const base = path.basename(p);
+    if (dir === p || !base || base === '.' || base === '..') {
+      return nativeWithFallback(p);
+    }
+    const realDir = resolveDir(dir);
+    if (realDir === null) {
+      return nativeWithFallback(p);
+    }
+    return path.join(realDir, base);
+  };
+  if (!detail) return resolveOne;
+  return (p: string): string => {
+    const started = performance.now();
+    detail.gitRealpathCalls++;
+    try {
+      return resolveOne(p);
+    } catch (error) {
+      detail.gitRealpathErrors++;
+      throw error; // canonicalFilePath retains its existing logical fallback.
+    } finally {
+      detail.gitRealpathMs += performance.now() - started;
+    }
+  };
+}
+
 function realpathResolver(mode: GitRealpathMode, detail?: ScanDiagnostics): ((p: string) => string) | undefined {
   if (mode === 'legacy') return createCachedLegacyRealpath(detail);
+  if (mode === 'native') return createCachedNativeRealpath(detail);
   return (p: string): string => {
     const started = detail ? performance.now() : 0;
     if (detail) detail.gitRealpathCalls++;
     try {
       // Verify never substitutes a native path for the legacy result, even
       // when only native succeeds. Compare exact strings (including case).
-      if (mode === 'verify') {
-        let baseline: string | undefined;
-        let baselineError: unknown;
-        try { baseline = fs.realpathSync(p); }
-        catch (error) { baselineError = error; }
-        let candidate: string | undefined;
-        try {
-          if (detail) detail.gitNativeCalls++;
-          candidate = fs.realpathSync.native(p);
-        } catch {
-          if (detail) detail.gitNativeFallbacks++;
-        }
-        // A native failure is safe: native mode would retry legacy. A native
-        // success where legacy failed must also prevent accepting the trial.
-        if (candidate !== undefined && candidate !== baseline && detail) detail.gitPathMismatches++;
-        if (baseline === undefined) throw baselineError;
-        return baseline;
-      }
-      let candidate: string;
+      let baseline: string | undefined;
+      let baselineError: unknown;
+      try { baseline = fs.realpathSync(p); }
+      catch (error) { baselineError = error; }
+      let candidate: string | undefined;
       try {
         if (detail) detail.gitNativeCalls++;
         candidate = fs.realpathSync.native(p);
       } catch {
-        // E.g. a platform/filesystem unsupported by native realpath. Keep
-        // legacy handling of missing/forbidden paths; never silently drop it.
         if (detail) detail.gitNativeFallbacks++;
-        return fs.realpathSync(p);
       }
-      return candidate;
+      // A native failure is safe: native mode would retry legacy. A native
+      // success where legacy failed must also prevent accepting the trial.
+      if (candidate !== undefined && candidate !== baseline && detail) detail.gitPathMismatches++;
+      if (baseline === undefined) throw baselineError;
+      return baseline;
     } catch (error) {
       if (detail) detail.gitRealpathErrors++;
       throw error; // canonicalFilePath retains its existing logical fallback.

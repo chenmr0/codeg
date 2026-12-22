@@ -198,23 +198,90 @@ export function decodeRustGitFilter(value: unknown, candidateCount: number): Rus
   return { included, deferred, kernelMs: raw.elapsedMs };
 }
 
+const RUST_GIT_FILTER_CHUNK_FILES = 200_000;
+const RUST_GIT_FILTER_CHUNK_BYTES = 24 * 1024 * 1024;
+
+function runRustGitFilterChunk(
+  binary: string,
+  root: string,
+  rootRules: string[],
+  candidates: string[],
+  timeout: number,
+): RustGitFilterResult {
+  let output: string;
+  try {
+    output = execFileSync(binary, [], {
+      input: JSON.stringify({
+        protocol: RUST_SCAN_PROTOCOL,
+        operation: 'filter',
+        root,
+        rootRules,
+        candidates,
+      }),
+      encoding: 'utf8',
+      timeout,
+      maxBuffer: 16 * 1024 * 1024,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  } catch {
+    throw new Error('process-failed');
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(output);
+  } catch {
+    throw new Error('response-json');
+  }
+  return decodeRustGitFilter(value, candidates.length);
+}
+
 export function runRustGitFilter(rootDir: string, rootRules: string[], candidates: string[]): RustGitFilterResult {
   const binary = rustScanBinaryPath();
   checkRustScanArtifact(binary);
   const root = path.resolve(rootDir);
   if (path.relative(fs.realpathSync(root), root) !== '') throw new Error('root-alias');
-  if (candidates.length > 250_000) throw new Error('file-limit');
   const configured = Number(process.env.CODEGRAPH_RUST_GIT_IGNORE_TIMEOUT_MS);
   const timeout = Number.isFinite(configured) && configured >= 100 && configured <= 60_000 ? configured : 15_000;
-  let output: string;
-  try {
-    output = execFileSync(binary, [], { input: JSON.stringify({ protocol: RUST_SCAN_PROTOCOL,
-      operation: 'filter', root, rootRules, candidates }), encoding: 'utf8', timeout,
-      maxBuffer: 16 * 1024 * 1024, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-  } catch { throw new Error('process-failed'); }
-  let value: unknown;
-  try { value = JSON.parse(output); } catch { throw new Error('response-json'); }
-  return decodeRustGitFilter(value, candidates.length);
+  const rulesBytes = rootRules.reduce((sum, rule) => sum + Buffer.byteLength(rule, 'utf8') + 4, 256);
+
+  // Fast path: single invocation for typical repos under both limits.
+  let estimatedBytes = rulesBytes;
+  let needsChunking = candidates.length > RUST_GIT_FILTER_CHUNK_FILES;
+  if (!needsChunking) {
+    for (let i = 0; i < candidates.length; i++) {
+      estimatedBytes += candidates[i]!.length * 2 + 4;
+      if (estimatedBytes > RUST_GIT_FILTER_CHUNK_BYTES) {
+        needsChunking = true;
+        break;
+      }
+    }
+  }
+  if (!needsChunking) {
+    return runRustGitFilterChunk(binary, root, rootRules, candidates, timeout);
+  }
+
+  const included: number[] = [];
+  const deferred: number[] = [];
+  let kernelMs = 0;
+  let offset = 0;
+  while (offset < candidates.length) {
+    let end = offset;
+    let chunkBytes = rulesBytes;
+    while (end < candidates.length && end - offset < RUST_GIT_FILTER_CHUNK_FILES) {
+      const nextBytes = candidates[end]!.length * 2 + 4;
+      if (end > offset && chunkBytes + nextBytes > RUST_GIT_FILTER_CHUNK_BYTES) break;
+      chunkBytes += nextBytes;
+      end++;
+    }
+    const chunk = candidates.slice(offset, end);
+    const res = runRustGitFilterChunk(binary, root, rootRules, chunk, timeout);
+    for (let i = 0; i < res.included.length; i++) included.push(res.included[i]! + offset);
+    for (let i = 0; i < res.deferred.length; i++) deferred.push(res.deferred[i]! + offset);
+    kernelMs += res.kernelMs;
+    offset = end;
+  }
+  return { included, deferred, kernelMs };
 }
 
 /** Verification is intentionally read-only and never returns native stats for reuse. */

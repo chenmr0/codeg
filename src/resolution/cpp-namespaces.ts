@@ -225,6 +225,27 @@ function cppNamespaceMacros(context: ResolutionContext): {
 } {
   const hit = CPP_NS_MACROS.get(context);
   if (hit) return hit;
+
+  const persisted = context.getCppNamespaceMacrosSnapshot?.();
+  if (persisted) {
+    const openers = new Map<string, string[]>(persisted.openers);
+    const openerFns = new Set<string>(persisted.openerFns);
+    const closers = new Map<string, number>(persisted.closers);
+    const aliases = new Map<string, string>(persisted.aliases);
+    const heads = new Set<string>();
+    for (const path of openers.values()) {
+      if (path[0]) heads.add(path[0]);
+    }
+    const allOpenerNames = [...openers.keys(), ...openerFns];
+    const openerRegexes: RegExp[] = [];
+    for (let i = 0; i < allOpenerNames.length; i += 64) {
+      openerRegexes.push(new RegExp(`\\b(?:${allOpenerNames.slice(i, i + 64).join('|')})\\b`));
+    }
+    const macros = { openers, openerFns, closers, aliases, heads, openerRegexes };
+    CPP_NS_MACROS.set(context, macros);
+    return macros;
+  }
+
   const openers = new Map<string, string[]>();
   const openerFns = new Set<string>();
   const closers = new Map<string, number>();
@@ -286,6 +307,14 @@ function cppNamespaceMacros(context: ResolutionContext): {
   }
   const macros = { openers, openerFns, closers, aliases, heads, openerRegexes };
   CPP_NS_MACROS.set(context, macros);
+  if (seenMacroNodes > 0) {
+    context.saveCppNamespaceMacrosSnapshot?.({
+      openers: [...openers.entries()],
+      openerFns: [...openerFns],
+      closers: [...closers.entries()],
+      aliases: [...aliases.entries()],
+    });
+  }
   return macros;
 }
 
