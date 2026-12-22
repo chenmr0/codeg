@@ -7,6 +7,7 @@ import CodeGraph from '../src/index';
 import { DatabaseConnection } from '../src/db';
 import { QueryBuilder } from '../src/db/queries';
 import { ReferenceResolver } from '../src/resolution';
+import { LRUCache } from '../src/resolution/lru-cache';
 import { matchByExactName, matchMethodCall, matchReference } from '../src/resolution/name-matcher';
 import {
   clearCppNamespaceMemos,
@@ -567,5 +568,61 @@ describe('Chromium init & sync performance regressions', () => {
       .prepare("SELECT value FROM project_metadata WHERE key = 'repair:cpp-include-targets-v1'")
       .get() as { value: string } | undefined;
     expect(row?.value).toBe('done');
+  });
+
+  it('evicts only oldest entries under LRUCache maxWeight and caches 2k-15k hot symbol rows', () => {
+    const cache = new LRUCache<string, number[]>(10, {
+      maxWeight: 10,
+      weightOf: (arr) => arr.length,
+    });
+    cache.set('a', [1, 2, 3, 4]); // weight 4
+    cache.set('b', [1, 2, 3, 4]); // weight 8
+    expect(cache.get('a')).toEqual([1, 2, 3, 4]); // 'a' is now MRU, 'b' is oldest
+    cache.set('c', [1, 2, 3, 4]); // weight 12 -> evicts ONLY 'b', keeps 'a' and 'c'
+    expect(cache.has('b')).toBe(false);
+    expect(cache.has('a')).toBe(true);
+    expect(cache.has('c')).toBe(true);
+    expect(cache.totalWeight).toBe(8);
+
+    // Overwrite adjusts totalWeight accurately
+    cache.set('a', [1, 2]);
+    expect(cache.totalWeight).toBe(6);
+    cache.clear();
+    expect(cache.totalWeight).toBe(0);
+
+    // Verify ReferenceResolver caches 5,000-row hot symbols (e.g. `Get`/`base`)
+    // on repeat queries while refusing pathological 30,000-row keys (`TEST_F`).
+    const dir = mkTempDir('cg-namecache-weight-');
+    const db = DatabaseConnection.initialize(path.join(dir, 'nc.db'));
+    dbs.push(db);
+    const queries = new QueryBuilder(db.getDb());
+    const hotRows = Array.from({ length: 5_000 }, (_, i) =>
+      makeNode({ id: `method:hot:${i}`, kind: 'method', name: 'Get', qualifiedName: `C${i}::Get` })
+    );
+    const megaRows = Array.from({ length: 30_000 }, (_, i) =>
+      makeNode({ id: `fn:mega:${i}`, kind: 'function', name: 'TEST_F', qualifiedName: `TEST_F_${i}` })
+    );
+    let hotCalls = 0;
+    let megaCalls = 0;
+    const origGetByName = queries.getNodesByName.bind(queries);
+    queries.getNodesByName = (name: string) => {
+      if (name === 'Get') {
+        hotCalls++;
+        return hotRows;
+      }
+      if (name === 'TEST_F') {
+        megaCalls++;
+        return megaRows;
+      }
+      return origGetByName(name);
+    };
+    const resolver = new ReferenceResolver(dir, queries);
+    const ctx = (resolver as unknown as { context: ResolutionContext }).context;
+    expect(ctx.getNodesByName('Get')).toHaveLength(5_000);
+    expect(ctx.getNodesByName('Get')).toHaveLength(5_000);
+    expect(hotCalls).toBe(1);
+    expect(ctx.getNodesByName('TEST_F')).toHaveLength(30_000);
+    expect(ctx.getNodesByName('TEST_F')).toHaveLength(30_000);
+    expect(megaCalls).toBe(2);
   });
 });

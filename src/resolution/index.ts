@@ -353,7 +353,6 @@ export class ReferenceResolver {
   private importMappingCache: LRUCache<string, ImportMapping[]>;
   private reExportCache: LRUCache<string, ReExport[]>;
   private nameCache: LRUCache<string, Node[]>; // name → nodes cache
-  private nameCacheTotalRows = 0;
   private nameCountCache: LRUCache<string, number>; // name → covering-index row count cache
   private lowerNameCache: LRUCache<string, Node[]>; // lower(name) → nodes cache
   private qualifiedNameCache: LRUCache<string, Node[]>; // qualified_name → nodes cache
@@ -396,13 +395,26 @@ export class ReferenceResolver {
     this.fileCache = new LRUCache(Math.min(contentLimit, 256));
     this.importMappingCache = new LRUCache(limit);
     this.reExportCache = new LRUCache(limit);
-    this.nameCache = new LRUCache(limit);
+    this.nameCache = new LRUCache(limit, {
+      maxWeight: ReferenceResolver.NAME_CACHE_MAX_TOTAL_ROWS,
+      weightOf: (nodes) => Math.max(1, nodes.length),
+    });
     this.nameCountCache = new LRUCache(Math.max(limit * 4, 16_384));
-    this.lowerNameCache = new LRUCache(Math.min(limit, 1_000));
+    this.lowerNameCache = new LRUCache(Math.min(limit, 1_000), {
+      maxWeight: ReferenceResolver.LOWER_NAME_CACHE_MAX_TOTAL_ROWS,
+      weightOf: (nodes) => Math.max(1, nodes.length),
+    });
     this.qualifiedNameCache = new LRUCache(limit);
     this.supertypeNodeCache = new LRUCache(limit);
     this.methodMatchCache = new LRUCache(limit);
-    this.methodOwnerIndexCache = new LRUCache(limit);
+    this.methodOwnerIndexCache = new LRUCache(limit, {
+      maxWeight: ReferenceResolver.NAME_CACHE_MAX_TOTAL_ROWS,
+      weightOf: (ownerIndex) => {
+        let total = 0;
+        for (const bucket of ownerIndex.values()) total += bucket.length;
+        return Math.max(1, total);
+      },
+    });
 
     this.context = this.createContext();
   }
@@ -596,7 +608,6 @@ export class ReferenceResolver {
     this.importMappingCache.clear();
     this.reExportCache.clear();
     this.nameCache.clear();
-    this.nameCacheTotalRows = 0;
     this.nameCountCache.clear();
     this.lowerNameCache.clear();
     this.qualifiedNameCache.clear();
@@ -629,20 +640,20 @@ export class ReferenceResolver {
     }
   }
 
-  private static readonly NAME_CACHE_MAX_ROWS_PER_KEY = 2_000;
-  private static readonly NAME_CACHE_MAX_TOTAL_ROWS = 250_000;
+  // Real hot symbols on large C++ repos (`Get`, `base`, `SetUp`, `TearDown`,
+  // `blink`, `ash`, `Create`, `AddObserver`) hold 2k–15k rows and are queried
+  // hundreds of times per batch; pathological macro/test symbols (`TEST_F`
+  // 189k, `TEST` 45k, `operator=` 55k) sit well above 25k and stay uncached.
+  private static readonly NAME_CACHE_MAX_ROWS_PER_KEY = 25_000;
+  private static readonly NAME_CACHE_MAX_TOTAL_ROWS = 500_000;
+  private static readonly LOWER_NAME_CACHE_MAX_TOTAL_ROWS = 200_000;
 
   private cacheNameEntry(name: string, nodes: Node[]): void {
     this.nameCountCache.set(name, nodes.length);
     if (nodes.length > ReferenceResolver.NAME_CACHE_MAX_ROWS_PER_KEY) {
       return;
     }
-    if (this.nameCacheTotalRows + nodes.length > ReferenceResolver.NAME_CACHE_MAX_TOTAL_ROWS) {
-      this.nameCache.clear();
-      this.nameCacheTotalRows = 0;
-    }
     this.nameCache.set(name, nodes);
-    this.nameCacheTotalRows += nodes.length;
   }
 
   /**
@@ -1132,7 +1143,9 @@ export class ReferenceResolver {
         const cached = this.lowerNameCache.get(lowerName);
         if (cached !== undefined) return cached;
         const result = this.queries.getNodesByLowerName(lowerName);
-        this.lowerNameCache.set(lowerName, result);
+        if (result.length <= ReferenceResolver.NAME_CACHE_MAX_ROWS_PER_KEY) {
+          this.lowerNameCache.set(lowerName, result);
+        }
         return result;
       },
 
