@@ -3,6 +3,7 @@ import * as fsp from 'fs/promises';
 import { performance } from 'perf_hooks';
 import { createHash } from 'node:crypto';
 import { validatePathWithinRoot } from '../utils';
+import { decodeSourceBuffer } from '../text-encoding';
 import { EXTENSION_MAP } from './grammars';
 import { scanCppMacroDefinitions, selectUnambiguousCppMacroDefinitions, type CppMacroDefinition } from './declaration-macros';
 import { automaticRustMacroStatus, rustMacroMode, streamRustMacros } from './rust-macros';
@@ -125,7 +126,7 @@ export async function buildMacroContext(
       if (!full) throw new Error('outside-root');
       const bytes = await fsp.readFile(full);
       metrics.readFiles++; metrics.bytes += bytes.length;
-      return bytes.toString('utf8');
+      return decodeSourceBuffer(bytes);
     } catch { metrics.readErrors++; return null; }
   };
   const baseline = async (): Promise<void> => {

@@ -13,6 +13,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { SqliteDatabase } from '../db/sqlite-adapter';
+import { readSourceFileSync } from '../text-encoding';
 import { detectGeneratedFile, hasGeneratedHeader } from '../upstream-explore/extraction/generated-detection';
 import {
   classifyStem,
@@ -976,7 +977,7 @@ class SourceCommentReader {
         this.cache.set(relPath, null);
         return null;
       }
-      const content = fs.readFileSync(abs, 'utf8');
+      const content = readSourceFileSync(abs);
       const lines = content.split(/\r?\n/);
       this.cache.set(relPath, lines);
       return lines;

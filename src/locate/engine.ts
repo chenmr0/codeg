@@ -5,6 +5,7 @@ import type { Node } from '../types';
 import { getDatabasePath } from '../db';
 import { createDatabase } from '../db/sqlite-adapter';
 import { QueryBuilder } from '../db/queries';
+import { readSourceFileSync } from '../text-encoding';
 import { canonicalQualifiedName, lastQualifierPart, matchesSymbol } from '../search/symbol-match';
 import { isExcluded, signalWeight } from './signals';
 import { emptyLocateResult, type LocateTask, type LocateResult, type LocateCandidate, type LocateEvidence } from './types';
@@ -45,7 +46,7 @@ export function runLocate(task: LocateTask, checkpoint: (result: LocateResult) =
       if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) throw new Error('outside project');
       const stat = fs.statSync(absolute);
       if (!stat.isFile() || stat.size > 2 * 1024 * 1024) throw new Error('not a bounded source file');
-      const content = fs.readFileSync(absolute, 'utf8');
+      const content = readSourceFileSync(absolute);
       const indexed = db.prepare('SELECT content_hash FROM files WHERE path = ?').get(filePath);
       if (!indexed || indexed.content_hash !== createHash('sha256').update(content).digest('hex')) {
         stop('stale_source_content'); return null;

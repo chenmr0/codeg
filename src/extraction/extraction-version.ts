@@ -35,4 +35,6 @@
 // v50: Refresh headers with raw strings, multiline guards, local typedefs or attributed declarations.
 // v51: 1.1.4 graph pruning (default symbol/edge pruning, pruned import pseudo-nodes & file->X contains edges,
 //      restored mutable global variables and AST type-ref edges, gperf table fast-skip).
-export const EXTRACTION_VERSION = 51;
+// v52: Decode UTF-16 LE/BE source files transparently instead of misreading as UTF-8
+//      (refreshes previously misread headers and invalidates stale timeout-skip records).
+export const EXTRACTION_VERSION = 52;

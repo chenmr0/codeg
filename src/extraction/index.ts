@@ -28,6 +28,7 @@ import { isLanguageEnabled, languageScopeWorkerEnv, withLanguageScope } from './
 import { CAC_CONFIG_DIR, codeGraphDirName, isCodeGraphDataDir } from '../directory';
 import { logDebug, logWarn } from '../errors';
 import { validatePathWithinRoot, normalizePath, canonicalFilePath, clearCanonicalCache } from '../utils';
+import { decodeSourceBuffer, readSourceFile, readSourceFileSync } from '../text-encoding';
 import ignore, { Ignore } from 'ignore';
 import { detectFrameworks } from '../resolution/frameworks';
 import type { ResolutionContext } from '../resolution/types';
@@ -1184,7 +1185,7 @@ function observeSyncFile(root: string, filePath: string, tracked: FileRecord | u
     if (diagnostics) diagnostics.io.readForHashMs += performance.now() - started;
   }
   const size = bytes.length;
-  const content = bytes.toString('utf8');
+  const content = decodeSourceBuffer(bytes);
   if (tracked && !forced) {
     const hashStarted = diagnostics ? performance.now() : 0;
     const same = tracked.contentHash === hashContent(content);
@@ -1713,7 +1714,7 @@ export class ExtractionOrchestrator {
         const full = validatePathWithinRoot(rootDir, relativePath);
         if (!full) return null;
         try {
-          return fs.readFileSync(full, 'utf-8');
+          return readSourceFileSync(full);
         } catch {
           return null;
         }
@@ -2329,7 +2330,7 @@ export class ExtractionOrchestrator {
       let readError = item.error;
       if (item.fullPath && !readError && !signal?.aborted) {
         const started = performance.now();
-        try { content = await fsp.readFile(item.fullPath, 'utf-8'); }
+        try { content = await readSourceFile(item.fullPath); }
         catch (error) { readError = error as Error; }
         finally { fileReadSumMs += performance.now() - started; }
       }
@@ -2528,7 +2529,7 @@ export class ExtractionOrchestrator {
         try {
           const fullPath = validatePathWithinRoot(this.rootDir, filePath);
           if (!fullPath) continue;
-          content = await fsp.readFile(fullPath, 'utf-8');
+          content = await readSourceFile(fullPath);
         } catch {
           continue;
         }
@@ -2596,7 +2597,7 @@ export class ExtractionOrchestrator {
           try {
             const fullPath = validatePathWithinRoot(this.rootDir, filePath);
             if (!fullPath) continue;
-            fullContent = await fsp.readFile(fullPath, 'utf-8');
+            fullContent = await readSourceFile(fullPath);
           } catch {
             continue;
           }
@@ -2822,7 +2823,7 @@ export class ExtractionOrchestrator {
     let stats: fs.Stats;
     try {
       stats = await fsp.stat(fullPath);
-      content = await fsp.readFile(fullPath, 'utf-8');
+      content = await readSourceFile(fullPath);
     } catch (error) {
       return {
         nodes: [],
@@ -3955,7 +3956,7 @@ export class ExtractionOrchestrator {
         }
         try {
           const [content, stats] = await Promise.all([
-            fsp.readFile(fullPath, 'utf-8'),
+            readSourceFile(fullPath),
             fsp.stat(fullPath),
           ]);
           return { filePath, content, stats, error: null };
@@ -4376,7 +4377,7 @@ export class ExtractionOrchestrator {
         const fullPath = path.join(this.rootDir, canon);
         let content: string;
         try {
-          content = fs.readFileSync(fullPath, 'utf-8');
+          content = readSourceFileSync(fullPath);
         } catch (error) {
           logDebug('Skipping unreadable file while detecting changes', { filePath: canon, error: String(error) });
           continue;
@@ -4422,7 +4423,7 @@ export class ExtractionOrchestrator {
       try {
         const fullPath = validatePathWithinRoot(this.rootDir, filePath, true);
         if (!fullPath) throw new Error('Source outside configured roots: ' + filePath);
-        content = fs.readFileSync(fullPath, 'utf-8');
+        content = readSourceFileSync(fullPath);
       } catch (error) {
         if (options.verifySource) {
           const code = (error as NodeJS.ErrnoException).code;

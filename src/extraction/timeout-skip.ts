@@ -25,6 +25,7 @@ import * as path from 'path';
 import { createHash } from 'crypto';
 import type { QueryBuilder } from '../db/queries';
 import { EXTRACTION_VERSION } from './extraction-version';
+import { readSourceFileSync } from '../text-encoding';
 
 function hashContent(content: string): string {
   return createHash('sha256').update(content).digest('hex');
@@ -113,7 +114,7 @@ export function recordTimeoutSkipFromDisk(
   try {
     const stats = fs.statSync(fullPath);
     if (!stats.isFile()) return;
-    const content = fs.readFileSync(fullPath, 'utf-8');
+    const content = readSourceFileSync(fullPath);
     recordTimeoutSkip(queries, filePath, stats, content, message);
   } catch {
     // Unreadable or disappeared file — do not persist a skip record.
@@ -160,7 +161,7 @@ export function matchesTimeoutSkip(
 
   // mtime drifted (e.g. git checkout/touch) while size matches — confirm hash.
   try {
-    const content = fs.readFileSync(fullPath, 'utf-8');
+    const content = readSourceFileSync(fullPath);
     return hashContent(content) === record.contentHash;
   } catch {
     return false;

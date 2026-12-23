@@ -7,6 +7,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { performance } from 'node:perf_hooks';
+import { readSourceFileSync } from '../text-encoding';
 import {
   RESOLVE_PROFILE_ENABLED,
   drainProfile,
@@ -951,7 +952,7 @@ export class ReferenceResolver {
 
         const fullPath = path.join(this.projectRoot, c);
         try {
-          const content = fs.readFileSync(fullPath, 'utf-8');
+          const content = readSourceFileSync(fullPath);
           this.fileCache.set(c, content);
           return content;
         } catch (error) {
@@ -968,7 +969,7 @@ export class ReferenceResolver {
         }
         const fullPath = path.join(this.projectRoot, c);
         try {
-          return fs.readFileSync(fullPath, 'utf-8');
+          return readSourceFileSync(fullPath);
         } catch {
           return null;
         }

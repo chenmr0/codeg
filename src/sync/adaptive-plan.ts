@@ -13,6 +13,7 @@ import { rustMacroBinaryPath, automaticRustMacroStatus } from '../extraction/rus
 import type { FileRecord } from '../types';
 import { indexConfigFingerprints } from './index-policy';
 import { validatePathWithinRoot } from '../utils';
+import { readSourceFileSync } from '../text-encoding';
 export { adaptiveConfigFingerprint } from './index-policy';
 
 const digest = (value: unknown): string => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -286,7 +287,7 @@ export async function createAdaptivePlan(root: string, tracked: ReadonlyArray<Fi
     if (!options.fullHash && prior && !hasDeclarationMacroRecoverySkipped(prior.errors) && before.size === prior.size &&
         Math.floor(before.mtimeMs) === Math.floor(prior.modifiedAt)) contentHash = prior.contentHash;
     else {
-      const content = fs.readFileSync(realSource, 'utf8');
+      const content = readSourceFileSync(realSource);
       contentHash = hashContent(content);
       options.observeContent?.(relative, content);
     }

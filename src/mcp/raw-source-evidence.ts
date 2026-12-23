@@ -1,9 +1,9 @@
 import type CodeGraph from '../index';
-import { readFile } from 'fs/promises';
 import { spawn } from 'child_process';
 import { basename, extname } from 'path';
 import { rgPath as bundledRgPath } from '@vscode/ripgrep';
 import { CONFIG_LEAF_LANGUAGES, validatePathWithinRoot } from '../utils';
+import { readSourceFile } from '../text-encoding';
 
 /**
  * A deliberately high, but finite, ceiling for the Node fallback used by rare
@@ -208,7 +208,7 @@ async function scanFilesWithNode(
     }
     let content: string;
     try {
-      content = await readFile(abs, { encoding: 'utf-8', signal });
+      content = await readSourceFile(abs, { signal });
     } catch {
       if (signal?.aborted) {
         progress.cancelled = true;

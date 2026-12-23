@@ -471,8 +471,10 @@ function measureParseDamage(
       }
       if (node.isMissing) missingCount++;
       if (!node.hasError && !node.isError && !node.isMissing) continue;
-      for (let i = 0; i < node.childCount; i++) {
-        const child = node.child(i);
+      // Use `node.children` (single O(k) WASM batch) instead of indexed
+      // `node.child(i)` which is O(i) per call in web-tree-sitter and
+      // degenerates to O(k^2) on giant flat ERROR nodes.
+      for (const child of node.children) {
         if (child) stack.push(child);
       }
     }
@@ -531,8 +533,7 @@ function collectNamedTypeDefinitionAnchors(
         anchors.add(`${node.type}:${name.startIndex}:${name.endIndex}:${name.text}`);
       }
     }
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of node.namedChildren) {
       if (child) stack.push(child);
     }
   }
@@ -919,8 +920,7 @@ function collectRecoveryScopes(
     if (isIssue) addContainingScope(issue);
 
     if (!issue.hasError && !isIssue) continue;
-    for (let i = 0; i < issue.childCount; i++) {
-      const child = issue.child(i);
+    for (const child of issue.children) {
       if (child) stack.push(child);
     }
   }
@@ -1030,6 +1030,7 @@ export class TreeSitterExtractor {
   private cppNamespaceScopeIds = new Set<string>();
   private fnRefSpec: FnRefSpec | undefined;
   private fnRefCandidates: Array<FnRefCandidate & { fromNodeId: string }> = [];
+  private insideFunctionDeclFreeError = false;
   private methodIndex: Map<string, string> | null = null; // lookup key → node ID for Pascal defProc lookup
   // Per-function shadow set: local variable names (params + declarations) that
   // hide same-named globals inside the current function body. Populated before
@@ -1236,6 +1237,7 @@ export class TreeSitterExtractor {
       this.cppNamespaceScopeIds.clear();
       this.fnRefSpec = FN_REF_SPECS[this.language];
       this.fnRefCandidates = [];
+      this.insideFunctionDeclFreeError = false;
 
       // A self-including X-macro enum is recoverable without a filesystem or a
       // full preprocessor because both the macro data list and the enum live in
@@ -2775,6 +2777,7 @@ export class TreeSitterExtractor {
 
     const nodeType = node.type;
     let skipChildren = false;
+    let enteredFunctionDeclFreeError = false;
     this.maybeCaptureFnRefs(node, nodeType);
 
     if (this.language === 'cpp' && ['using_declaration', 'namespace_alias_definition'].includes(nodeType)) {
@@ -3175,12 +3178,18 @@ export class TreeSitterExtractor {
     else if (
       (this.language === 'c' || this.language === 'cpp') &&
       nodeType === 'ERROR' &&
+      !this.insideFunctionDeclFreeError &&
       !this.isInsideClassLikeNode() &&
       !this.isInsideFunctionNode() &&
-      !this.isInsideCompoundStatement(node) &&
-      node.descendantsOfType('function_declarator').length > 0
+      !this.isInsideCompoundStatement(node)
     ) {
-      this.extractVariable(node);
+      if (node.descendantsOfType('function_declarator').length > 0) {
+        this.extractVariable(node);
+      } else {
+        // An ERROR subtree with zero `function_declarator` descendants cannot
+        // contain one inside any nested ERROR child either.
+        enteredFunctionDeclFreeError = true;
+      }
     }
     // Swift stored properties inside a type. Swift instance properties aren't
     // extracted as their own nodes, but a property's PROPERTY WRAPPER
@@ -3326,13 +3335,20 @@ export class TreeSitterExtractor {
       }
     }
 
-    // Visit children (unless the extract method already visited them)
+    // Visit children (unless the extract method already visited them).
+    // Use `namedChildren` (single O(k) WASM batch) instead of indexed
+    // `namedChild(i)` which is O(i) per call and O(k^2) on large ERROR nodes.
     if (!skipChildren) {
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
-        if (child) {
-          this.visitNode(child);
+      const prevErrorFlag = this.insideFunctionDeclFreeError;
+      if (enteredFunctionDeclFreeError) this.insideFunctionDeclFreeError = true;
+      try {
+        for (const child of node.namedChildren) {
+          if (child) {
+            this.visitNode(child);
+          }
         }
+      } finally {
+        this.insideFunctionDeclFreeError = prevErrorFlag;
       }
     }
   }
@@ -3604,8 +3620,7 @@ export class TreeSitterExtractor {
     ]);
 
     const walk = (node: SyntaxNode) => {
-      for (let i = 0; i < node.childCount; i++) {
-        const child = node.child(i);
+      for (const child of node.children) {
         if (!child) continue;
         if (child.type === 'preproc_def' || child.type === 'preproc_function_def') {
           const nameNode = child.childForFieldName?.('name') ?? null;
@@ -3659,8 +3674,7 @@ export class TreeSitterExtractor {
     if (!types || types.length === 0 || !this.extractor?.extractPackage) return null;
 
     let pkgNode: SyntaxNode | null = null;
-    for (let i = 0; i < rootNode.namedChildCount; i++) {
-      const child = rootNode.namedChild(i);
+    for (const child of rootNode.namedChildren) {
       if (child && types.includes(child.type)) {
         pkgNode = child;
         break;

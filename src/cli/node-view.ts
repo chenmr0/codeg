@@ -24,7 +24,7 @@ import type CodeGraph from '../index';
 import type { Node, Edge } from '../types';
 import { validatePathWithinRoot, CONFIG_LEAF_LANGUAGES, canonicalFilePath } from '../utils';
 import { isGeneratedFile } from '../extraction/generated-detection';
-import { readFileSync } from 'fs';
+import { readSourceFileSync } from '../text-encoding';
 import {
   formatNodeLocation,
   formatSourceLocation,
@@ -187,7 +187,7 @@ async function buildFileView(cg: CodeGraph, fileArg: string, opts: FileViewOpts)
   const abs = validatePathWithinRoot(cg.getProjectRoot(), filePath);
   let content: string | null = null;
   if (abs) {
-    try { content = readFileSync(abs, 'utf-8'); } catch { content = null; }
+    try { content = readSourceFileSync(abs); } catch { content = null; }
   }
   if (content === null) {
     const symbols = nodes.slice(0, OUTLINE_CAP).map(symbolJson);

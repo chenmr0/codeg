@@ -21,13 +21,13 @@
  */
 
 import * as fs from 'fs';
-import * as fsp from 'fs/promises';
 import * as path from 'path';
 import * as zlib from 'zlib';
 import { createHash } from 'crypto';
 import { getCodeGraphDir } from '../directory';
 import type { FileRecord } from '../types';
 import { validatePathWithinRoot } from '../utils';
+import { readSourceFile } from '../text-encoding';
 import type { CppMacroDefinition } from './declaration-macros';
 import { EXTRACTION_VERSION } from './extraction-version';
 import {
@@ -239,7 +239,7 @@ export async function tryLoadIncrementalMacroCache(
     let source: string | null = null;
     if (full) {
       try {
-        source = await fsp.readFile(full, 'utf8');
+        source = await readSourceFile(full);
       } catch {
         source = null;
       }

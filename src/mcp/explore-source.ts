@@ -1,7 +1,7 @@
 import { createHash } from 'crypto';
-import { readFileSync } from 'fs';
 import * as path from 'path';
 import { validatePathWithinRoot } from '../utils';
+import { readSourceFileSync } from '../text-encoding';
 
 export interface ExploreSourceSnapshot {
   /** Normalized project-relative path when the request is within the root. */
@@ -40,9 +40,9 @@ export class ExploreSourceSnapshots {
       const absolute = validatePathWithinRoot(root, file);
       if (!absolute) return this.store(relative, 'unverified', 'source path is outside the project or cannot be safely resolved');
 
-      // Hash the same UTF-8 string as extraction.hashContent; a stat match is
+      // Hash the same decoded string as extraction.hashContent; a stat match is
       // not sufficient (same-size edits can retain a timestamp).
-      const content = readFileSync(absolute, 'utf8');
+      const content = readSourceFileSync(absolute);
       const tracked = this.cg.getFile(relative);
       if (!tracked) return this.store(relative, 'unverified', 'indexed file metadata is missing');
       // Unknown hash formats (including size-limit stamps) do not establish

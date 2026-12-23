@@ -49,6 +49,7 @@ import {
   lstatSync, openSync, fstatSync, readSync, closeSync, realpathSync, constants,
 } from 'fs';
 import { clamp, validatePathWithinRoot, validateProjectPath, CONFIG_LEAF_LANGUAGES, canonicalFilePath } from '../utils';
+import { readSourceFileSync } from '../text-encoding';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import {
   cppCallableOwnersMatch,
@@ -2678,7 +2679,7 @@ export class ToolHandler {
         const abs = validatePathWithinRoot(cg.getProjectRoot(), resolved.file.path);
         let content: string | null = null;
         if (abs) {
-          try { content = readFileSync(abs, 'utf-8'); } catch { content = null; }
+          try { content = readSourceFileSync(abs); } catch { content = null; }
         }
         if (content === null) {
           misses.push(`- file \`${resolved.file.path}\`: current source could not be read`);
@@ -3942,7 +3943,7 @@ export class ToolHandler {
       const abs = validatePathWithinRoot(cg.getProjectRoot(), node.filePath);
       if (abs) {
         try {
-          const lines = readFileSync(abs, 'utf-8').split('\n');
+          const lines = readSourceFileSync(abs).split('\n');
           const source = lines
             .slice(Math.max(0, node.startLine - 1), Math.max(node.startLine, node.endLine ?? node.startLine))
             .join(' ')
@@ -4425,7 +4426,7 @@ export class ToolHandler {
     const abs = validatePathWithinRoot(cg.getProjectRoot(), file.path);
     let content: string | null = null;
     if (abs) {
-      try { content = readFileSync(abs, 'utf-8'); } catch { content = null; }
+      try { content = readSourceFileSync(abs); } catch { content = null; }
     }
     if (content === null) {
       return `## ${file.path}\n\n> Current source could not be read; the file may have moved since indexing.`;
@@ -4556,7 +4557,7 @@ export class ToolHandler {
     const abs = validatePathWithinRoot(cg.getProjectRoot(), container.filePath);
     if (!abs) return undefined;
     let lines: string[];
-    try { lines = readFileSync(abs, 'utf-8').split('\n'); } catch { return undefined; }
+    try { lines = readSourceFileSync(abs).split('\n'); } catch { return undefined; }
     const start = Math.max(1, container.startLine);
     const end = Math.min(lines.length, memberStartLine - 1);
     for (let line = end; line >= start; line--) {
