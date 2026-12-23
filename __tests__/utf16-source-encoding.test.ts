@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -11,11 +11,13 @@ import {
 } from '../src/text-encoding';
 import { EXTRACTION_VERSION } from '../src/extraction/extraction-version';
 import { buildMacroContext } from '../src/extraction/macro-scan';
+import { rustMacroBinaryPath } from '../src/extraction/rust-macros';
 import { extractFromSource } from '../src/extraction/tree-sitter';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 import { ExploreSourceSnapshots } from '../src/mcp/explore-source';
+import { formatRawSourceEvidence, scanRawSourceSnapshot } from '../src/mcp/raw-source-evidence';
 import { buildNodeView } from '../src/cli/node-view';
-import { loadTimeoutSkipMap, TIMEOUT_SKIP_PREFIX } from '../src/extraction/timeout-skip';
+import { loadTimeoutSkipMap, recordTimeoutSkip, TIMEOUT_SKIP_PREFIX } from '../src/extraction/timeout-skip';
 import { getCodeGraphDir } from '../src/directory';
 import { PortableCoordinator } from '../src/sync/portable/protocol';
 import type { QueryBuilder } from '../src/db/queries';
@@ -40,6 +42,7 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     try {
@@ -305,6 +308,218 @@ describe('UTF-16 LE/BE end-to-end indexing, fast path, sync, and queries', () =>
       await reopened.close();
     }
   }, 30_000);
+
+  it('clears stale sync_file_failed and timeout-skip when a UTF-16 LE file matches its indexed V1 hash', async () => {
+    const dir = makeTempDir('cg-utf16-sync-recover-');
+    const fileV1 = '#ifndef _STABLE_H\r\n#define _STABLE_H\r\nint stable_utf16_v1(void) { return 1; }\r\n#endif\r\n';
+    const filePath = path.join(dir, 'stable.h');
+    fs.writeFileSync(filePath, encodeUtf16Le(fileV1, true));
+
+    const facade = CodeGraph.initSync(dir);
+    await facade.indexAll();
+    await facade.resolveReferences();
+    facade.close();
+    await facade.whenIdle();
+
+    const cg = CodeGraph.openPortableRaw(
+      dir,
+      new PortableCoordinator(getCodeGraphDir(dir)).active,
+      false,
+    );
+    try {
+      const q = (cg as unknown as { queries: QueryBuilder }).queries;
+      const stV1 = fs.statSync(filePath);
+      recordTimeoutSkip(q, 'stable.h', stV1, fileV1, 'Parse timed out after 1000ms');
+      q.applyMetadataChanges({
+        index_sync_failure_baseline: 'complete',
+        index_completeness: 'incomplete',
+        index_diagnostics: JSON.stringify([
+          { code: 'sync_file_failed', severity: 'error', filePath: 'stable.h', message: 'Parse timed out after 1000ms' },
+        ]),
+      });
+
+      const syncSame = await cg.sync({ adaptive: false });
+      expect(syncSame.complete).toBe(true);
+      expect(cg.getIndexCompleteness().status).toBe('complete');
+      expect(loadTimeoutSkipMap(q).has('stable.h')).toBe(false);
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  }, 30_000);
+
+  it('preserves cross-file declaration-macro recovery from BOM-less UTF-16 LE headers in both TS and Rust macro modes', async () => {
+    const nativeBinary = rustMacroBinaryPath();
+    const modes: Array<'0' | '1'> = fs.existsSync(nativeBinary) ? ['0', '1'] : ['0'];
+
+    for (const mode of modes) {
+      vi.stubEnv('CODEGRAPH_RUST_MACROS', mode);
+      if (mode === '1') vi.stubEnv('CODEGRAPH_RUST_MACROS_PATH', nativeBinary);
+
+      const dir = makeTempDir(`cg-utf16-macro-expand-${mode}-`);
+      const defsH = '#define DECLARE_API(name) int name(void);\r\n';
+      const userCpp = '#include "defs.h"\nDECLARE_API(recovered)\n';
+      fs.writeFileSync(path.join(dir, 'defs.h'), encodeUtf16Le(defsH, false));
+      fs.writeFileSync(path.join(dir, 'user.cpp'), userCpp, 'utf8');
+
+      const cg = await CodeGraph.init(dir);
+      try {
+        const res = await cg.indexAll();
+        expect(res.success).toBe(true);
+        expect(res.filesErrored).toBe(0);
+        const recovered = cg.getNodesByName('recovered');
+        expect(recovered.length, `mode=${mode}`).toBeGreaterThanOrEqual(1);
+      } finally {
+        await cg.close();
+      }
+    }
+  }, 30_000);
+
+  it('ripgrep raw-source evidence falls back to Node for BOM-less UTF-16 LE/BE files and never falsely claims CONFIRMED_ABSENT', async () => {
+    const dir = makeTempDir('cg-utf16-rg-evidence-');
+    const utf8Text = '#define UTF8_ONLY_TOKEN 1\n';
+    const leBomText = '#define UTF16_LE_BOM_TOKEN 2\r\n';
+    const leNoBomText = '#define UTF16_LE_NOBOM_TOKEN 3\r\n';
+    const beNoBomText = '#define UTF16_BE_NOBOM_TOKEN 4\n';
+
+    const utf8Bytes = Buffer.from(utf8Text, 'utf8');
+    const leBomBytes = encodeUtf16Le(leBomText, true);
+    const leNoBomBytes = encodeUtf16Le(leNoBomText, false);
+    const beNoBomBytes = encodeUtf16Be(beNoBomText, false);
+
+    fs.writeFileSync(path.join(dir, 'a_utf8.h'), utf8Bytes);
+    fs.writeFileSync(path.join(dir, 'b_le_bom.h'), leBomBytes);
+    fs.writeFileSync(path.join(dir, 'c_le_nobom.h'), leNoBomBytes);
+    fs.writeFileSync(path.join(dir, 'd_be_nobom.h'), beNoBomBytes);
+
+    const files = [
+      { path: 'a_utf8.h', size: utf8Bytes.length },
+      { path: 'b_le_bom.h', size: leBomBytes.length },
+      { path: 'c_le_nobom.h', size: leNoBomBytes.length },
+      { path: 'd_be_nobom.h', size: beNoBomBytes.length },
+    ];
+
+    // 1. Mixed UTF-8 + BOM UTF-16 + BOM-less UTF-16 LE/BE with ripgrep backend:
+    //    must find matches inside BOM-less UTF-16 LE & BE via hybrid Node fallback.
+    const mixedReport = await scanRawSourceSnapshot({
+      projectRoot: dir,
+      files,
+      specs: [
+        { label: 'UTF16_LE_BOM_TOKEN', needle: 'UTF16_LE_BOM_TOKEN', mode: 'identifier' },
+        { label: 'UTF16_LE_NOBOM_TOKEN', needle: 'UTF16_LE_NOBOM_TOKEN', mode: 'identifier' },
+        { label: 'UTF16_BE_NOBOM_TOKEN', needle: 'UTF16_BE_NOBOM_TOKEN', mode: 'identifier' },
+      ],
+      omittedQueries: 0,
+      timeoutMs: 8_000,
+      maxScannedBytes: 512 * 1024 * 1024,
+      backend: 'ripgrep',
+    });
+    expect(mixedReport.backend).toBe('hybrid');
+    expect(mixedReport.totalScannedFiles).toBe(4);
+    expect(mixedReport.states.map((s) => s.matchingLines)).toEqual([1, 1, 1]);
+    const mixedFormatted = formatRawSourceEvidence(mixedReport);
+    expect(mixedFormatted).toContain('UTF16_LE_NOBOM_TOKEN');
+    expect(mixedFormatted).toContain('UTF16_BE_NOBOM_TOKEN');
+    expect(mixedFormatted).not.toContain('CONFIRMED_ABSENT');
+
+    // 2. When ALL target files are BOM-less UTF-16, ripgrep delegates cleanly to Node.
+    const allNoBomReport = await scanRawSourceSnapshot({
+      projectRoot: dir,
+      files: [
+        { path: 'c_le_nobom.h', size: leNoBomBytes.length },
+        { path: 'd_be_nobom.h', size: beNoBomBytes.length },
+      ],
+      specs: [{ label: 'UTF16_LE_NOBOM_TOKEN', needle: 'UTF16_LE_NOBOM_TOKEN', mode: 'identifier' }],
+      omittedQueries: 0,
+      timeoutMs: 8_000,
+      maxScannedBytes: 512 * 1024 * 1024,
+      backend: 'ripgrep',
+    });
+    expect(allNoBomReport.backend).toBe('node');
+    expect(allNoBomReport.totalScannedFiles).toBe(2);
+    expect(allNoBomReport.states[0]?.matchingLines).toBe(1);
+    expect(formatRawSourceEvidence(allNoBomReport)).not.toContain('CONFIRMED_ABSENT');
+
+    // 3. Truly absent needle across UTF-8 + BOM-less UTF-16 LE/BE scans all 4 files
+    //    before emitting CONFIRMED_ABSENT.
+    const absentReport = await scanRawSourceSnapshot({
+      projectRoot: dir,
+      files,
+      specs: [{ label: 'GENUINELY_MISSING_SYMBOL_XYZ', needle: 'GENUINELY_MISSING_SYMBOL_XYZ', mode: 'identifier' }],
+      omittedQueries: 0,
+      timeoutMs: 8_000,
+      maxScannedBytes: 512 * 1024 * 1024,
+      backend: 'ripgrep',
+    });
+    expect(absentReport.backend).toBe('hybrid');
+    expect(absentReport.totalScannedFiles).toBe(4);
+    expect(absentReport.states[0]?.matchingLines).toBe(0);
+    expect(formatRawSourceEvidence(absentReport)).toContain('CONFIRMED_ABSENT');
+  });
+
+  it('tracks hybrid Node fallback byte budget independently of ripgrep bytes and accounts raw UTF-16 byte lengths', async () => {
+    const dir = makeTempDir('cg-utf16-rg-budget-');
+    // 120-byte UTF-8 file scanned by ripgrep + 30-byte BOM-less UTF-16 LE file
+    // scanned by Node fallback (15 ASCII chars * 2 bytes = 30 bytes).
+    const utf8Text = '// ' + 'x'.repeat(116) + '\n';
+    const utf16Text = '#define HIT 1\r\n';
+    const utf8Bytes = Buffer.from(utf8Text, 'utf8');
+    const utf16Bytes = encodeUtf16Le(utf16Text, false);
+    expect(utf8Bytes.length).toBe(120);
+    expect(utf16Bytes.length).toBe(30);
+
+    fs.writeFileSync(path.join(dir, 'big_utf8.h'), utf8Bytes);
+    fs.writeFileSync(path.join(dir, 'small_utf16.h'), utf16Bytes);
+
+    // 1. Hybrid mode with Node budget = 30 bytes: ripgrep's 120 bytes must NOT
+    //    exhaust the Node fallback budget for the 30-byte UTF-16 file.
+    const hybridReport = await scanRawSourceSnapshot({
+      projectRoot: dir,
+      files: [
+        { path: 'big_utf8.h', size: utf8Bytes.length },
+        { path: 'small_utf16.h', size: utf16Bytes.length },
+      ],
+      specs: [{ label: 'HIT', needle: 'HIT', mode: 'identifier' }],
+      omittedQueries: 0,
+      timeoutMs: 8_000,
+      maxScannedBytes: 30,
+      backend: 'ripgrep',
+    });
+    expect(hybridReport.backend).toBe('hybrid');
+    expect(hybridReport.budgetReached).toBe(false);
+    expect(hybridReport.totalScannedFiles).toBe(2);
+    expect(hybridReport.totalScannedBytes).toBe(150);
+    expect(hybridReport.states[0]?.matchingLines).toBe(1);
+    expect(formatRawSourceEvidence(hybridReport)).not.toContain('INCONCLUSIVE');
+
+    // 2. Node byte accounting uses raw on-disk byte length (not shrunk decoded
+    //    UTF-8 length): two 40-byte UTF-16 files under a 60-byte budget stop
+    //    after the first file with budgetReached = true.
+    const fortyA = encodeUtf16Le('#define AAA_40 123\r\n', false);
+    const fortyB = encodeUtf16Le('#define BBB_40 456\r\n', false);
+    expect(fortyA.length).toBe(40);
+    expect(fortyB.length).toBe(40);
+    fs.writeFileSync(path.join(dir, 'forty_a.h'), fortyA);
+    fs.writeFileSync(path.join(dir, 'forty_b.h'), fortyB);
+
+    const budgetReport = await scanRawSourceSnapshot({
+      projectRoot: dir,
+      files: [
+        { path: 'forty_a.h', size: fortyA.length },
+        { path: 'forty_b.h', size: fortyB.length },
+      ],
+      specs: [{ label: 'BBB_40', needle: 'BBB_40', mode: 'identifier' }],
+      omittedQueries: 0,
+      timeoutMs: 8_000,
+      maxScannedBytes: 60,
+      backend: 'node',
+    });
+    expect(budgetReport.budgetReached).toBe(true);
+    expect(budgetReport.totalScannedFiles).toBe(1);
+    expect(budgetReport.totalScannedBytes).toBe(40);
+    expect(formatRawSourceEvidence(budgetReport)).toContain('INCONCLUSIVE');
+    expect(formatRawSourceEvidence(budgetReport)).not.toContain('CONFIRMED_ABSENT');
+  });
 });
 
 describe('tree-sitter ERROR-tree linear traversal guard', () => {

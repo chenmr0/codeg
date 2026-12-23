@@ -1,9 +1,10 @@
 import type CodeGraph from '../index';
+import { readFile } from 'fs/promises';
 import { spawn } from 'child_process';
 import { basename, extname } from 'path';
 import { rgPath as bundledRgPath } from '@vscode/ripgrep';
 import { CONFIG_LEAF_LANGUAGES, validatePathWithinRoot } from '../utils';
-import { readSourceFile } from '../text-encoding';
+import { decodeSourceBuffer } from '../text-encoding';
 
 /**
  * A deliberately high, but finite, ceiling for the Node fallback used by rare
@@ -189,6 +190,10 @@ async function scanFilesWithNode(
     cancelled: false,
   },
 ): Promise<ScanProgress> {
+  // Track bytes read by Node separately from `progress.totalScannedBytes` so
+  // ripgrep-streamed bytes in hybrid mode do not consume the Node fallback
+  // budget, while `progress.totalScannedBytes` still reports combined totals.
+  let nodeScannedBytes = 0;
   for (const file of files) {
     if (scanExpired(deadline, signal)) {
       if (signal?.aborted) progress.cancelled = true;
@@ -197,7 +202,7 @@ async function scanFilesWithNode(
     }
     const applicable = applicableStates(states, file.path);
     if (applicable.length === 0) continue;
-    if (progress.totalScannedBytes + file.size > maxScannedBytes) {
+    if (nodeScannedBytes + file.size > maxScannedBytes) {
       progress.budgetReached = true;
       break;
     }
@@ -206,9 +211,9 @@ async function scanFilesWithNode(
       for (const state of applicable) state.unreadableFiles++;
       continue;
     }
-    let content: string;
+    let raw: Buffer;
     try {
-      content = await readSourceFile(abs, { signal });
+      raw = await readFile(abs, { signal });
     } catch {
       if (signal?.aborted) {
         progress.cancelled = true;
@@ -217,7 +222,9 @@ async function scanFilesWithNode(
       for (const state of applicable) state.unreadableFiles++;
       continue;
     }
-    const actualBytes = Buffer.byteLength(content, 'utf-8');
+    const content = decodeSourceBuffer(raw);
+    const actualBytes = raw.length;
+    nodeScannedBytes += actualBytes;
     progress.totalScannedBytes += actualBytes;
     progress.totalScannedFiles++;
     for (const state of applicable) {
@@ -426,9 +433,50 @@ async function scanWithRipgrep(
     for (const file of inventory.stdout.split('\0').map(normalizeRgPath).filter(Boolean)) visible.add(file);
   }
   const byPath = new Map(files.map((file) => [normalizeRgPath(file.path), file]));
-  const covered = files.filter((file) => visible.has(normalizeRgPath(file.path)));
-  const missing = files.filter((file) => !visible.has(normalizeRgPath(file.path)));
+  const visibleCovered = files.filter((file) => visible.has(normalizeRgPath(file.path)));
+  if (visibleCovered.length === 0 && files.length > 0) return null;
+
+  // ripgrep automatically transcodes UTF-16 files that carry a BOM, but scans
+  // BOM-less UTF-16 LE/BE files as raw bytes where NUL-interleaved characters
+  // never match UTF-8 needles — which would falsely count them as scanned and
+  // yield `CONFIRMED_ABSENT`. Detect NUL-containing files at ripgrep speed and
+  // route them to the Node fallback decoder before any absence can be claimed.
+  const nulFiles = new Set<string>();
+  for (const targets of targetBatches) {
+    const nulProbe = await runRipgrep(executable, [
+      '--files-with-matches', '--null', '--text', ...common,
+      '--regexp', '\\x00',
+      '--', ...targets,
+    ], cwd, deadline, signal, source.onProgress);
+    if (nulProbe.interruption) {
+      return {
+        progress: {
+          totalScannedFiles: 0,
+          totalScannedBytes: 0,
+          budgetReached: nulProbe.interruption === 'output_limit',
+          timeBudgetReached: nulProbe.interruption === 'timeout',
+          cancelled: nulProbe.interruption === 'cancelled',
+        },
+        backend: 'ripgrep',
+      };
+    }
+    if (nulProbe.error || (nulProbe.status !== 0 && nulProbe.status !== 1)) return null;
+    if (nulProbe.status === 0) {
+      for (const file of nulProbe.stdout.split('\0').map(normalizeRgPath).filter(Boolean)) {
+        nulFiles.add(file);
+      }
+    }
+  }
+
+  const covered = visibleCovered.filter((file) => !nulFiles.has(normalizeRgPath(file.path)));
+  const missing = files.filter((file) => {
+    const norm = normalizeRgPath(file.path);
+    return !visible.has(norm) || nulFiles.has(norm);
+  });
   if (covered.length === 0 && files.length > 0) return null;
+  const rgVisible = nulFiles.size > 0
+    ? new Set(covered.map((file) => normalizeRgPath(file.path)))
+    : visible;
 
   const patterns = [...new Set(states.map((state) => state.spec.needle))];
   const searchOutputs: string[] = [];
@@ -440,7 +488,7 @@ async function scanWithRipgrep(
     ], cwd, deadline, signal, source.onProgress);
     searchOutputs.push(search.stdout);
     if (search.interruption) {
-      for (const output of searchOutputs) recordRipgrepOutput(output, visible, byPath, states);
+      for (const output of searchOutputs) recordRipgrepOutput(output, rgVisible, byPath, states);
       return {
         progress: {
           totalScannedFiles: 0,
@@ -469,7 +517,7 @@ async function scanWithRipgrep(
     }
   }
 
-  for (const output of searchOutputs) recordRipgrepOutput(output, visible, byPath, states);
+  for (const output of searchOutputs) recordRipgrepOutput(output, rgVisible, byPath, states);
 
   if (missing.length > 0) {
     await scanFilesWithNode(source, missing, states, maxScannedBytes, deadline, signal, progress);

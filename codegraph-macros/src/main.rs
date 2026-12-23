@@ -202,7 +202,15 @@ fn file_row<'a>(root: &Path, relative: &'a str) -> Row<'a> {
     match content {
         Ok(bytes) => {
             row.bytes = bytes.len();
-            match std::str::from_utf8(&bytes).map_err(|_| "invalid-utf8").and_then(scan) {
+            // BOM-less UTF-16 LE/BE ASCII files are valid UTF-8 (NUL bytes are
+            // valid ASCII) and would silently yield empty macro contributions
+            // here. Defer any NUL-containing source to TS's unified decoder.
+            let scanned = if bytes.contains(&0) {
+                Err("contains-nul")
+            } else {
+                std::str::from_utf8(&bytes).map_err(|_| "invalid-utf8").and_then(scan)
+            };
+            match scanned {
                 Ok(c) => { row.status = "ok"; row.reason = "none"; row.contribution = Some(c); }
                 Err(reason) => row.reason = reason,
             }
@@ -274,5 +282,28 @@ mod tests {
         for s in ["#\ndefine A 1", "#define\nA 1", "#define N /*x\n*/", "#define A\u{a0}1", "#define A 1\r"] {
             assert!(scan(s).is_err(), "{s}");
         }
+    }
+    #[test] fn defers_bomless_utf16_with_nul_bytes_to_ts() {
+        let dir = std::env::temp_dir().join(format!("cg-macros-nul-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let canonical = fs::canonicalize(&dir).unwrap();
+        let src = "#define EXPORTED_MACRO 42\r\n";
+        let utf16le: Vec<u8> = src.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let utf16be: Vec<u8> = src.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
+        fs::write(canonical.join("le.h"), &utf16le).unwrap();
+        fs::write(canonical.join("be.h"), &utf16be).unwrap();
+
+        let le_row = file_row(&canonical, "le.h");
+        assert_eq!(le_row.status, "fallback");
+        assert_eq!(le_row.reason, "contains-nul");
+        assert!(le_row.contribution.is_none());
+
+        let be_row = file_row(&canonical, "be.h");
+        assert_eq!(be_row.status, "fallback");
+        assert_eq!(be_row.reason, "contains-nul");
+        assert!(be_row.contribution.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

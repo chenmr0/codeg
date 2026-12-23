@@ -63,6 +63,67 @@ describe.skipIf(!available)('native macro scanner differential', () => {
     expect(c.metrics.mode, c.metrics.reason).toBe('rust'); expect(c.metrics.fallbackFiles).toBe(3);
     expect([...c.names]).toEqual(['N', 'A']); expect(c.metrics.readErrors).toBe(1);
   });
+  it('defers UTF-16 LE/BE headers (with and without BOM) to TS with full parity', async () => {
+    const toBe = (text: string): Buffer => {
+      const buf = Buffer.from(text, 'utf16le');
+      buf.swap16();
+      return buf;
+    };
+    const cases: Array<{ file: string; bytes: Buffer; expectedMacro: string; expectedReason: string }> = [
+      {
+        file: 'le_bom.h',
+        bytes: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('#define LE_BOM_M 1\r\n', 'utf16le')]),
+        expectedMacro: 'LE_BOM_M',
+        expectedReason: 'contains-nul',
+      },
+      {
+        file: 'be_bom.h',
+        bytes: Buffer.concat([Buffer.from([0xfe, 0xff]), toBe('#define BE_BOM_M 2\n')]),
+        expectedMacro: 'BE_BOM_M',
+        expectedReason: 'contains-nul',
+      },
+      {
+        file: 'le_nobom.h',
+        bytes: Buffer.from('#define LE_NOBOM_M 3\r\n', 'utf16le'),
+        expectedMacro: 'LE_NOBOM_M',
+        expectedReason: 'contains-nul',
+      },
+      {
+        file: 'be_nobom.h',
+        bytes: toBe('#define BE_NOBOM_M 4\n'),
+        expectedMacro: 'BE_NOBOM_M',
+        expectedReason: 'contains-nul',
+      },
+    ];
+    for (const c of cases) fs.writeFileSync(path.join(root, c.file), c.bytes);
+    const files = cases.map((c) => c.file);
+
+    const reasons = new Map<string, string>();
+    for await (const row of streamRustMacros(root, files)) {
+      expect(row.status, row.path).toBe('fallback');
+      reasons.set(row.path, row.reason);
+    }
+    for (const c of cases) expect(reasons.get(c.file)).toBe(c.expectedReason);
+
+    vi.stubEnv('CODEGRAPH_RUST_MACROS', '0');
+    const ts = await buildMacroContext(root, files);
+    vi.stubEnv('CODEGRAPH_RUST_MACROS', '1');
+    const native = await buildMacroContext(root, files);
+    expect(native.metrics.mode, native.metrics.reason).toBe('rust');
+    expect(native.metrics.fallbackFiles).toBe(cases.length);
+    for (const c of cases) {
+      expect(ts.names.has(c.expectedMacro), c.file).toBe(true);
+      expect(native.names.has(c.expectedMacro), c.file).toBe(true);
+    }
+    expect([...native.names]).toEqual([...ts.names]);
+    expect(native.definitions).toEqual(ts.definitions);
+
+    vi.stubEnv('CODEGRAPH_RUST_MACROS', 'verify');
+    const verified = await buildMacroContext(root, files);
+    expect(verified.metrics.mode, verified.metrics.reason).toBe('verify');
+    expect([...verified.names]).toEqual([...ts.names]);
+  });
+
   it('automatically uses only a validated helper at the large-context threshold', async () => {
     fs.writeFileSync(path.join(root, 'auto.h'), '#define AUTO_MACRO 1\n');
     vi.stubEnv('CODEGRAPH_RUST_MACROS', undefined);

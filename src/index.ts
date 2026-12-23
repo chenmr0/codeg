@@ -10,7 +10,8 @@ import * as path from 'path';
 import { appendAdaptiveLog, formatAdaptiveDecision } from './sync/adaptive-log';
 import { resolveSyncPolicy, resolvedSyncPolicy, type ResolvedSyncPolicy } from './sync/sync-policy';
 import { createHash } from 'crypto';
-import { existsSync, statSync, realpathSync, lstatSync, openSync, fstatSync, readSync, closeSync, readFileSync, constants } from 'fs';
+import { existsSync, statSync, realpathSync, lstatSync, openSync, fstatSync, readSync, closeSync, constants } from 'fs';
+import { readSourceFileSync } from './text-encoding';
 import {
   Node,
   Edge,
@@ -2973,7 +2974,7 @@ export class CodeGraph {
         if (st.isFile() && (!scopedSet || scopedSet.has(diagnostic.filePath))) {
           const tracked = this.queries.getFileByPath(diagnostic.filePath);
           if (tracked) {
-            const diskHash = createHash('sha256').update(readFileSync(fullPath, 'utf8')).digest('hex');
+            const diskHash = createHash('sha256').update(readSourceFileSync(fullPath)).digest('hex');
             if (diskHash === tracked.contentHash) {
               clearTimeoutSkip(this.queries, diagnostic.filePath);
               return false;
