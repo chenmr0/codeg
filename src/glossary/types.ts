@@ -243,6 +243,8 @@ export interface GlossaryProviderConfig {
   effort?: 'none' | 'low' | 'medium' | 'high';
   timeoutMs?: number;
   cwd?: string;
+  /** Optional progress/notice logger (e.g. for one-time legacy CLI flag downgrade notices) */
+  onProgress?: (message: string) => void;
 }
 
 export interface GlossaryGenerationOptions {

@@ -601,7 +601,7 @@ const TRANSIENT_LLM_ERROR_RE =
   /\b(?:eof|econnreset|eai_again|enotfound|epipe|socket hang up|rate limit|429|500|502|503|504|temporarily unavailable|connection reset)\b/i;
 
 const PERMANENT_LLM_ERROR_RE =
-  /\b(?:401|402|403|billing_error|insufficient balance|invalid api key|unauthorized|not found)\b/i;
+  /\b(?:401|402|403|billing_error|insufficient balance|invalid api key|unauthorized|not found|unknown option|unknown flag|unknown arguments?|unrecognized option|unrecognized arguments?|unexpected argument|flag provided but not defined|no such option)\b/i;
 
 async function completeWithTransientRetry(
   provider: GlossaryLLMProvider,
@@ -644,12 +644,18 @@ async function runWithConcurrency<T>(
   const limit = Math.max(1, concurrency);
   const results = new Array<T>(tasks.length);
   let nextIndex = 0;
+  let aborted = false;
 
   const workers = Array.from({ length: Math.min(limit, tasks.length) }, async () => {
-    while (true) {
+    while (!aborted) {
       const idx = nextIndex++;
       if (idx >= tasks.length) break;
-      results[idx] = await tasks[idx]!();
+      try {
+        results[idx] = await tasks[idx]!();
+      } catch (err) {
+        aborted = true;
+        throw err;
+      }
     }
   });
 
@@ -930,6 +936,7 @@ export async function generateRepoGlossary(
     provider = createGlossaryLLMProvider({
       ...providerConfig,
       cwd: providerConfig.cwd ?? projectRoot,
+      onProgress: providerConfig.onProgress ?? onProgress,
     });
     if (provider) {
       onProgress?.(`Using LLM provider: ${provider.name}${provider.model ? ` (${provider.model})` : ''}`);

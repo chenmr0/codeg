@@ -1074,4 +1074,137 @@ if (input.includes('failed the deterministic supersequence verifier')) {
       await cg.whenIdle();
     }
   }, 30_000);
+
+  it('auto-downgrades legacy codeagentcli missing --effort across concurrent batches, and fails fast on non-degradable CLI errors', async () => {
+    const repoRoot = makeTempRepo();
+    const write = (rel: string, content: string) => {
+      const abs = path.join(repoRoot, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, content, 'utf8');
+    };
+    write(
+      'src/dsp/srs_ctrl.c',
+      `
+int srs_datactrl_init(void) { return 0; }
+int srs_datactrl_start(void) { return 0; }
+int srs_datactrl_stop(void) { return 0; }
+int uudp_pkt_send(void) { return 0; }
+int uudp_pkt_recv(void) { return 0; }
+int uudp_pkt_drop(void) { return 0; }
+int prach_slot_cfg(void) { return 0; }
+int prach_slot_run(void) { return 0; }
+int prach_slot_clr(void) { return 0; }
+`,
+    );
+
+    const makeFakeBin = (name: string, scriptBody: string): string => {
+      const jsPath = path.join(repoRoot, `${name}.cjs`);
+      fs.writeFileSync(jsPath, scriptBody, 'utf8');
+      if (process.platform === 'win32') {
+        const cmdPath = path.join(repoRoot, `${name}.cmd`);
+        fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`, 'utf8');
+        return cmdPath;
+      }
+      const shPath = path.join(repoRoot, name);
+      fs.writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${jsPath}" "$@"\n`, 'utf8');
+      fs.chmodSync(shPath, 0o755);
+      return shPath;
+    };
+
+    const cg = await CodeGraph.init(repoRoot, { silent: true });
+    try {
+      await cg.indexAll();
+      const db = cg.getExploreQueryConnection();
+      const dataDir = cg.getDataDirectory();
+
+      // 1. Legacy `codeagentcli` rejecting `--effort` succeeds across all concurrent batches with 0 failures
+      const legacyBin = makeFakeBin(
+        '.fake-legacy-codeagent',
+        `const fs = require('fs');
+const args = process.argv.slice(2);
+const input = fs.readFileSync(0, 'utf8');
+if (args.includes('--effort')) {
+  process.stderr.write("error: unknown option '--effort'\\n");
+  process.exit(1);
+}
+const m = input.match(/Marked stems to expand \\(\\d+\\): (.+)/);
+const stems = m ? [...m[1].matchAll(/"([^"]+)"/g)].map(x => x[1]) : [];
+const map = {
+  srs: ['Sounding Reference Signal', '探测参考信号'],
+  uudp: ['User Plane UDP', '用户面UDP'],
+  prach: ['Physical Random Access Channel', '物理随机接入信道'],
+};
+const items = stems.map(stem => ({
+  stem,
+  english: map[stem] ? map[stem][0] : stem.toUpperCase(),
+  zh: map[stem] ? map[stem][1] : stem,
+  aliases: [],
+  confidence: 'high',
+  relevance: 5,
+  evidence: '3GPP常识',
+}));
+process.stdout.write(JSON.stringify({ scopeSummary: 'NR DSP 控制模块', scopeAliases: ['dsp', 'srs'], items }));
+`,
+      );
+
+      const logs: string[] = [];
+      const res = await generateRepoGlossary(db, {
+        projectRoot: repoRoot,
+        dataDir,
+        providerConfig: {
+          provider: 'codeagent',
+          llmBin: legacyBin,
+          effort: 'low',
+        },
+        minFreq: 3,
+        batchSize: 1,
+        concurrency: 2,
+        scopes: ['src/dsp'],
+        onProgress: (m) => logs.push(m),
+      });
+
+      expect(res.stats.batchesPlanned).toBeGreaterThanOrEqual(3);
+      expect(res.stats.failedBatches).toBe(0);
+      expect(res.stats.verifiedCount + res.stats.conventionalCount).toBeGreaterThanOrEqual(3);
+      const downgradeLogs = logs.filter((l) => l.includes('does not support --effort'));
+      expect(downgradeLogs).toHaveLength(1);
+
+      // 2. Non-degradable CLI usage error (`unknown option '--model'`) fails fast instead of spawning every batch
+      const failFastCounter = path.join(repoRoot, '.failfast-count.txt');
+      const brokenBin = makeFakeBin(
+        '.fake-broken-codeagent',
+        `const fs = require('fs');
+const c = ${JSON.stringify(failFastCounter)};
+const n = (fs.existsSync(c) ? Number(fs.readFileSync(c, 'utf8')) : 0) + 1;
+fs.writeFileSync(c, String(n), 'utf8');
+process.stderr.write("error: unknown option '--model'\\n");
+process.exit(1);
+`,
+      );
+
+      await expect(
+        generateRepoGlossary(db, {
+          projectRoot: repoRoot,
+          dataDir,
+          refreshCache: true,
+          providerConfig: {
+            provider: 'codeagent',
+            llmBin: brokenBin,
+            model: 'unsupported-model',
+            effort: 'low',
+          },
+          minFreq: 3,
+          batchSize: 1,
+          concurrency: 1,
+          scopes: ['src/dsp'],
+        }),
+      ).rejects.toThrow(/unknown option '--model'/i);
+
+      // Must stop after the very first batch instead of running all >= 3 batches
+      expect(Number(fs.readFileSync(failFastCounter, 'utf8'))).toBe(1);
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  }, 30_000);
 });

@@ -45,13 +45,125 @@ interface ResolvedBinary {
   resolvedPath: string;
 }
 
-const HARNESS_BINARY_ALIASES: Record<'agy' | 'codeagent' | 'claude' | 'codex', readonly string[]> = {
+export type HarnessProviderName = 'agy' | 'codeagent' | 'claude' | 'codex';
+
+const HARNESS_BINARY_ALIASES: Record<HarnessProviderName, readonly string[]> = {
   agy: ['agy'],
   // D:\python_code\CodeAgent builds `codeagentcli` / `codeAgentCLI`; some installs alias `codeagent`
   codeagent: ['codeagentcli', 'codeAgentCLI', 'codeagent'],
   claude: ['claude'],
   codex: ['codex'],
 };
+
+/**
+ * Optional/newer CLI flags that may safely be dropped when an older local
+ * harness binary rejects them with an "unknown option" error.
+ * Essential flags (`-p`, `--output-format`, `exec`) and explicit user overrides
+ * (`--model`) are deliberately excluded so broken invocations still fail fast.
+ */
+const DEGRADABLE_HARNESS_FLAGS: Record<HarnessProviderName, ReadonlySet<string>> = {
+  agy: new Set(['--disable-slash-commands', '--effort', '--print-timeout']),
+  codeagent: new Set(['--tools', '--no-session-persistence', '--max-turns', '--effort']),
+  claude: new Set(['--tools', '--no-session-persistence', '--max-turns', '--effort']),
+  codex: new Set(),
+};
+
+function normalizeCliFlagName(rawFlag: string): string {
+  const trimmed = rawFlag.trim().replace(/^['"`]+|['"`]+$/g, '');
+  const eqIdx = trimmed.indexOf('=');
+  const base = eqIdx === -1 ? trimmed : trimmed.slice(0, eqIdx);
+  if (base.startsWith('--')) return base.toLowerCase();
+  // Go stdlib `flag` formats missing flags with a single dash (`-effort`)
+  if (base.startsWith('-') && base.length > 2) return `-${base}`.toLowerCase();
+  return base.toLowerCase();
+}
+
+const SINGLE_UNKNOWN_OPTION_PATTERNS: readonly RegExp[] = [
+  // Commander (`error: unknown option '--effort'`, `'--tools='`), Cobra/pflag (`unknown flag: --effort`),
+  // Clap (`unexpected argument '--effort' found`), GNU getopt (`unrecognized option '--effort'`),
+  // generic (`invalid option '--effort'`, `unsupported flag: --effort`)
+  /\b(?:unknown|unrecognized|unsupported|invalid|unexpected)\s+(?:cli\s+)?(?:option|flag|argument|switch)\b[ \t:=]*['"`]?(--?[a-z][a-z0-9-]*)(?:=[^\s'"`]*)?['"`]?/gi,
+  // Go stdlib `flag`: `flag provided but not defined: -effort`
+  /\bflag\s+provided\s+but\s+not\s+defined[ \t]*:[ \t]*['"`]?(--?[a-z][a-z0-9-]*)['"`]?/gi,
+  // Python click/optparse: `No such option: --effort`
+  /\bno\s+such\s+(?:option|flag)[ \t]*:[ \t]*['"`]?(--?[a-z][a-z0-9-]*)['"`]?/gi,
+  // yargs singular: `Unknown argument: effort`
+  /\bunknown\s+argument[ \t]*:[ \t]*['"`]?([a-z][a-z0-9-]*)['"`]?/gi,
+  // Inverted phrasing: `'--effort' is not a recognized option` / `'--effort' is an unknown option`
+  /['"`]?(--[a-z][a-z0-9-]*)(?:=[^\s'"`]*)?['"`]?\s+is\s+(?:an?\s+(?:unknown|unrecognized|unsupported|invalid)|not\s+(?:a\s+)?(?:recognized|supported|valid))\s+(?:option|flag|argument|switch)\b/gi,
+];
+
+const MULTI_UNKNOWN_OPTION_PATTERNS: readonly RegExp[] = [
+  // Python argparse (`unrecognized arguments: --no-session-persistence --effort low`),
+  // yargs plural (`Unknown arguments: effort, max-turns`), generic plural (`unknown options: ...`)
+  /\b(?:unknown|unrecognized|unsupported|invalid|unexpected)\s+(?:cli\s+)?(?:options|flags|arguments|switches)[ \t]*:[ \t]*([^\r\n]+)/gi,
+];
+
+/**
+ * Inspect a failed harness CLI's stderr/stdout and return any degradable flags
+ * that were passed in this invocation and explicitly rejected as unknown options.
+ */
+export function detectUnsupportedHarnessFlags(
+  errorText: string,
+  passedDegradableFlags: readonly string[],
+): string[] {
+  if (!errorText || passedDegradableFlags.length === 0) return [];
+  const allowed = new Set(passedDegradableFlags.map(normalizeCliFlagName));
+  const matched: string[] = [];
+  const seen = new Set<string>();
+
+  const recordIfAllowed = (rawToken: string, allowBareLongName = false) => {
+    const cleaned = rawToken.trim().replace(/^['"`(]+|['"`),.;:]+$/g, '');
+    if (!cleaned) return;
+    let normalized = normalizeCliFlagName(cleaned);
+    if (allowBareLongName && !normalized.startsWith('-') && /^[a-z][a-z0-9-]*$/.test(normalized)) {
+      normalized = `--${normalized}`;
+    }
+    if (allowed.has(normalized) && !seen.has(normalized)) {
+      seen.add(normalized);
+      matched.push(normalized);
+    }
+  };
+
+  for (let i = 0; i < SINGLE_UNKNOWN_OPTION_PATTERNS.length; i++) {
+    const re = new RegExp(SINGLE_UNKNOWN_OPTION_PATTERNS[i]!.source, 'gi');
+    const allowBare = i === 3; // yargs `Unknown argument: effort`
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(errorText)) !== null) {
+      if (m[1]) recordIfAllowed(m[1], allowBare);
+    }
+  }
+
+  for (const baseRe of MULTI_UNKNOWN_OPTION_PATTERNS) {
+    const re = new RegExp(baseRe.source, 'gi');
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(errorText)) !== null) {
+      const tail = m[1];
+      if (!tail) continue;
+      for (const token of tail.split(/[\s,]+/)) {
+        recordIfAllowed(token, true);
+      }
+    }
+  }
+
+  return matched;
+}
+
+function getPassedDegradableFlags(name: HarnessProviderName, args: readonly string[]): string[] {
+  const degradable = DEGRADABLE_HARNESS_FLAGS[name];
+  if (degradable.size === 0) return [];
+  const passed: string[] = [];
+  const seen = new Set<string>();
+  for (const arg of args) {
+    if (!arg.startsWith('-')) continue;
+    const normalized = normalizeCliFlagName(arg);
+    if (degradable.has(normalized) && !seen.has(normalized)) {
+      seen.add(normalized);
+      passed.push(normalized);
+    }
+  }
+  return passed;
+}
 
 function quoteCmdExeToken(token: string): string {
   // Always quote paths/args containing spaces or cmd metacharacters cleanly for `cmd.exe /d /s /c`.
@@ -197,7 +309,7 @@ export function resolveCliBinary(nameOrPath: string): ResolvedBinary | null {
  * known binary aliases on PATH (e.g. `codeagentcli` -> `codeAgentCLI` -> `codeagent`).
  */
 export function resolveHarnessBinary(
-  name: 'agy' | 'codeagent' | 'claude' | 'codex',
+  name: HarnessProviderName,
   explicitBin?: string,
 ): ResolvedBinary | null {
   const custom = explicitBin?.trim() || process.env.CODEGRAPH_LLM_BIN?.trim();
@@ -217,20 +329,28 @@ export function resolveHarnessBinary(
  * and shell-quoting bugs.
  */
 export function buildHarnessArgs(
-  name: 'agy' | 'codeagent' | 'claude' | 'codex',
-  options: { model?: string; effort?: string; timeoutMs?: number } = {},
+  name: HarnessProviderName,
+  options: {
+    model?: string;
+    effort?: string;
+    timeoutMs?: number;
+    unsupportedFlags?: ReadonlySet<string>;
+  } = {},
 ): string[] {
   const timeoutSec = Math.max(15, Math.ceil((options.timeoutMs ?? 120_000) / 1000));
   const effort = options.effort ?? 'low';
+  const skip = options.unsupportedFlags && options.unsupportedFlags.size > 0
+    ? new Set([...options.unsupportedFlags].map(normalizeCliFlagName))
+    : null;
+  const isSkipped = (flag: string): boolean => Boolean(skip?.has(flag));
 
   if (name === 'agy') {
     // agy reads from STDIN cleanly when `-p` is omitted (avoiding Go flag-value parsing)
-    const args = [
-      '--disable-slash-commands',
-      '--output-format', 'text',
-      '--effort', effort,
-      '--print-timeout', `${timeoutSec}s`,
-    ];
+    const args: string[] = [];
+    if (!isSkipped('--disable-slash-commands')) args.push('--disable-slash-commands');
+    args.push('--output-format', 'text');
+    if (!isSkipped('--effort')) args.push('--effort', effort);
+    if (!isSkipped('--print-timeout')) args.push('--print-timeout', `${timeoutSec}s`);
     if (options.model) args.push('--model', options.model);
     return args;
   }
@@ -242,14 +362,11 @@ export function buildHarnessArgs(
     //   - `--no-session-persistence` avoids polluting local session history
     //   - `--max-turns 1` enforces single-turn completion
     //   - Avoid `--strict-mcp-config`, which CodeAgent rejects under enterprise MCP settings
-    const args = [
-      '-p',
-      '--output-format', 'text',
-      '--tools=',
-      '--no-session-persistence',
-      '--max-turns', '1',
-    ];
-    if (effort && effort !== 'none') args.push('--effort', effort);
+    const args = ['-p', '--output-format', 'text'];
+    if (!isSkipped('--tools')) args.push('--tools=');
+    if (!isSkipped('--no-session-persistence')) args.push('--no-session-persistence');
+    if (!isSkipped('--max-turns')) args.push('--max-turns', '1');
+    if (effort && effort !== 'none' && !isSkipped('--effort')) args.push('--effort', effort);
     if (options.model) args.push('--model', options.model);
     return args;
   }
@@ -434,15 +551,18 @@ export function runSubprocessWithStdin(
  *   - `codex`:     stdin -> `codex exec [--model <m>] -`
  */
 class HarnessCliProvider implements GlossaryLLMProvider {
-  readonly name: 'agy' | 'codeagent' | 'claude' | 'codex';
+  readonly name: HarnessProviderName;
   readonly model?: string;
   private readonly resolved: ResolvedBinary;
   private readonly effort: string;
   private readonly timeoutMs: number;
   private readonly cwd?: string;
+  private readonly onProgress?: (message: string) => void;
+  /** Degradable optional flags discovered to be unsupported by this CLI binary */
+  private readonly unsupportedFlags = new Set<string>();
 
   constructor(
-    name: 'agy' | 'codeagent' | 'claude' | 'codex',
+    name: HarnessProviderName,
     config: GlossaryProviderConfig,
   ) {
     const resolved = resolveHarnessBinary(name, config.llmBin);
@@ -458,37 +578,63 @@ class HarnessCliProvider implements GlossaryLLMProvider {
     this.effort = config.effort ?? 'low';
     this.timeoutMs = config.timeoutMs ?? 120_000;
     this.cwd = config.cwd;
+    this.onProgress = config.onProgress;
   }
 
   async complete(prompt: string): Promise<LLMCallResult> {
     const start = Date.now();
-    const cliArgs = [
-      ...this.resolved.prefixArgs,
-      ...buildHarnessArgs(this.name, {
+    const maxAttempts = DEGRADABLE_HARNESS_FLAGS[this.name].size + 1;
+    let lastError: Error | null = null;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const harnessArgs = buildHarnessArgs(this.name, {
         model: this.model,
         effort: this.effort,
         timeoutMs: this.timeoutMs,
-      }),
-    ];
+        unsupportedFlags: this.unsupportedFlags,
+      });
+      const passedDegradable = getPassedDegradableFlags(this.name, harnessArgs);
+      const cliArgs = [...this.resolved.prefixArgs, ...harnessArgs];
 
-    const res = await runSubprocessWithStdin(this.resolved.command, cliArgs, prompt, {
-      timeoutMs: this.timeoutMs,
-      cwd: this.cwd,
-      useShell: this.resolved.useShell,
-      isWindowsBatch: this.resolved.isWindowsBatch,
-    });
+      const res = await runSubprocessWithStdin(this.resolved.command, cliArgs, prompt, {
+        timeoutMs: this.timeoutMs,
+        cwd: this.cwd,
+        useShell: this.resolved.useShell,
+        isWindowsBatch: this.resolved.isWindowsBatch,
+      });
 
-    if (res.exitCode !== 0) {
+      if (res.exitCode === 0) {
+        return {
+          text: res.stdout.trim(),
+          provider: this.name,
+          model: this.model,
+          durationMs: Date.now() - start,
+        };
+      }
+
+      const combinedOutput = [res.stderr.trim(), res.stdout.trim()].filter(Boolean).join('\n');
+      const rejectedFlags = detectUnsupportedHarnessFlags(combinedOutput, passedDegradable);
+      if (rejectedFlags.length > 0) {
+        const newlyDiscovered = rejectedFlags.filter((flag) => !this.unsupportedFlags.has(flag));
+        for (const flag of rejectedFlags) {
+          this.unsupportedFlags.add(flag);
+        }
+        if (newlyDiscovered.length > 0) {
+          this.onProgress?.(
+            `Harness "${this.name}" (${this.resolved.resolvedPath}) does not support ${newlyDiscovered.join(', ')}; retrying without ${newlyDiscovered.length === 1 ? 'it' : 'them'} for older CLI compatibility.`,
+          );
+        }
+        continue;
+      }
+
       const errDetail = res.stderr.trim() || res.stdout.trim() || `exit code ${res.exitCode}`;
-      throw new Error(`Harness "${this.name}" (${this.resolved.resolvedPath}) failed (exit ${res.exitCode}): ${errDetail.slice(0, 500)}`);
+      lastError = new Error(
+        `Harness "${this.name}" (${this.resolved.resolvedPath}) failed (exit ${res.exitCode}): ${errDetail.slice(0, 500)}`,
+      );
+      throw lastError;
     }
 
-    return {
-      text: res.stdout.trim(),
-      provider: this.name,
-      model: this.model,
-      durationMs: Date.now() - start,
-    };
+    throw lastError ?? new Error(`Harness "${this.name}" (${this.resolved.resolvedPath}) failed after flag compatibility retries.`);
   }
 }
 

@@ -6,6 +6,8 @@ import {
   buildHarnessArgs,
   classifyStem,
   clearGlossaryCache,
+  createGlossaryLLMProvider,
+  detectUnsupportedHarnessFlags,
   expandQueryWithGlossary,
   extractJsonFromLLMText,
   isLikelyEnglishTypo,
@@ -256,6 +258,180 @@ contexts:
     // Explicit path resolution returns null cleanly for non-existent binary
     expect(resolveHarnessBinary('codeagent', '/nonexistent/path/codeagentcli')).toBeNull();
   });
+
+  it('omits unsupported optional flags in buildHarnessArgs while preserving core and user-requested flags', () => {
+    const caNoEffort = buildHarnessArgs('codeagent', {
+      model: 'MiniMax-M2.5',
+      effort: 'low',
+      unsupportedFlags: new Set(['--effort']),
+    });
+    expect(caNoEffort).toEqual([
+      '-p', '--output-format', 'text', '--tools=', '--no-session-persistence', '--max-turns', '1',
+      '--model', 'MiniMax-M2.5',
+    ]);
+
+    const caLegacy = buildHarnessArgs('codeagent', {
+      model: 'MiniMax-M2.5',
+      effort: 'low',
+      unsupportedFlags: new Set(['--tools=', '--no-session-persistence', '--max-turns', '--effort', '-p', '--model']),
+    });
+    // Core `-p`, `--output-format text`, and explicit `--model` are never stripped
+    expect(caLegacy).toEqual(['-p', '--output-format', 'text', '--model', 'MiniMax-M2.5']);
+
+    const agyLegacy = buildHarnessArgs('agy', {
+      model: 'gemini',
+      effort: 'low',
+      timeoutMs: 60_000,
+      unsupportedFlags: new Set(['--disable-slash-commands', '--effort', '--print-timeout']),
+    });
+    expect(agyLegacy).toEqual(['--output-format', 'text', '--model', 'gemini']);
+  });
+
+  it('detects rejected degradable CLI options across common parser formats without false positives', () => {
+    const degradable = ['--tools', '--no-session-persistence', '--max-turns', '--effort'];
+
+    // Commander.js (CodeAgentCLI / Claude Code)
+    expect(detectUnsupportedHarnessFlags("error: unknown option '--effort'", degradable)).toEqual(['--effort']);
+    expect(detectUnsupportedHarnessFlags("error: unknown option '--tools='", degradable)).toEqual(['--tools']);
+    // Cobra / pflag & Go stdlib flag
+    expect(detectUnsupportedHarnessFlags('Error: unknown flag: --max-turns', degradable)).toEqual(['--max-turns']);
+    expect(detectUnsupportedHarnessFlags('flag provided but not defined: -effort', degradable)).toEqual(['--effort']);
+    // Clap & click & yargs & argparse plural
+    expect(detectUnsupportedHarnessFlags("error: unexpected argument '--no-session-persistence' found", degradable))
+      .toEqual(['--no-session-persistence']);
+    expect(detectUnsupportedHarnessFlags('Error: No such option: --effort', degradable)).toEqual(['--effort']);
+    expect(detectUnsupportedHarnessFlags('Unknown argument: effort', degradable)).toEqual(['--effort']);
+    expect(detectUnsupportedHarnessFlags('unrecognized arguments: --no-session-persistence --effort low', degradable))
+      .toEqual(['--no-session-persistence', '--effort']);
+    expect(detectUnsupportedHarnessFlags("'--effort' is not a recognized option", degradable)).toEqual(['--effort']);
+
+    // Non-degradable flags and non-option errors must NEVER trigger downgrade
+    expect(detectUnsupportedHarnessFlags("error: unknown option '--model'", degradable)).toEqual([]);
+    expect(detectUnsupportedHarnessFlags("error: unknown option '-p'", degradable)).toEqual([]);
+    expect(detectUnsupportedHarnessFlags('API error: invalid argument value for effort', degradable)).toEqual([]);
+    expect(
+      detectUnsupportedHarnessFlags('Error: 401 Unauthorized\nUsage: codeagentcli [--effort <level>]', degradable),
+    ).toEqual([]);
+  });
+
+  it('auto-downgrades unsupported optional CLI flags in HarnessCliProvider, caches them, and stays race-safe under concurrency', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-legacy-cli-'));
+    try {
+      const makeFakeCli = (name: string, scriptBody: string): string => {
+        const jsPath = path.join(tmpDir, `${name}.cjs`);
+        fs.writeFileSync(jsPath, scriptBody, 'utf8');
+        if (process.platform === 'win32') {
+          const cmdPath = path.join(tmpDir, `${name}.cmd`);
+          fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${jsPath}" %*\r\n`, 'utf8');
+          return cmdPath;
+        }
+        const shPath = path.join(tmpDir, name);
+        fs.writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${jsPath}" "$@"\n`, 'utf8');
+        fs.chmodSync(shPath, 0o755);
+        return shPath;
+      };
+
+      // 1. Legacy CLI rejecting BOTH `--no-session-persistence` and `--effort` (Commander-style)
+      const logFile1 = path.join(tmpDir, 'calls-legacy.jsonl');
+      const legacyBin = makeFakeCli(
+        'legacy-codeagent',
+        `const fs = require('fs');
+const args = process.argv.slice(2);
+const stdin = fs.readFileSync(0, 'utf8').trim();
+fs.appendFileSync(${JSON.stringify(logFile1)}, JSON.stringify(args) + '\\n');
+for (const bad of ['--no-session-persistence', '--effort']) {
+  if (args.includes(bad)) {
+    process.stderr.write(\`error: unknown option '\${bad}'\\n\`);
+    process.exit(1);
+  }
+}
+process.stdout.write(JSON.stringify({ ok: true, prompt: stdin }));
+`,
+      );
+
+      const notices: string[] = [];
+      const provider = createGlossaryLLMProvider({
+        provider: 'codeagent',
+        llmBin: legacyBin,
+        effort: 'low',
+        onProgress: (msg) => notices.push(msg),
+      })!;
+
+      // First call probes -> drops --no-session-persistence -> drops --effort -> succeeds
+      const r1 = await provider.complete('batch-1');
+      expect(JSON.parse(r1.text)).toEqual({ ok: true, prompt: 'batch-1' });
+      expect(notices).toHaveLength(2);
+      expect(notices[0]).toContain('--no-session-persistence');
+      expect(notices[1]).toContain('--effort');
+
+      // Second call reuses cached unsupportedFlags -> succeeds on first spawn with no extra notices
+      const callsBeforeR2 = fs.readFileSync(logFile1, 'utf8').trim().split('\n').length;
+      expect(callsBeforeR2).toBe(3);
+      const r2 = await provider.complete('batch-2');
+      expect(JSON.parse(r2.text)).toEqual({ ok: true, prompt: 'batch-2' });
+      const allCalls = fs.readFileSync(logFile1, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
+      expect(allCalls).toHaveLength(4);
+      expect(allCalls[3]).not.toContain('--effort');
+      expect(allCalls[3]).not.toContain('--no-session-persistence');
+      expect(allCalls[3]).toContain('-p');
+      expect(notices).toHaveLength(2);
+
+      // 2. Concurrent calls discovering `--effort` simultaneously must both succeed & log notice only once
+      const concurrentBin = makeFakeCli(
+        'concurrent-codeagent',
+        `const fs = require('fs');
+const args = process.argv.slice(2);
+const stdin = fs.readFileSync(0, 'utf8').trim();
+if (args.includes('--effort')) {
+  setTimeout(() => {
+    process.stderr.write("error: unknown option '--effort'\\n");
+    process.exit(1);
+  }, 40);
+} else {
+  process.stdout.write(JSON.stringify({ prompt: stdin }));
+}
+`,
+      );
+      const concNotices: string[] = [];
+      const concProvider = createGlossaryLLMProvider({
+        provider: 'codeagent',
+        llmBin: concurrentBin,
+        effort: 'low',
+        onProgress: (msg) => concNotices.push(msg),
+      })!;
+      const [c1, c2] = await Promise.all([
+        concProvider.complete('p1'),
+        concProvider.complete('p2'),
+      ]);
+      expect(JSON.parse(c1.text)).toEqual({ prompt: 'p1' });
+      expect(JSON.parse(c2.text)).toEqual({ prompt: 'p2' });
+      expect(concNotices).toHaveLength(1);
+      expect(concNotices[0]).toContain('--effort');
+
+      // 3. Non-degradable explicit `--model` rejection must fail immediately without dropping `--model`
+      const logFile3 = path.join(tmpDir, 'calls-model.jsonl');
+      const rejectModelBin = makeFakeCli(
+        'reject-model',
+        `const fs = require('fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(logFile3)}, JSON.stringify(args) + '\\n');
+process.stderr.write("error: unknown option '--model'\\n");
+process.exit(1);
+`,
+      );
+      const badModelProvider = createGlossaryLLMProvider({
+        provider: 'codeagent',
+        llmBin: rejectModelBin,
+        model: 'custom-model',
+        effort: 'low',
+      })!;
+      await expect(badModelProvider.complete('p3')).rejects.toThrow(/unknown option '--model'/i);
+      const modelCalls = fs.readFileSync(logFile3, 'utf8').trim().split('\n');
+      expect(modelCalls).toHaveLength(1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 
 describe('Glossary Hint Scope-Term Relevance & English Synonym Matching', () => {
