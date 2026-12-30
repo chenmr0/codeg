@@ -103,6 +103,36 @@ function names(reader: CodeGraphInstance, query: string): string[] {
 }
 
 describe('adaptive sync real child lifecycle', () => {
+  it('starts only one publisher for concurrent startup and scoped syncs on one graph', async () => {
+    fs.writeFileSync(path.join(root, 'main.cpp'), 'int replacement_symbol() { return 333; }\n');
+    const fork = vi.spyOn(require('node:child_process'), 'fork');
+    const adaptiveFallback = { minChangedFiles: 1 };
+    const [startup, scoped] = await Promise.all([
+      graph.sync({ adaptiveFallback }),
+      graph.sync({ paths: ['main.cpp'], adaptiveFallback }),
+    ]);
+    const publishers = fork.mock.calls.filter(([file]) => path.basename(String(file)) === 'publisher-worker.js');
+    expect(publishers).toHaveLength(1);
+    expect(publishers[0]![2]).toMatchObject({ windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+    expect(startup.adaptive?.strategy, startup.adaptive?.reason).toBe('rebuild');
+    expect(scoped).toMatchObject({ complete: true, filesModified: 0 });
+    expect(names(graph, 'replacement_symbol')).toContain('replacement_symbol');
+    await assertRootReleased();
+  }, 60_000);
+
+  it('cancels queued watcher work on shutdown and releases the sync lock', async () => {
+    const decision = vi.fn();
+    const startup = graph.sync();
+    const queued = graph.sync({ paths: ['main.cpp'], onAdaptiveDecision: decision });
+    graph.abortActiveWork();
+    const results = await Promise.allSettled([startup, queued]);
+    for (const result of results) expect(result).toMatchObject({ status: 'rejected', reason: { name: 'AbortError' } });
+    expect(decision).not.toHaveBeenCalled();
+    await graph.whenIdle();
+    expect(graph.isIndexing()).toBe(false);
+    expect((await graph.sync()).complete).toBe(true);
+  });
+
   it('rescans normally after the negative-gate diagnostic callback changes source and ignores', async () => {
     const reasons: string[] = [];
     const result = await graph.sync({ onAdaptiveDecision: decision => {
@@ -122,6 +152,7 @@ describe('adaptive sync real child lifecycle', () => {
   }, 30_000);
 
   it('[legacy] builds independently, keeps old readers, publishes new queries and forwards a stale writer', async () => {
+    const fork = vi.spyOn(require('node:child_process'), 'fork');
     const oldPath = graph.getDatabaseFilePath();
     const oldReader = CodeGraph.openReadOnlySync(root); readers.push(oldReader);
     await prepareRebuild();
@@ -135,6 +166,11 @@ describe('adaptive sync real child lifecycle', () => {
       } });
     expect(result.complete).toBe(true);
     expect(observedBuild).toBe(true);
+    const builder = fork.mock.calls.find(([file]) => path.basename(String(file)) === 'rebuild-worker.js');
+    expect(builder?.[2]).toMatchObject({ windowsHide: true });
+    if (process.platform === 'win32') {
+      expect(builder?.[2]).toMatchObject({ stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    }
     expect(decisions.length).toBeGreaterThan(0);
     expect(decisions.every(value => value === 'rebuild')).toBe(true);
     const current = resolveGeneration(getCodeGraphDir(root));

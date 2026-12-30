@@ -1,10 +1,23 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { fork } from 'child_process';
+import { fork, type ForkOptions, type StdioOptions } from 'child_process';
 import type { IndexProgress, IndexResult } from '../extraction';
 import type { SqliteDatabase } from '../db';
 import { CATCHUP, metadata } from './portable/metadata';
 import { hasStockSchema, isSourceOwned } from './source-ownership';
+
+/** Both builders can run under a detached Windows daemon. Node forwards
+ * windowsHide to spawn, but the Node 20 ForkOptions type omits it. */
+export function forkRebuildWorker(worker: string, args: string[], stdio: StdioOptions) {
+  const options: ForkOptions & { windowsHide: boolean } = {
+    windowsHide: true,
+    stdio,
+    // Never inherit test loaders, debugger ports or eval source.
+    execArgv: process.execArgv.filter(arg => arg === '--liftoff-only' || /^--max[-_]old[-_]space[-_]size=\d+$/.test(arg)),
+    env: { ...process.env, CODEGRAPH_ADAPTIVE_CHILD: '1' },
+  };
+  return fork(worker, args, options);
+}
 
 /** Reject on cancellation only after the child exited, so callers may then release the root lock. */
 export async function runRebuildChild(root: string, databasePath: string, options: {
@@ -18,12 +31,10 @@ export async function runRebuildChild(root: string, databasePath: string, option
   try {
     err = fs.openSync(path.join(path.dirname(databasePath), 'build.stderr.log'), 'wx');
     return await new Promise<IndexResult>((resolve, reject) => {
-      const child = fork(worker, [root, databasePath], {
-        stdio: ['ignore', out, err!, 'ipc'],
-        // Preserve runtime flags but never inherit test loaders, debugger ports or eval source.
-        execArgv: process.execArgv.filter(arg => arg === '--liftoff-only' || /^--max[-_]old[-_]space[-_]size=\d+$/.test(arg)),
-        env: { ...process.env, CODEGRAPH_ADAPTIVE_CHILD: '1' },
-      });
+      // Inheriting a file descriptor prevents libuv from using CREATE_NO_WINDOW.
+      const pipeLogs = process.platform === 'win32';
+      const child = forkRebuildWorker(worker, [root, databasePath],
+        pipeLogs ? ['ignore', 'pipe', 'pipe', 'ipc'] : ['ignore', out, err!, 'ipc']);
       let result: IndexResult | undefined;
       let failure: Error | undefined;
       let killTimer: NodeJS.Timeout | undefined;
@@ -35,6 +46,17 @@ export async function runRebuildChild(root: string, databasePath: string, option
         killTimer.unref();
       };
       options.signal?.addEventListener('abort', abort, { once: true });
+      if (pipeLogs) {
+        // The child's close event follows pipe closure. Finish each write
+        // before returning so the finally block cannot close a pending log.
+        const forward = (fd: number) => (chunk: Buffer) => {
+          if (failure) return;
+          try { fs.writeFileSync(fd, chunk); }
+          catch (error) { failure = error as Error; abort(); }
+        };
+        child.stdout!.on('data', forward(out));
+        child.stderr!.on('data', forward(err!));
+      }
       child.on('message', (message: unknown) => {
         const m = message as { type?: string; result?: IndexResult; progress?: IndexProgress };
         if (m?.type === 'result') result = m.result;

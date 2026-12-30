@@ -33,6 +33,50 @@ function replacing(moveNew = true) {
   if (moveNew) fs.renameSync(candidate.path, coordinator.active);
   return { coordinator, candidate, record };
 }
+const lowerDrive = (file: string) => file.replace(/^[A-Z]:/, drive => drive.toLowerCase());
+
+it.runIf(process.platform === 'win32')('restores a moved database from a legacy lower-case drive journal', () => {
+  const { coordinator, record } = replacing(false);
+  (coordinator as any).save('draining', record.baselineRevision, {
+    ...record, path: lowerDrive(record.path), backup: lowerDrive(record.backup),
+  });
+  expect(lowerDrive(record.path)).not.toBe(record.path);
+  coordinator.recover();
+  expect(hash(coordinator.active)).toBe(record.oldHash);
+  expect(fs.existsSync(path.dirname(record.path))).toBe(false);
+});
+
+it.runIf(process.platform === 'win32')('resumes legacy cleanup even if the candidate directory was never created', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-DriveCase-')); roots.push(root);
+  const coordinator = new PortableCoordinator(lowerDrive(root));
+  expect(coordinator.dataDirectory).toBe(fs.realpathSync.native(root));
+  leases.push(coordinator.acquireWriter());
+  database(coordinator.active, 1);
+  const candidate = coordinator.beginCandidate();
+  fs.rmdirSync(path.dirname(candidate.path));
+  const legacy = (file: string) => lowerDrive(file).replace('DriveCase', 'drivecase');
+  const record = { ...candidate, path: legacy(candidate.path), backup: legacy(candidate.backup), phase: 'building' };
+  (coordinator as any).save('idle', candidate.baselineRevision, record);
+  const task = path.join(coordinator.runtime, candidate.id + '.cleanup.json');
+  fs.writeFileSync(task, JSON.stringify({ version: 1, record: { ...record, baselineRevision: 7 } }));
+  expect(() => coordinator.recover()).toThrow('Cleanup task identity mismatch');
+  expect(fs.existsSync(task)).toBe(true);
+  fs.writeFileSync(task, JSON.stringify({ version: 1, record }));
+  coordinator.recover();
+  expect(fs.existsSync(task)).toBe(false);
+  expect(coordinator.markMutation()).toBe(1);
+});
+
+it.each(['path', 'backup'] as const)('rejects a foreign publication %s and retains recovery evidence', field => {
+  const { coordinator, record } = replacing(false);
+  const foreign = path.join(coordinator.runtime, 'another-task', path.basename(record[field]));
+  (coordinator as any).save('draining', record.baselineRevision, { ...record, [field]: foreign });
+  expect(() => coordinator.recover()).toThrow('Publication path identity mismatch');
+  expect(hash(record.backup)).toBe(record.oldHash);
+  expect(hash(record.path)).toBe(record.newHash);
+  expect(coordinator.snapshot().mode).toBe('draining');
+});
+
 function abruptOpen(file: string, write = false) {
   const result = spawnSync(process.execPath, ['-e', `
     const {DatabaseSync}=require('node:sqlite');

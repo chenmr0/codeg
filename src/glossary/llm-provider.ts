@@ -270,7 +270,7 @@ export function resolveCliBinary(nameOrPath: string): ResolvedBinary | null {
     }
     // Fallback check via `where.exe` — filter to valid Windows executable extensions
     // (skipping extensionless npm `#!/bin/sh` shims that `where.exe` lists first).
-    const probe = spawnSync('where.exe', [trimmed], { encoding: 'utf8', timeout: 3000 });
+    const probe = spawnSync('where.exe', [trimmed], { encoding: 'utf8', timeout: 3000, windowsHide: true });
     if (probe.status === 0 && probe.stdout.trim()) {
       const lines = probe.stdout
         .trim()

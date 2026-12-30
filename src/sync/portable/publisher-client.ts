@@ -1,4 +1,4 @@
-import { fork } from "node:child_process";
+import { forkRebuildWorker } from "../rebuild-controller";
 import * as path from "node:path";
 import type { SyncOptions } from "../../index";
 import type { SyncResult, IndexProgress } from "../../extraction";
@@ -13,18 +13,10 @@ export function runPortableRebuild(
   const policy = options[resolvedSyncPolicy];
   if (!policy?.enabled) return Promise.reject(new Error("Background rebuild requires an enabled sync policy snapshot"));
   return new Promise((resolve, reject) => {
-    const child = fork(
+    const child = forkRebuildWorker(
       path.join(__dirname, "publisher-worker.js"),
       [root, dataDir],
-      {
-        stdio: ["ignore", "ignore", "pipe", "ipc"],
-        execArgv: process.execArgv.filter(
-          (arg) =>
-            arg === "--liftoff-only" ||
-            /^--max[-_]old[-_]space[-_]size=\d+$/.test(arg),
-        ),
-        env: { ...process.env, CODEGRAPH_ADAPTIVE_CHILD: "1" },
-      },
+      ["ignore", "ignore", "pipe", "ipc"],
     );
     let result: SyncResult | undefined,
       failure: Error | undefined,

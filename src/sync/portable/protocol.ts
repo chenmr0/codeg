@@ -5,6 +5,15 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { asciiCaseKey, sameExistingPath } from "../../path-identity";
+
+function realDataDirectory(directory: string): string {
+  if (process.platform === "win32") {
+    try { return fs.realpathSync.native(directory); }
+    catch { /* Some filesystems do not expose the native spelling. */ }
+  }
+  return fs.realpathSync(directory);
+}
 
 interface Statement {
   get(...args: unknown[]): any;
@@ -175,7 +184,7 @@ export class PortableCoordinator {
 
   constructor(dataDirectory: string) {
     fs.mkdirSync(dataDirectory, { recursive: true });
-    this.dataDirectory = fs.realpathSync(dataDirectory);
+    this.dataDirectory = realDataDirectory(dataDirectory);
     this.active = path.join(this.dataDirectory, "codegraph.db");
     const runtimeRoot = path.join(this.dataDirectory, ".runtime");
     for (const dir of [runtimeRoot, path.join(runtimeRoot, "portable")]) {
@@ -439,28 +448,39 @@ export class PortableCoordinator {
       throw error;
     }
   }
-  private owned(record: Journal): void {
+  private owned(record: Journal): Journal {
     if (
-      !/^[0-9a-f-]{36}$/.test(record.id) ||
+      typeof record.id !== "string" || !/^[0-9a-f-]{36}$/.test(record.id) ||
       !Number.isSafeInteger(record.baselineRevision)
     )
       throw new Error("Invalid publication record");
     const dir = path.join(this.runtime, record.id);
-    if (
-      record.path !== path.join(dir, "candidate.db") ||
-      record.backup !== path.join(dir, "old.db")
-    )
-      throw new Error("Publication path identity mismatch");
+    const candidate = path.join(dir, "candidate.db");
+    const backup = path.join(dir, "old.db");
+    if (record.path !== candidate || record.backup !== backup) {
+      // Older Windows journals kept the caller's casing. Only the runtime
+      // prefix may vary. It exists even before mkdir or after partial GC.
+      const prefix = typeof record.path === "string" ? path.dirname(path.dirname(record.path)) : "";
+      if (
+        process.platform !== "win32" ||
+        asciiCaseKey(prefix) !== asciiCaseKey(this.runtime) ||
+        record.path !== path.join(prefix, record.id, "candidate.db") ||
+        record.backup !== path.join(prefix, record.id, "old.db") ||
+        !sameExistingPath(prefix, this.runtime)
+      )
+        throw new Error("Publication path identity mismatch");
+      record = { ...record, path: candidate, backup };
+    }
     if (
       fs.existsSync(dir) &&
       (!fs.lstatSync(dir).isDirectory() || fs.lstatSync(dir).isSymbolicLink())
     )
       throw new Error("Unsafe publication directory");
+    return record;
   }
   private journal(row = this.read()): Journal | null {
     if (!row.journal) return null;
-    const record = JSON.parse(row.journal) as Journal;
-    this.owned(record);
+    const record = this.owned(JSON.parse(row.journal) as Journal);
     if (
       !["building", "prepared", "replacing", "committed"].includes(record.phase)
     )
@@ -470,11 +490,21 @@ export class PortableCoordinator {
   /** A cleanup obligation is durable before the publication journal is cleared.
    * Separate, task-bound records let reads/new builds proceed while GC retries. */
   private deferCleanup(record: Journal, revision: number): void {
-    this.owned(record);
+    record = this.owned(record);
     const file = path.join(this.runtime, `${record.id}.cleanup.json`);
     const payload = JSON.stringify({ version: 1, record });
     if (regular(file, true)) {
-      if (fs.readFileSync(file, "utf8") !== payload)
+      let stored = fs.readFileSync(file, "utf8");
+      // An interrupted older release may have saved both the task and
+      // journal. Compare their validated local paths and all other fields.
+      if (stored !== payload && process.platform === "win32") {
+        const task = JSON.parse(stored);
+        if (JSON.stringify(task) === stored) {
+          task.record = this.owned(task.record);
+          stored = JSON.stringify(task);
+        }
+      }
+      if (stored !== payload)
         throw new Error("Cleanup task identity mismatch");
     } else {
       const temporary = file + ".tmp";
@@ -503,7 +533,6 @@ export class PortableCoordinator {
         const record = task.record as Journal;
         if (task.version !== 1 || name !== `${record.id}.cleanup.json`)
           throw new Error("Invalid cleanup task identity");
-        this.owned(record);
         // Crash between recording the obligation and clearing the journal:
         // never reclaim a task which still owns publication state.
         if (current?.id === record.id) continue;
@@ -517,7 +546,7 @@ export class PortableCoordinator {
     }
   }
   private cleanup(record: Journal): void {
-    this.owned(record);
+    record = this.owned(record);
     const dir = path.dirname(record.path);
     if (fs.existsSync(dir)) {
       const names = fs.readdirSync(dir);

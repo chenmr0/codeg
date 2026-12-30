@@ -71,6 +71,9 @@ class PortableFacade {
     leases: PortableLease[];
   }>();
   private watcher: FileWatcher | null = null;
+  // Keep planning, child publication and catch-up together. The writer lease
+  // itself must be released before the publisher can acquire it.
+  private syncMutex = new Mutex();
   private writeMutex = new Mutex();
   private activeWriter?: CodeGraph;
   private readinessGeneration = 0;
@@ -409,6 +412,7 @@ class PortableFacade {
   }
   private async sync(options: SyncOptions): Promise<SyncResult> {
     if (this.readOnly) throw new Error("CodeGraph is read-only");
+    const policy = resolveSyncPolicy(this.root, options, this.dataDir);
     const abort = new AbortController();
     this.aborts.add(abort);
     const originalSignal = options.signal;
@@ -416,16 +420,28 @@ class PortableFacade {
     originalSignal?.addEventListener("abort", cancel, { once: true });
     if (options.signal?.aborted) abort.abort();
     const started = performance.now();
+    // Register cancellation before queueing so abortActiveWork also stops
+    // pending watcher requests. Each request retains its own path scope.
+    try {
+      const request = { ...options, signal: abort.signal, [resolvedSyncPolicy]: policy };
+      return await this.syncMutex.withLock(() => this.syncLocked(request, started));
+    } finally {
+      originalSignal?.removeEventListener("abort", cancel);
+      this.aborts.delete(abort);
+    }
+  }
+  private async syncLocked(options: SyncOptions & { signal: AbortSignal }, started: number): Promise<SyncResult> {
+    const { signal } = options;
+    signal.throwIfAborted();
+    const policy = options[resolvedSyncPolicy]!;
     this.lastReadiness = null;
     let completed = false;
     let published: SyncResult | undefined;
     let fallbackReason: string | undefined;
     try {
-      const policy = resolveSyncPolicy(this.root, options, this.dataDir);
-      options = { ...options, signal: abort.signal, [resolvedSyncPolicy]: policy };
       const catchup = () => this.write(graph => graph.getPortableCatchup()
         ? reconcilePublishedSource(graph, options, next => graph.sync(next), published)
-        : null, abort.signal);
+        : null, signal);
       while (true) {
         const pending = this.read((graph) => graph.getPortableCatchup());
         if (pending || published) {
@@ -472,7 +488,7 @@ class PortableFacade {
                 }
                 return { result: prepared };
               },
-            }, abort.signal);
+            }, signal);
             if (small && "strategy" in small) decision = small;
             else if (small) {
               completed =
@@ -502,7 +518,7 @@ class PortableFacade {
                   fallback: options.adaptiveFallback,
                 },
               },
-              { signal: abort.signal },
+              { signal },
             ),
           );
           try {
@@ -524,14 +540,14 @@ class PortableFacade {
               const failure = `[adaptive-sync] ${JSON.stringify({ strategy: "rebuild", reason: "rebuild-failed", error: error instanceof Error ? error.stack ?? error.message : String(error), at: new Date().toISOString() })}`;
               if (options.verbose) console.error(failure);
               appendAdaptiveLog(this.dataDir, failure);
-              abort.signal.throwIfAborted();
+              signal.throwIfAborted();
               // Only fall back after child exit AND successful fenced recovery.
               // If publication committed, the next loop must honor its DB marker.
               // A discarded private candidate did not change the active index:
               // do not invent publication catch-up work on that database.
               await this.write((graph) => {
                 graph.getStats();
-              }, abort.signal);
+              }, signal);
               fallbackReason = `rebuild-fallback: ${error instanceof Error ? error.message : String(error)}`;
             }
             // Cached idle readers observe the revision before any further query.
@@ -541,7 +557,7 @@ class PortableFacade {
         }
         const incremental = await this.write(
           (graph) => graph.getPortableCatchup() ? null : graph.sync({ ...options, adaptive: false }),
-          abort.signal,
+          signal,
         );
         if (!incremental) continue;
         completed =
@@ -567,8 +583,6 @@ class PortableFacade {
           /* ignore */
         }
       }
-      originalSignal?.removeEventListener("abort", cancel);
-      this.aborts.delete(abort);
     }
   }
   private close(): void {
