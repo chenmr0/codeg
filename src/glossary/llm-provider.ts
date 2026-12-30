@@ -36,6 +36,9 @@ export class LLMTimeoutError extends Error {
   }
 }
 
+/** An older harness cannot enforce the requested non-interactive execution policy. */
+export class HarnessPolicyError extends Error {}
+
 interface ResolvedBinary {
   command: string;
   prefixArgs: string[];
@@ -62,9 +65,9 @@ const HARNESS_BINARY_ALIASES: Record<HarnessProviderName, readonly string[]> = {
  * (`--model`) are deliberately excluded so broken invocations still fail fast.
  */
 const DEGRADABLE_HARNESS_FLAGS: Record<HarnessProviderName, ReadonlySet<string>> = {
-  agy: new Set(['--disable-slash-commands', '--effort', '--print-timeout']),
-  codeagent: new Set(['--tools', '--no-session-persistence', '--max-turns', '--effort']),
-  claude: new Set(['--tools', '--no-session-persistence', '--max-turns', '--effort']),
+  agy: new Set(['--effort', '--print-timeout']),
+  codeagent: new Set(['--effort']),
+  claude: new Set(['--effort']),
   codex: new Set(),
 };
 
@@ -100,15 +103,15 @@ const MULTI_UNKNOWN_OPTION_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
- * Inspect a failed harness CLI's stderr/stdout and return any degradable flags
+ * Inspect a failed harness CLI's stderr/stdout and return any requested flags
  * that were passed in this invocation and explicitly rejected as unknown options.
  */
 export function detectUnsupportedHarnessFlags(
   errorText: string,
-  passedDegradableFlags: readonly string[],
+  passedFlags: readonly string[],
 ): string[] {
-  if (!errorText || passedDegradableFlags.length === 0) return [];
-  const allowed = new Set(passedDegradableFlags.map(normalizeCliFlagName));
+  if (!errorText || passedFlags.length === 0) return [];
+  const allowed = new Set(passedFlags.map(normalizeCliFlagName));
   const matched: string[] = [];
   const seen = new Set<string>();
 
@@ -147,22 +150,6 @@ export function detectUnsupportedHarnessFlags(
   }
 
   return matched;
-}
-
-function getPassedDegradableFlags(name: HarnessProviderName, args: readonly string[]): string[] {
-  const degradable = DEGRADABLE_HARNESS_FLAGS[name];
-  if (degradable.size === 0) return [];
-  const passed: string[] = [];
-  const seen = new Set<string>();
-  for (const arg of args) {
-    if (!arg.startsWith('-')) continue;
-    const normalized = normalizeCliFlagName(arg);
-    if (degradable.has(normalized) && !seen.has(normalized)) {
-      seen.add(normalized);
-      passed.push(normalized);
-    }
-  }
-  return passed;
 }
 
 function quoteCmdExeToken(token: string): string {
@@ -346,9 +333,7 @@ export function buildHarnessArgs(
 
   if (name === 'agy') {
     // agy reads from STDIN cleanly when `-p` is omitted (avoiding Go flag-value parsing)
-    const args: string[] = [];
-    if (!isSkipped('--disable-slash-commands')) args.push('--disable-slash-commands');
-    args.push('--output-format', 'text');
+    const args = ['--disable-slash-commands', '--output-format', 'text'];
     if (!isSkipped('--effort')) args.push('--effort', effort);
     if (!isSkipped('--print-timeout')) args.push('--print-timeout', `${timeoutSec}s`);
     if (options.model) args.push('--model', options.model);
@@ -362,10 +347,7 @@ export function buildHarnessArgs(
     //   - `--no-session-persistence` avoids polluting local session history
     //   - `--max-turns 1` enforces single-turn completion
     //   - Avoid `--strict-mcp-config`, which CodeAgent rejects under enterprise MCP settings
-    const args = ['-p', '--output-format', 'text'];
-    if (!isSkipped('--tools')) args.push('--tools=');
-    if (!isSkipped('--no-session-persistence')) args.push('--no-session-persistence');
-    if (!isSkipped('--max-turns')) args.push('--max-turns', '1');
+    const args = ['-p', '--output-format', 'text', '--tools=', '--no-session-persistence', '--max-turns', '1'];
     if (effort && effort !== 'none' && !isSkipped('--effort')) args.push('--effort', effort);
     if (options.model) args.push('--model', options.model);
     return args;
@@ -593,7 +575,6 @@ class HarnessCliProvider implements GlossaryLLMProvider {
         timeoutMs: this.timeoutMs,
         unsupportedFlags: this.unsupportedFlags,
       });
-      const passedDegradable = getPassedDegradableFlags(this.name, harnessArgs);
       const cliArgs = [...this.resolved.prefixArgs, ...harnessArgs];
 
       const res = await runSubprocessWithStdin(this.resolved.command, cliArgs, prompt, {
@@ -613,7 +594,15 @@ class HarnessCliProvider implements GlossaryLLMProvider {
       }
 
       const combinedOutput = [res.stderr.trim(), res.stdout.trim()].filter(Boolean).join('\n');
-      const rejectedFlags = detectUnsupportedHarnessFlags(combinedOutput, passedDegradable);
+      const rejectedFlags = detectUnsupportedHarnessFlags(combinedOutput, harnessArgs.filter(arg => arg.startsWith('-')));
+      // Check the entire diagnostic before caching any downgrade. Some parsers
+      // report optional and mandatory flags in the same error.
+      const required = rejectedFlags.filter(flag => !DEGRADABLE_HARNESS_FLAGS[this.name].has(flag));
+      if (required.length > 0) {
+        throw new HarnessPolicyError(
+          `Harness "${this.name}" rejected required flags (${required.join(', ')}). Upgrade the CLI or choose another provider. ${combinedOutput.slice(0, 500)}`,
+        );
+      }
       if (rejectedFlags.length > 0) {
         const newlyDiscovered = rejectedFlags.filter((flag) => !this.unsupportedFlags.has(flag));
         for (const flag of rejectedFlags) {

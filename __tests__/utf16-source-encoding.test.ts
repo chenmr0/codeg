@@ -15,6 +15,7 @@ import { rustMacroBinaryPath } from '../src/extraction/rust-macros';
 import { extractFromSource } from '../src/extraction/tree-sitter';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
 import { ExploreSourceSnapshots } from '../src/mcp/explore-source';
+import { ToolHandler } from '../src/mcp/tools';
 import { formatRawSourceEvidence, scanRawSourceSnapshot } from '../src/mcp/raw-source-evidence';
 import { buildNodeView } from '../src/cli/node-view';
 import { loadTimeoutSkipMap, recordTimeoutSkip, TIMEOUT_SKIP_PREFIX } from '../src/extraction/timeout-skip';
@@ -144,6 +145,63 @@ describe('text-encoding: UTF-16 / UTF-8 detection and decoding', () => {
 });
 
 describe('UTF-16 LE/BE end-to-end indexing, fast path, sync, and queries', () => {
+  it.each(['LE', 'BE'])('renders readable source for single, mixed and pinned UTF-16 %s explore queries', async order => {
+    const encode = order === 'LE' ? encodeUtf16Le : encodeUtf16Be;
+    const dir = makeTempDir('cg-utf16-explore-');
+    const source = 'int helperReview(void) { return 13579; }\r\nint callerReview(void) { return helperReview(); }\r\n';
+    const file = path.join(dir, 'demo.c');
+    fs.writeFileSync(file, encode(source));
+    const cg = await CodeGraph.init(dir, { index: true });
+    try {
+      // Force the mtime-mismatch hash check without changing the indexed bytes.
+      const future = new Date(Date.now() + 5000);
+      fs.utimesSync(file, future, future);
+      for (const query of ['helperReview', 'helperReview callerReview', 'demo.c callerReview']) {
+        const result = await new ToolHandler(cg).execute('explore', { query, maxFiles: 2 });
+        const text = result.content.map(c => c.text).join('\n');
+        expect(text, query).not.toMatch(/[\0\uFFFD]/);
+        expect(text, query).toContain('return 13579;');
+      }
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  }, 30_000);
+
+  it.each(['node', 'ripgrep'])('handles CJK zero bytes and reports uncertain encodings conservatively (%s)', async backend => {
+    const dir = makeTempDir('cg-utf16-cjk-');
+    // U+4E00 has a zero low byte, on the opposite side from ASCII syntax.
+    const source = '/* ' + '第一次初始化。统一处理。\n'.repeat(20) + '*/\n#define REVIEW_TOKEN 1\n';
+    const bytes = [encodeUtf16Le(source, false), encodeUtf16Be(source, false), Buffer.from('// plain\n')];
+    const files = bytes.map((buf, i) => {
+      const name = 'src' + i + '.h';
+      fs.writeFileSync(path.join(dir, name), buf);
+      return { path: name, size: buf.length };
+    });
+    const task = {
+      projectRoot: dir, files, backend, timeoutMs: 8000, maxScannedBytes: 100_000, omittedQueries: 0,
+      specs: [{ label: 'REVIEW_TOKEN', needle: 'REVIEW_TOKEN' }],
+    };
+    const report = await scanRawSourceSnapshot(task);
+    expect(report.states[0]?.matchingLines).toBe(2);
+    expect(formatRawSourceEvidence(report)).not.toContain('CONFIRMED_ABSENT');
+    for (const buf of bytes.slice(0, 2)) expect(decodeSourceBuffer(buf)).toBe(source);
+    const longBanner = '/* ' + '一'.repeat(3000) + ' */\n#define REVIEW_TOKEN 1\n';
+    for (const encode of [encodeUtf16Le, encodeUtf16Be]) {
+      expect(decodeSourceBuffer(encode(longBanner, false))).toBe(longBanner);
+    }
+
+    const truncated = bytes[0]!.subarray(0, -1);
+    fs.writeFileSync(path.join(dir, 'bad.h'), truncated);
+    const partial = await scanRawSourceSnapshot({
+      ...task, files: [...files, { path: 'bad.h', size: truncated.length }],
+      specs: [{ label: 'absent', needle: 'absent' }, { label: 'scoped', needle: 'absent', path: 'src2.h' }],
+    });
+    const message = formatRawSourceEvidence(partial);
+    expect(message).toMatch(/absent.*INCONCLUSIVE/);
+    expect(message).toMatch(/scoped.*CONFIRMED_ABSENT/);
+  });
+
   it('indexes a 90KB UTF-16 LE pure-macro header via fast path without 30s timeout', async () => {
     const dir = makeTempDir('cg-utf16-macro-e2e-');
     let header = '#ifndef _ERR_CODES_H\r\n#define _ERR_CODES_H\r\n\r\n';
@@ -256,8 +314,8 @@ describe('UTF-16 LE/BE end-to-end indexing, fast path, sync, and queries', () =>
     }
   }, 30_000);
 
-  it('bumps EXTRACTION_VERSION so pre-fix v51 timeout-skip records are automatically invalidated', async () => {
-    expect(EXTRACTION_VERSION).toBeGreaterThanOrEqual(52);
+  it('invalidates pre-fix v52 timeout-skip records for UTF-16 headers', async () => {
+    expect(EXTRACTION_VERSION).toBeGreaterThanOrEqual(53);
 
     const dir = makeTempDir('cg-utf16-skip-inval-');
     fs.writeFileSync(path.join(dir, 'ok.c'), 'int ok_fn(void) { return 0; }\n', 'utf8');
@@ -265,7 +323,7 @@ describe('UTF-16 LE/BE end-to-end indexing, fast path, sync, and queries', () =>
     await cg.indexAll();
     await cg.close();
 
-    // Add a UTF-16 LE header and simulate a pre-fix v51 sync-timeout-skip record
+    // Add a UTF-16 LE header and simulate a pre-fix v52 sync-timeout-skip record
     // left behind by an older engine that hung for 30s on it.
     let legacyHeader = '#ifndef _LEGACY_UTF16_H\r\n#define _LEGACY_UTF16_H\r\n';
     for (let i = 0; i < 30; i++) legacyHeader += `#define LEGACY_M_${i} ${i}\r\n`;
@@ -284,7 +342,7 @@ describe('UTF-16 LE/BE end-to-end indexing, fast path, sync, and queries', () =>
       queries.setMetadata(
         `${TIMEOUT_SKIP_PREFIX}legacy_utf16.h`,
         JSON.stringify({
-          version: '51',
+          version: '52',
           size: st.size,
           mtimeMs: Math.floor(st.mtimeMs),
           contentHash: 'a'.repeat(64),

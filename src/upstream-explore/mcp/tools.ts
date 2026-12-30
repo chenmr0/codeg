@@ -8,7 +8,8 @@ import type { Node, Edge, Subgraph } from '../types';
 import { isTestFile, normalizeNameToken } from '../search/query-utils';
 import { isQualifiedSymbol, lastQualifierPart, matchesSymbol } from '../graph/symbol-lookup';
 import { extractQueryPaths, queryMightContainPaths, type QueryLineAnchor, type QuerySetAsideMatch } from '../search/query-paths';
-import { existsSync, readFileSync, statSync } from 'fs';
+import { existsSync, statSync } from 'fs';
+import { readSourceFileSync } from '../../text-encoding';
 import { createHash } from 'crypto';
 import { clamp, validatePathWithinRoot, isConfigLeafNode } from '../utils';
 import { guardLabel, guardsForFileSync, siteKey, supportsBranchGuards, warmBranchGuardGrammars } from '../graph/branch-guards';
@@ -3899,7 +3900,7 @@ export class ToolHandler {
 
       let fileContent: string;
       try {
-        fileContent = readFileSync(absPath, 'utf-8');
+        fileContent = readSourceFileSync(absPath);
       } catch {
         diag?.recordSkip(filePath, 'unreadable');
         continue;
@@ -6612,9 +6613,9 @@ export class ToolHandler {
         if (st.size !== rec.size || Math.floor(st.mtimeMs) !== Math.floor(rec.modifiedAt)) {
           // A file over the index's size limit is stored as its size stamp
           // (#1910), so it is compared as one, without reading it.
-          const data = indexedHashInput(st.size, () => content ?? readFileSync(absPath, 'utf-8'));
+          const data = indexedHashInput(st.size, () => content ?? readSourceFileSync(absPath));
           // Must stay byte-identical to extraction's `hashContent` (sha256 over
-          // the utf-8 string) — the identical-rewrite test in
+          // the decoded string) — the identical-rewrite test in
           // mcp-stale-slice.test.ts pins the parity. Inlined (not imported)
           // to keep the extraction module off the MCP startup path.
           stale = createHash('sha256').update(data).digest('hex') !== rec.contentHash;
@@ -6664,7 +6665,7 @@ export class ToolHandler {
         } else {
           const abs = validatePathWithinRoot(projectRoot, filePath);
           if (abs && existsSync(abs)) {
-            const content = readFileSync(abs, 'utf-8');
+            const content = readSourceFileSync(abs);
             if (!this.isFileStaleOnDisk(cg, filePath, content)) {
               entry = { content, lines: content.split(/\r?\n/) };
             }

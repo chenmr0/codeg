@@ -1004,9 +1004,11 @@ export function getStaticTools(): ToolDefinition[] {
 
 const MAX_GLOSSARY_MANIFEST_BYTES = 512 * 1024;
 const MAX_GLOSSARY_SCOPE_PREVIEW = 6;
+const MAX_GLOSSARY_SCOPE_LENGTH = 64;
+const MAX_GLOSSARY_NOTE_LENGTH = 512;
 
 /**
- * Format the compact (~45-token) glossary hint appended to `explore.query.description`
+ * Format the bounded glossary hint appended to `explore.query.description`
  * when a repository has an active glossary. Contains only counts and up to 6 scope
  * names — never individual terms — so prompt size stays constant regardless of size.
  */
@@ -1015,14 +1017,27 @@ export function formatGlossaryQueryNote(
   totalScopes: number,
   scopeIds: string[],
 ): string {
-  if (!Number.isFinite(totalTerms) || totalTerms <= 0 || !Number.isFinite(totalScopes) || totalScopes <= 0) {
+  if (!Number.isSafeInteger(totalTerms) || totalTerms <= 0 || !Number.isSafeInteger(totalScopes) || totalScopes <= 0) {
     return '';
   }
-  const nonGlobal = scopeIds.filter(s => Boolean(s) && s !== '_global');
-  const preview = nonGlobal.slice(0, MAX_GLOSSARY_SCOPE_PREVIEW);
-  const ellipsis = nonGlobal.length > MAX_GLOSSARY_SCOPE_PREVIEW ? ', ...' : '';
-  const scopePreview = preview.length > 0 ? `: ${preview.join(', ')}${ellipsis}` : '';
-  return ` [Active repo glossary: ${totalTerms} terms across ${totalScopes} scopes${scopePreview} — pass Chinese business terms directly (alone or mixed with known exact symbols/file paths) instead of guessing unverified English snake_case identifiers.]`;
+  const prefix = ` [Active repo glossary: ${totalTerms} terms across ${totalScopes} scopes`;
+  const guidance = ' — pass Chinese business terms directly (alone or mixed with known exact symbols/file paths) instead of guessing unverified English snake_case identifiers.]';
+  const ellipsis = ', ...';
+  const budget = MAX_GLOSSARY_NOTE_LENGTH - prefix.length - guidance.length - ellipsis.length;
+  let preview = '';
+  let count = 0;
+  for (const scope of scopeIds) {
+    // Repository metadata is not free-form instruction text. Omit unsafe or
+    // oversized names entirely instead of presenting a truncated path.
+    if (!scope || scope === '_global' || scope.length > MAX_GLOSSARY_SCOPE_LENGTH ||
+        !/^[\p{L}\p{M}\p{N}._+@/-]+$/u.test(scope)) continue;
+    if (count >= MAX_GLOSSARY_SCOPE_PREVIEW || preview.length + 2 + scope.length > budget) {
+      preview += ellipsis;
+      break;
+    }
+    preview += (count++ ? ', ' : ': ') + scope;
+  }
+  return prefix + preview + guidance;
 }
 
 /**

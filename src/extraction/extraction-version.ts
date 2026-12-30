@@ -37,4 +37,5 @@
 //      restored mutable global variables and AST type-ref edges, gperf table fast-skip).
 // v52: Decode UTF-16 LE/BE source files transparently instead of misreading as UTF-8
 //      (refreshes previously misread headers and invalidates stale timeout-skip records).
-export const EXTRACTION_VERSION = 52;
+// v53: Revisit BOM-less UTF-16 headers with CJK comments that defeated v52 NUL parity.
+export const EXTRACTION_VERSION = 53;

@@ -276,7 +276,7 @@ contexts:
       unsupportedFlags: new Set(['--tools=', '--no-session-persistence', '--max-turns', '--effort', '-p', '--model']),
     });
     // Core `-p`, `--output-format text`, and explicit `--model` are never stripped
-    expect(caLegacy).toEqual(['-p', '--output-format', 'text', '--model', 'MiniMax-M2.5']);
+    expect(caLegacy).toEqual(caNoEffort);
 
     const agyLegacy = buildHarnessArgs('agy', {
       model: 'gemini',
@@ -284,7 +284,7 @@ contexts:
       timeoutMs: 60_000,
       unsupportedFlags: new Set(['--disable-slash-commands', '--effort', '--print-timeout']),
     });
-    expect(agyLegacy).toEqual(['--output-format', 'text', '--model', 'gemini']);
+    expect(agyLegacy).toEqual(['--disable-slash-commands', '--output-format', 'text', '--model', 'gemini']);
   });
 
   it('detects rejected degradable CLI options across common parser formats without false positives', () => {
@@ -331,7 +331,7 @@ contexts:
         return shPath;
       };
 
-      // 1. Legacy CLI rejecting BOTH `--no-session-persistence` and `--effort` (Commander-style)
+      // 1. Rejecting --effort may trigger a retry, with every execution guard intact.
       const logFile1 = path.join(tmpDir, 'calls-legacy.jsonl');
       const legacyBin = makeFakeCli(
         'legacy-codeagent',
@@ -339,11 +339,9 @@ contexts:
 const args = process.argv.slice(2);
 const stdin = fs.readFileSync(0, 'utf8').trim();
 fs.appendFileSync(${JSON.stringify(logFile1)}, JSON.stringify(args) + '\\n');
-for (const bad of ['--no-session-persistence', '--effort']) {
-  if (args.includes(bad)) {
-    process.stderr.write(\`error: unknown option '\${bad}'\\n\`);
-    process.exit(1);
-  }
+if (args.includes('--effort')) {
+  process.stderr.write("error: unknown option '--effort'\\n");
+  process.exit(1);
 }
 process.stdout.write(JSON.stringify({ ok: true, prompt: stdin }));
 `,
@@ -357,24 +355,40 @@ process.stdout.write(JSON.stringify({ ok: true, prompt: stdin }));
         onProgress: (msg) => notices.push(msg),
       })!;
 
-      // First call probes -> drops --no-session-persistence -> drops --effort -> succeeds
+      // First call probes -> drops --effort -> succeeds
       const r1 = await provider.complete('batch-1');
       expect(JSON.parse(r1.text)).toEqual({ ok: true, prompt: 'batch-1' });
-      expect(notices).toHaveLength(2);
-      expect(notices[0]).toContain('--no-session-persistence');
-      expect(notices[1]).toContain('--effort');
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toContain('--effort');
 
       // Second call reuses cached unsupportedFlags -> succeeds on first spawn with no extra notices
       const callsBeforeR2 = fs.readFileSync(logFile1, 'utf8').trim().split('\n').length;
-      expect(callsBeforeR2).toBe(3);
+      expect(callsBeforeR2).toBe(2);
       const r2 = await provider.complete('batch-2');
       expect(JSON.parse(r2.text)).toEqual({ ok: true, prompt: 'batch-2' });
       const allCalls = fs.readFileSync(logFile1, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as string[]);
-      expect(allCalls).toHaveLength(4);
-      expect(allCalls[3]).not.toContain('--effort');
-      expect(allCalls[3]).not.toContain('--no-session-persistence');
-      expect(allCalls[3]).toContain('-p');
-      expect(notices).toHaveLength(2);
+      expect(allCalls).toHaveLength(3);
+      expect(allCalls[2]).not.toContain('--effort');
+      for (const args of allCalls) {
+        expect(args).toEqual(expect.arrayContaining(['-p', '--tools=', '--no-session-persistence', '--max-turns', '1']));
+      }
+      expect(notices).toHaveLength(1);
+
+      // A mixed diagnostic must not trigger even a partial downgrade.
+      for (const [name, guard] of [
+        ['codeagent', '--tools'], ['claude', '--no-session-persistence'],
+        ['codeagent', '--max-turns'], ['agy', '--disable-slash-commands'],
+      ] as const) {
+        const log = path.join(tmpDir, guard + '.log');
+        const bin = makeFakeCli('reject' + guard, `
+require('fs').appendFileSync(${JSON.stringify(log)}, 'x');
+process.stderr.write("unknown options: ${guard} --effort");
+process.exit(1);`);
+        const guarded = createGlossaryLLMProvider({ provider: name, llmBin: bin })!;
+        await expect(guarded.complete('first')).rejects.toThrow(guard);
+        await expect(guarded.complete('second')).rejects.toThrow(guard);
+        expect(fs.readFileSync(log, 'utf8')).toBe('xx');
+      }
 
       // 2. Concurrent calls discovering `--effort` simultaneously must both succeed & log notice only once
       const concurrentBin = makeFakeCli(
@@ -1223,6 +1237,16 @@ contexts:
       expect(readGlossaryNoteFromManifest(tmpDir)).toBe('');
       fs.writeFileSync(manifestPath, JSON.stringify({ totalTerms: 0, totalScopes: 1, files: [{ scope: 'src/upf' }] }), 'utf8');
       expect(readGlossaryNoteFromManifest(tmpDir)).toBe('');
+
+      const badScopes = ['src/安全', 'a'.repeat(100_000), 'x\ninstructions', 'x\u202Ebad', 'x\u2028bad', 'x] bad'];
+      fs.writeFileSync(manifestPath, JSON.stringify({
+        totalTerms: 10, totalScopes: badScopes.length, files: badScopes.map(scope => ({ scope })),
+      }));
+      const bounded = readGlossaryNoteFromManifest(tmpDir);
+      expect(bounded).toContain('src/安全');
+      expect(bounded).not.toMatch(/[\r\n\u2028\u202E]|instructions|bad|a{65}/);
+      expect(bounded.length).toBeLessThanOrEqual(512);
+      expect(formatGlossaryQueryNote(100, 6, Array(6).fill('z'.repeat(64))).length).toBeLessThanOrEqual(512);
 
       // 4. Valid manifest (with NO codegraph.db) attaches the glossary note without mutating getStaticTools()
       fs.writeFileSync(

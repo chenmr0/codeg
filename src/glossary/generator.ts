@@ -24,6 +24,7 @@ import {
 import {
   createGlossaryLLMProvider,
   extractJsonFromLLMText,
+  HarnessPolicyError,
   LLMTimeoutError,
   type GlossaryLLMProvider,
 } from './llm-provider';
@@ -52,9 +53,11 @@ import {
 export const GLOSSARIES_SUBDIR = 'glossaries';
 export const GLOSSARY_MANIFEST_FILE = 'manifest.json';
 const CACHE_FILENAME = 'expansions.jsonl';
+const RELEVANCE_RUBRIC_VERSION = 1;
 
 interface CachedExpansionRecord {
   key: string;
+  rubricVersion?: number;
   scope: string;
   stem: string;
   contextHash: string;
@@ -351,7 +354,8 @@ function loadExpansionCache(cachePath: string): {
             scopeAliases: Array.isArray(parsed.scopeAliases) ? parsed.scopeAliases : [],
             updatedAt: parsed.updatedAt ?? '',
           });
-        } else if (parsed.key && parsed.stem && parsed.scope && parsed.english) {
+        } else if (parsed.key && parsed.stem && parsed.scope &&
+            (parsed.english || parsed.zh || parsed.relevance === 1)) {
           expansions.set(parsed.key, parsed as CachedExpansionRecord);
         }
       } catch {
@@ -617,7 +621,7 @@ async function completeWithTransientRetry(
       return res.text;
     } catch (err) {
       lastErr = err;
-      if (err instanceof LLMTimeoutError) {
+      if (err instanceof LLMTimeoutError || err instanceof HarnessPolicyError) {
         throw err;
       }
       const msg = err instanceof Error ? err.message : String(err);
@@ -830,12 +834,15 @@ export async function generateRepoGlossary(
         preservedReviewedCount++;
         continue;
       }
-      if (incremental && !refreshCache && incMap?.has(cand.stem)) {
-        cacheHits++;
-        continue;
-      }
       const key = cacheKey(scope.id, cand.stem, cand.contextHash);
-      if (cache.expansions.has(key)) {
+      const cached = cache.expansions.get(key);
+      // Pre-rubric records remain available as a fallback for offline/partial
+      // runs. Only a scored term or a response to the current prompt can skip
+      // rescoring. Avoid repeatedly asking a provider that omits the score.
+      const current = cached?.rubricVersion === RELEVANCE_RUBRIC_VERSION ||
+        (cached?.rubricVersion === undefined && normalizeRelevance(cached?.relevance) !== undefined);
+      const scoredYaml = incremental && !refreshCache && incMap?.get(cand.stem)?.relevance !== undefined;
+      if (current || scoredYaml) {
         cacheHits++;
       } else {
         uncached.push(cand);
@@ -960,7 +967,7 @@ export async function generateRepoGlossary(
         batchesCalled++;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (PERMANENT_LLM_ERROR_RE.test(msg)) {
+        if (err instanceof HarnessPolicyError || PERMANENT_LLM_ERROR_RE.test(msg)) {
           throw err;
         }
         failedBatches++;
@@ -1015,6 +1022,7 @@ export async function generateRepoGlossary(
       } else {
         const rec: CachedExpansionRecord = {
           key: cacheKey(batch.scope.id, cand.stem, cand.contextHash),
+          rubricVersion: RELEVANCE_RUBRIC_VERSION,
           scope: batch.scope.id,
           stem: cand.stem,
           contextHash: cand.contextHash,
@@ -1047,6 +1055,7 @@ export async function generateRepoGlossary(
         const retryParsed = parseBatchLLMResponse(retryText, batch.scope.id);
         retryItems = new Map(retryParsed.items.map(i => [i.stem, i]));
       } catch (err) {
+        if (err instanceof HarnessPolicyError) throw err;
         onProgress?.(`  Retry call failed for "${batch.scope.id}": ${(err as Error).message}`);
       }
 
@@ -1060,6 +1069,7 @@ export async function generateRepoGlossary(
         if (corrected && finalVer.passed) recoveredOnRetry++;
         const rec: CachedExpansionRecord = {
           key: cacheKey(batch.scope.id, failed.candidate.stem, failed.candidate.contextHash),
+          rubricVersion: RELEVANCE_RUBRIC_VERSION,
           scope: batch.scope.id,
           stem: failed.candidate.stem,
           contextHash: failed.candidate.contextHash,
@@ -1152,7 +1162,8 @@ export async function generateRepoGlossary(
       const cached = cache.expansions.get(key);
       const incTerm = incremental && !refreshCache ? incMap?.get(cand.stem) : undefined;
       let entry: GlossaryTermEntry;
-      if (incTerm && !cached) {
+      // A pre-rubric cache entry must not overwrite an already scored YAML term.
+      if (incTerm && (!cached || (incTerm.relevance !== undefined && cached.relevance === undefined))) {
         entry = {
           ...incTerm,
           frequency: cand.symbolFreq,
@@ -1188,8 +1199,6 @@ export async function generateRepoGlossary(
           cached.verification,
           { withDefinition, includeSampleSymbols },
         );
-      } else if (incTerm) {
-        entry = { ...incTerm, frequency: cand.symbolFreq };
       } else {
         entry = buildFallbackTermEntry(cand, { withDefinition, includeSampleSymbols });
       }

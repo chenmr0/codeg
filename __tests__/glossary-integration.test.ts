@@ -812,6 +812,44 @@ process.stdout.write(JSON.stringify({ scopeSummary: '测试模块', scopeAliases
     await cg.whenIdle();
   }, 30_000);
 
+  it('rescores pre-relevance cache entries once, including incremental YAML, without dropping offline translations', async () => {
+    const projectRoot = makeTempRepo();
+    writeFiles(projectRoot, { 'src/dpm/service.c': 'int dpm_open(void);\nint dpm_read(void);\nint dpm_free(void);\n' });
+    const cg = await CodeGraph.init(projectRoot, { index: true });
+    try {
+      const db = cg.getExploreQueryConnection();
+      const dataDir = cg.getDataDirectory();
+      const opts = { projectRoot, dataDir, minFreq: 3, scopes: ['src/dpm'], providerConfig: { provider: 'none' as const } };
+      const snapshot = extractGlossaryCandidates(db, opts);
+      const scope = snapshot.scopes.find(s => s.id === 'src/dpm')!;
+      const candidate = scope.candidates.find(c => c.stem === 'dpm')!;
+      const legacy = {
+        key: [scope.id, 'dpm', candidate.contextHash].join('\t'), scope: scope.id, stem: 'dpm',
+        contextHash: candidate.contextHash, english: 'Data Plane Manager', zh: '数据面管理', aliases: [],
+        verification: { status: 'verified', passed: true }, updatedAt: new Date().toISOString(),
+      };
+      writeFiles(dataDir, { 'glossaries/.cache/expansions.jsonl': JSON.stringify(legacy) + '\n' });
+      const offline = await generateRepoGlossary(db, opts);
+      expect(offline.documents.flatMap(d => d.terms).find(t => t.stem === 'dpm')?.zh).toBe('数据面管理');
+      for (const incremental of [false, true]) {
+        const preview = await generateRepoGlossary(db, { ...opts, dryRun: true, incremental });
+        expect(preview.stats.batchesPlanned).toBe(1);
+      }
+      const importResponsesPath = path.join(projectRoot, 'answers.jsonl');
+      fs.writeFileSync(importResponsesPath, JSON.stringify({
+        batchId: 'src/dpm#1', response: JSON.stringify({ items: [{ ...legacy, relevance: 5 }] }),
+      }));
+      const updated = await generateRepoGlossary(db, { ...opts, incremental: true, importResponsesPath });
+      expect(updated.documents.flatMap(d => d.terms).find(t => t.stem === 'dpm')?.relevance).toBe(5);
+      const next = await generateRepoGlossary(db, { ...opts, dryRun: true });
+      expect(next.stats.batchesPlanned).toBe(0);
+      expect(next.stats.cacheHits).toBe(1);
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  });
+
   it('boosts DESIGN.md stems before maxTotalStems cutoff, drops relevance=1 from YAML (cached), keeps relevance=2, and ranks export-review by relevance', async () => {
     const repoRoot = makeTempRepo();
     writeFiles(repoRoot, {
@@ -874,7 +912,7 @@ int lmt_free(void) { return 3; }
         items: [
           { stem: 'dpm', english: 'Data Plane Manager', zh: '数据面管理', aliases: ['数据面'], confidence: 'high', relevance: 5, evidence: 'DESIGN.md术语表' },
           { stem: 'brm', english: 'Buffer Resource Module', zh: '缓冲资源模块', aliases: ['缓冲模块'], confidence: 'high', relevance: 2, evidence: '通用工程词' },
-          { stem: 'lmt', english: 'Limit Marker Tag', zh: '临时标记', aliases: [], confidence: 'high', relevance: 1, evidence: '无检索价值噪音' }
+          { stem: 'lmt', english: '', zh: '', aliases: [], confidence: 'high', relevance: 1, evidence: '无检索价值噪音' }
         ]
       }));`,
       'utf8',

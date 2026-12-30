@@ -16,8 +16,8 @@
  * - UTF-16 LE/BE BOMs (`FF FE` / `FE FF`) are stripped on decode (standard
  *   TextDecoder semantics) so line-1 `#define` / `^` regexes work cleanly.
  * - BOM-less UTF-16 LE/BE detection requires even length, zero `U+0000` code
- *   units in the sample, strong even/odd NUL parity asymmetry, and valid ASCII
- *   text bytes paired with the NUL high bytes — avoiding false positives on
+ *   units in the sample, and either aligned ASCII source syntax or strong
+ *   even/odd NUL parity with valid ASCII bytes — avoiding false positives on
  *   UTF-8, GBK, UTF-32, or binary buffers.
  */
 
@@ -32,6 +32,28 @@ const utf16BeDecoder = new TextDecoder('utf-16be', { ignoreBOM: true });
 
 function isAsciiTextByte(b: number): boolean {
   return b === 0x09 || b === 0x0a || b === 0x0d || (b >= 0x20 && b <= 0x7e);
+}
+
+// A CJK code unit such as U+4E00 looks like an ASCII 'N' in the opposite
+// byte order. A contiguous run of source syntax is stronger evidence than
+// counting isolated zeroes. Require both a letter and a source delimiter.
+function hasAsciiSyntax(sample: Buffer, highByte: 0 | 1): boolean {
+  let run = 0;
+  let letter = false;
+  let delimiter = false;
+  for (let i = 0; i < sample.length; i += 2) {
+    const b = sample[i + (1 - highByte)]!;
+    if (sample[i + highByte] !== 0 || !isAsciiTextByte(b)) {
+      run = 0;
+      letter = delimiter = false;
+      continue;
+    }
+    run++;
+    if ((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) letter = true;
+    else if (b <= 32 || b === 35 || b === 40 || b === 59 || b === 61) delimiter = true;
+    if (run >= 6 && letter && delimiter) return true;
+  }
+  return false;
 }
 
 function isValidUtf8Bytes(bytes: Uint8Array): boolean {
@@ -119,6 +141,16 @@ export function detectSourceEncoding(bytes: Buffer | Uint8Array): {
   }
 
   const pairs = sampleEnd >>> 1;
+
+  // Inspect a bounded tail as well when the opening comment may dominate
+  // the sample. Do not join the samples into an artificial ASCII run.
+  if ((evenZero && oddZero) || (len > sampleEnd && Math.max(leAscii, beAscii) < pairs * 0.15)) {
+    const tail = buf.subarray(Math.max(sampleEnd, len - SAMPLE_MAX_BYTES));
+    const le = hasAsciiSyntax(sample, 1) || hasAsciiSyntax(tail, 1);
+    const be = hasAsciiSyntax(sample, 0) || hasAsciiSyntax(tail, 0);
+    if (le && be) return { encoding: 'utf-8', bomLength: 0 };
+    if (le || be) return { encoding: le ? 'utf-16le' : 'utf-16be', bomLength: 0 };
+  }
 
   // Strong LE signal: NULs appear overwhelmingly in odd positions paired with
   // printable ASCII / whitespace. The lower-density branch handles BOM-less

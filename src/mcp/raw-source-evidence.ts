@@ -223,11 +223,16 @@ async function scanFilesWithNode(
       continue;
     }
     const content = decodeSourceBuffer(raw);
+    // An undecoded NUL stream or replacement character cannot prove absence.
+    // Keep any positive matches, but exclude affected scopes from the cache
+    // and from CONFIRMED_ABSENT, just like a failed read.
+    const uncertainEncoding = content.includes('\0') || content.includes('\uFFFD');
     const actualBytes = raw.length;
     nodeScannedBytes += actualBytes;
     progress.totalScannedBytes += actualBytes;
     progress.totalScannedFiles++;
     for (const state of applicable) {
+      if (uncertainEncoding) state.unreadableFiles++;
       state.scannedFiles++;
       state.scannedBytes += actualBytes;
     }
