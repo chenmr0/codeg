@@ -215,6 +215,8 @@ export interface GlossaryManifest {
     file: string;
     paths: string[];
     termCount: number;
+    /** Whether this scope has a searchable Chinese term or alias. Absent in older manifests. */
+    hasChineseTerms?: boolean;
     verifiedCount: number;
     needsReviewCount: number;
     reviewedCount?: number;

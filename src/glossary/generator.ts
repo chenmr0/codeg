@@ -55,6 +55,16 @@ export const GLOSSARY_MANIFEST_FILE = 'manifest.json';
 const CACHE_FILENAME = 'expansions.jsonl';
 const RELEVANCE_RUBRIC_VERSION = 1;
 
+/** Mirror the matcher's alias and relevance filters without compiling a search index. */
+function hasChineseTerms(terms: GlossaryTermEntry[]): boolean {
+  return terms.some(term => {
+    if (term.relevance === 1 && !term.reviewed && !term.locked) return false;
+    return [term.zh, term.name, term.english, term.stem, ...term.aliases].some(
+      alias => alias.trim().length >= 2 && /[\u3400-\u9fff\uf900-\ufaff]/.test(alias),
+    );
+  });
+}
+
 interface CachedExpansionRecord {
   key: string;
   rubricVersion?: number;
@@ -1259,6 +1269,7 @@ export async function generateRepoGlossary(
       file: fileName,
       paths: scope.paths,
       termCount: terms.length,
+      hasChineseTerms: hasChineseTerms(terms),
       verifiedCount: scopeVerified,
       needsReviewCount: scopeNeedsReview,
       reviewedCount: scopeReviewed,
@@ -1302,6 +1313,7 @@ export async function generateRepoGlossary(
         file: existingDoc.filePath ? path.basename(existingDoc.filePath) : scopeToGlossaryFilename(existingDoc.scope),
         paths: existingDoc.paths,
         termCount: existingDoc.terms.length,
+        hasChineseTerms: hasChineseTerms(existingDoc.terms),
         verifiedCount: scVer,
         needsReviewCount: scNeeds,
         reviewedCount: scRev,

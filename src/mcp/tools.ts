@@ -501,6 +501,13 @@ const ALWAYS_LOAD_META: Record<string, unknown> = {
   'codeagent/alwaysLoad': true,
 };
 
+function exploreDescription(hasChineseGlossary: boolean): string {
+  const guidance = hasChineseGlossary
+    ? 'Explore code using Chinese business terms from the project glossary, exact symbols, file names/paths, or code keywords.'
+    : 'Explore code using exact symbols, file names/paths, or short keywords as they appear in the code.';
+  return guidance + ' Default returns call flow + relevant source; set includeCode=false for lightweight locate mode (~2–4KB: Flow, ranked files with symbol :start-end ranges, Subtypes, Callers/Tests, no source bodies).';
+}
+
 /**
  * All CodeGraph MCP tools
  *
@@ -920,13 +927,13 @@ export const tools: ToolDefinition[] = [
   },
   {
     name: 'explore',
-    description: 'Explore related code from space-separated symbols, file names/paths, or short code terms. Default returns call flow + relevant source; set includeCode=false for lightweight locate mode (~2–4KB: Flow, ranked files with symbol :start-end ranges, Subtypes, Callers/Tests, no source bodies).',
+    description: exploreDescription(false),
     inputSchema: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: 'Space-separated symbols, file names/paths, or short code terms.',
+          description: 'Separate symbols, file names/paths, or short code keywords with spaces. Prefer identifiers and abbreviations found in the code. Avoid relying on business descriptions alone.',
         },
         includeCode: {
           type: 'boolean',
@@ -993,9 +1000,8 @@ export const tools: ToolDefinition[] = [
 
 /**
  * Allowlist-filtered tool definitions WITHOUT an engine — the static surface the
- * proxy answers `tools/list` with before any project is open. Mirrors
- * `ToolHandler.getTools()` in the no-CodeGraph case (the dynamic per-repo budget
- * note in a description only adds once `cg` is loaded; the schemas are static).
+ * proxy can use before any project is known. Project-specific guidance is
+ * applied to copies so one project's glossary never affects another.
  */
 export function getStaticTools(): ToolDefinition[] {
   const listed = getListedMcpToolNames();
@@ -1003,6 +1009,8 @@ export function getStaticTools(): ToolDefinition[] {
 }
 
 const MAX_GLOSSARY_MANIFEST_BYTES = 512 * 1024;
+const MAX_GLOSSARY_SAMPLES = 16;
+const GLOSSARY_SAMPLE_BYTES = 32 * 1024;
 const MAX_GLOSSARY_SCOPE_PREVIEW = 6;
 const MAX_GLOSSARY_SCOPE_LENGTH = 64;
 const MAX_GLOSSARY_NOTE_LENGTH = 512;
@@ -1021,7 +1029,7 @@ export function formatGlossaryQueryNote(
     return '';
   }
   const prefix = ` [Active repo glossary: ${totalTerms} terms across ${totalScopes} scopes`;
-  const guidance = ' — pass Chinese business terms directly (alone or mixed with known exact symbols/file paths) instead of guessing unverified English snake_case identifiers.]';
+  const guidance = ' — pass Chinese business terms directly (alone or mixed with known exact symbols/file paths). Do not invent English identifiers.]';
   const ellipsis = ', ...';
   const budget = MAX_GLOSSARY_NOTE_LENGTH - prefix.length - guidance.length - ellipsis.length;
   let preview = '';
@@ -1040,16 +1048,67 @@ export function formatGlossaryQueryNote(
   return prefix + preview + guidance;
 }
 
+// Restoring a directory can make every YAML newer than the manifest. Spend
+// the shared sample budget on likely translations first, preserving order
+// within each group. Only the in-memory entries are traversed more than once.
+function* prioritizedGlossaryFiles(files: unknown[]) {
+  const entries = files.slice(0, 512);
+  for (const translated of [true, undefined, false]) {
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object' || !('file' in entry)) continue;
+      if (('hasChineseTerms' in entry ? entry.hasChineseTerms : undefined) !== translated) continue;
+      const name = entry.file;
+      if (typeof name !== 'string' || !/^[\w.-]+\.glossary\.ya?ml$/i.test(name)) continue;
+      yield { name, translated };
+    }
+  }
+}
+
 /**
- * Fast, read-only glossary note reader for `tools/list` (<1ms, no SQLite, no YAML parse).
- * Reads only `<dataDir>/glossaries/manifest.json` and returns `''` when disabled, missing,
- * empty, or malformed.
+ * A manifest can outlive its YAML files or describe untranslated stems. Check
+ * the per-scope capability against files on disk. For older or edited scopes,
+ * sample generated zh/alias fields without loading the YAML parser or index.
  */
+function hasChineseGlossaryFiles(dir: string, files: unknown[], manifestMtime: number): boolean {
+  let sample: Buffer | undefined;
+  let samples = 0;
+  for (const { name, translated } of prioritizedGlossaryFiles(files)) {
+    // An unchanged true flag can still confirm support without a sample.
+    if (samples >= MAX_GLOSSARY_SAMPLES && translated !== true) break;
+    const file = joinPath(dir, name);
+    try {
+      const stat = lstatSync(file);
+      if (!stat.isFile() || stat.size === 0 || stat.size > 2 * 1024 * 1024) continue;
+      if (translated !== undefined && stat.mtimeMs <= manifestMtime) {
+        if (translated) return true;
+        continue;
+      }
+      if (samples >= MAX_GLOSSARY_SAMPLES) continue;
+      samples++;
+      sample ??= Buffer.allocUnsafe(GLOSSARY_SAMPLE_BYTES);
+      const fd = openSync(file, 'r');
+      try {
+        const size = readSync(fd, sample, 0, sample.length, 0);
+        const text = sample.toString('utf8', 0, size);
+        if (/^ +zh: +[^#\r\n]*[\u3400-\u9fff\uf900-\ufaff]/m.test(text) ||
+            /^ +aliases: *\r?\n(?: +- [^\r\n]*\r?\n)* +- [^#\r\n]*[\u3400-\u9fff\uf900-\ufaff]/m.test(text)) return true;
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      // A scope can be missing or unreadable while another is available.
+    }
+  }
+  return false;
+}
+
+/** Read optional glossary guidance without opening SQLite or parsing YAML. */
 export function readGlossaryNoteFromManifest(projectRoot: string, dataDir?: string): string {
   if (process.env.CODEGRAPH_DISABLE_GLOSSARY === '1') return '';
   try {
     const resolvedDataDir = dataDir ?? getCodeGraphDir(projectRoot);
-    const manifestPath = joinPath(resolvedDataDir, 'glossaries', 'manifest.json');
+    const dir = joinPath(resolvedDataDir, 'glossaries');
+    const manifestPath = joinPath(dir, 'manifest.json');
     const stat = lstatSync(manifestPath);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size === 0 || stat.size > MAX_GLOSSARY_MANIFEST_BYTES) {
       return '';
@@ -1069,15 +1128,15 @@ export function readGlossaryNoteFromManifest(projectRoot: string, dataDir?: stri
     const totalScopes = typeof raw.totalScopes === 'number' && raw.totalScopes > 0
       ? raw.totalScopes
       : scopeIds.length;
-    return formatGlossaryQueryNote(totalTerms, totalScopes, scopeIds);
+    const note = formatGlossaryQueryNote(totalTerms, totalScopes, scopeIds);
+    return note && hasChineseGlossaryFiles(dir, files, stat.mtimeMs) ? note : '';
   } catch {
     return '';
   }
 }
 
 /**
- * Return a shallow copy of `toolList` with `glossaryNote` appended to
- * `explore.inputSchema.properties.query.description` (no-op when note is empty).
+ * Switch both descriptions together, replacing the lexical-only query advice.
  */
 export function attachGlossaryNoteToTools(toolList: ToolDefinition[], glossaryNote: string): ToolDefinition[] {
   if (!glossaryNote) return toolList;
@@ -1087,13 +1146,14 @@ export function attachGlossaryNoteToTools(toolList: ToolDefinition[], glossaryNo
     if (!queryProp) return tool;
     return {
       ...tool,
+      description: exploreDescription(true),
       inputSchema: {
         ...tool.inputSchema,
         properties: {
           ...tool.inputSchema.properties,
           query: {
             ...queryProp,
-            description: `${queryProp.description}${glossaryNote}`,
+            description: `Separate terms with spaces. Prefer known exact symbols or file paths when available.${glossaryNote}`,
           },
         },
       },
@@ -1103,12 +1163,11 @@ export function attachGlossaryNoteToTools(toolList: ToolDefinition[], glossaryNo
 
 /**
  * Lightweight `tools/list` builder for the local-handshake proxy.
- * Preserves instant cold start by reading only `<dataDir>/glossaries/manifest.json`
- * (no SQLite open, no YAML parsing) while exposing the same glossary hint as `ToolHandler.getTools()`.
+ * Keeps SQLite and YAML parsing off the cold start path.
  */
 export function getStaticToolsForRoot(projectRoot?: string): ToolDefinition[] {
   const visible = getStaticTools();
-  if (!projectRoot) return visible;
+  if (!projectRoot || !visible.some(tool => tool.name === 'explore')) return visible;
   return attachGlossaryNoteToTools(visible, readGlossaryNoteFromManifest(projectRoot));
 }
 
@@ -1295,38 +1354,37 @@ export class ToolHandler {
    */
   getTools(): ToolDefinition[] {
     const visible = getStaticTools();
-    if (!this.cg) return visible;
+    if (!this.cg || !visible.some(tool => tool.name === 'explore')) return visible;
 
+    let glossaryNote = '';
+    if (process.env.CODEGRAPH_DISABLE_GLOSSARY !== '1') {
+      try {
+        const dataDir = this.cg.getDataDirectory();
+        const projectRoot = this.cg.getProjectRoot();
+        glossaryNote = readGlossaryNoteFromManifest(projectRoot, dataDir);
+        if (!glossaryNote) {
+          const { loadRepoGlossary } = require('../glossary') as typeof import('../glossary');
+          const glossary = loadRepoGlossary(dataDir, projectRoot);
+          if (glossary?.aliases.some(alias => alias.isCjk)) {
+            glossaryNote = formatGlossaryQueryNote(
+              glossary.documents.reduce((sum, d) => sum + d.terms.length, 0),
+              glossary.documents.length,
+              glossary.documents.map(d => d.scope),
+            );
+          }
+        }
+      } catch {
+        // Optional glossary lookup must not suppress the exploration budget.
+      }
+    }
+
+    const projectTools = attachGlossaryNoteToTools(visible, glossaryNote);
     try {
       const fileCount = typeof this.cg.getFileCount === 'function'
         ? this.cg.getFileCount()
         : this.cg.getStats().fileCount;
       const budget = getExploreBudget(fileCount);
-
-      let glossaryNote = '';
-      if (process.env.CODEGRAPH_DISABLE_GLOSSARY !== '1') {
-        const dataDir = this.cg.getDataDirectory();
-        const projectRoot = this.cg.getProjectRoot();
-        glossaryNote = readGlossaryNoteFromManifest(projectRoot, dataDir);
-        if (!glossaryNote) {
-          try {
-            const { loadRepoGlossary } = require('../glossary') as typeof import('../glossary');
-            const glossary = loadRepoGlossary(dataDir, projectRoot);
-            if (glossary && glossary.documents.length > 0) {
-              const totalTerms = glossary.documents.reduce((sum, d) => sum + d.terms.length, 0);
-              glossaryNote = formatGlossaryQueryNote(
-                totalTerms,
-                glossary.documents.length,
-                glossary.documents.map(d => d.scope),
-              );
-            }
-          } catch {
-            // Optional glossary check must never fail tools/list.
-          }
-        }
-      }
-
-      const withBudget = visible.map(tool => {
+      return projectTools.map(tool => {
         if (tool.name === 'explore') {
           return {
             ...tool,
@@ -1335,9 +1393,8 @@ export class ToolHandler {
         }
         return tool;
       });
-      return attachGlossaryNoteToTools(withBudget, glossaryNote);
     } catch {
-      return visible;
+      return projectTools;
     }
   }
 
@@ -3253,7 +3310,8 @@ export class ToolHandler {
     const { ToolHandler: UpstreamExplore } = await import('../upstream-explore/mcp/tools');
     return new UpstreamExplore(createUpstreamExploreGraph(cg), {
       names: { explore: 'explore', node: 'node' },
-      served: new Set(this.getTools().map(tool => tool.name)),
+      // Only the names are needed here. Keep glossary discovery in tools/list.
+      served: new Set(getStaticTools().map(tool => tool.name)),
       onEmission: emission => {
         const execution = this.exploreSession.getStore();
         if (execution?.signal?.aborted) return;

@@ -45,6 +45,39 @@ afterEach(() => {
 });
 
 describe('Scoped Repository Glossary End-to-End Integration', () => {
+  it('keeps both explore descriptions lexical before translation and accepts mixed input without a glossary', async () => {
+    const projectRoot = makeTempRepo();
+    writeFiles(projectRoot, { 'src/dpm/service.c': 'int dpm_open(void);\nint dpm_read(void);\nint dpm_free(void);\n' });
+    const cg = await CodeGraph.init(projectRoot, { index: true });
+    try {
+      const { ToolHandler, getStaticToolsForRoot } = require('../dist/mcp/tools') as typeof import('../src/mcp/tools');
+      const handler = new ToolHandler(cg);
+      const expectLexical = () => {
+        for (const list of [handler.getTools(), getStaticToolsForRoot(projectRoot)]) {
+          const explore = list.find(t => t.name === 'explore')!;
+          expect(explore.description).not.toContain('Chinese');
+          expect(explore.inputSchema.properties.query).toMatchObject({
+            description: expect.stringContaining('Prefer identifiers and abbreviations'),
+          });
+        }
+      };
+      expectLexical();
+      const mixed = await handler.execute('explore', { query: '数据面管理 dpm_open', includeCode: false });
+      expect(mixed.isError).not.toBe(true);
+      expect(mixed.content[0]?.text).toContain('src/dpm/service.c');
+      const dataDir = cg.getDataDirectory();
+      const result = await generateRepoGlossary(cg.getExploreQueryConnection(), {
+        projectRoot, dataDir, minFreq: 3, scopes: ['src/dpm'], providerConfig: { provider: 'none' },
+      });
+      expect(result.manifest.totalTerms).toBeGreaterThan(0);
+      expect(result.manifest.files[0]?.hasChineseTerms).toBe(false);
+      expectLexical();
+    } finally {
+      cg.close();
+      await cg.whenIdle();
+    }
+  });
+
   it('extracts scoped candidates, runs offline batch import + verification, isolates polysemy, and lifts Chinese explore retrieval', async () => {
     const repoRoot = makeTempRepo();
 
@@ -469,6 +502,8 @@ int smf_sm_release_session(smf_sm_ctx_t *ctx) {
       scopes: ['src/upf'],
     });
     expect(regen.stats.preservedReviewedCount).toBeGreaterThanOrEqual(1);
+    expect(regen.manifest.files.find(f => f.scope === 'src/upf')?.hasChineseTerms).toBe(true);
+    expect(regen.manifest.files.find(f => f.scope === 'src/amf')?.hasChineseTerms).toBe(true);
     const upfAfter = parseGlossaryYaml(fs.readFileSync(upfYamlPath, 'utf8'), upfYamlPath)[0]!;
     const farAfter = upfAfter.terms.find(t => t.stem === 'far');
     expect(farAfter?.zh).toBe('人工锁定转发动作规则');
@@ -513,6 +548,9 @@ int smf_sm_release_session(smf_sm_ctx_t *ctx) {
     // Dynamic tool description: `tools/list` appends glossary guidance ONLY when glossary exists & enabled
     const listedWithGlossary = mcpEngine.getToolHandler().getTools();
     const exploreWithGloss = listedWithGlossary.find(t => t.name === 'explore');
+    expect(exploreWithGloss?.description).toContain('Chinese business terms');
+    expect(exploreWithGloss?.description).toContain('Exploration guidance');
+    expect(exploreWithGloss!.description.length).toBeLessThanOrEqual(500);
     const qDescWith = (exploreWithGloss?.inputSchema.properties.query as { description: string } | undefined)?.description ?? '';
     expect(qDescWith).toContain('Active repo glossary');
     expect(qDescWith).toContain('alone or mixed with known exact symbols/file paths');
@@ -534,15 +572,19 @@ int smf_sm_release_session(smf_sm_ctx_t *ctx) {
     });
     expect(proxyRun.status).toBe(0);
     const proxyReply = JSON.parse(proxyRun.stdout.trim().split(/\r?\n/)[0]!) as {
-      result?: { tools?: Array<{ name: string; inputSchema?: { properties?: { query?: { description?: string } } } }> };
+      result?: { tools?: Array<{ name: string; description: string; inputSchema?: { properties?: { query?: { description?: string } } } }> };
     };
-    const proxyExploreDesc = proxyReply.result?.tools?.find(t => t.name === 'explore')?.inputSchema?.properties?.query?.description ?? '';
-    expect(proxyExploreDesc).toBe(qDescWith);
+    const proxyExplore = proxyReply.result?.tools?.find(t => t.name === 'explore');
+    expect(proxyExplore?.description).toContain('Chinese business terms');
+    expect(exploreWithGloss?.description).toContain(proxyExplore!.description);
+    expect(proxyExplore?.inputSchema?.properties?.query?.description).toBe(qDescWith);
     const prevDisable = process.env.CODEGRAPH_DISABLE_GLOSSARY;
     process.env.CODEGRAPH_DISABLE_GLOSSARY = '1';
     try {
       const listedDisabled = mcpEngine.getToolHandler().getTools();
       const exploreDisabled = listedDisabled.find(t => t.name === 'explore');
+      expect(exploreDisabled?.description).not.toContain('Chinese');
+      expect(exploreDisabled?.description).toContain('as they appear in the code');
       const qDescDisabled = (exploreDisabled?.inputSchema.properties.query as { description: string } | undefined)?.description ?? '';
       expect(qDescDisabled).not.toContain('Active repo glossary');
       expect(qDescDisabled).not.toContain('Chinese');

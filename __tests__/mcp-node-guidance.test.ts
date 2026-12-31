@@ -164,6 +164,8 @@ describe('MCP codegraph_node context-budget guidance', () => {
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('CODEGRAPH_WX_');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('codegraph_wx_');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toContain('仅在仓库存在');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('优先调用 `explore(query="<符号/文件/关键词>", includeCode=false)`');
+    expect(CODEGRAPH_INSTRUCTIONS_BLOCK).not.toMatch(/识别出关键符号或文件后|中文业务|词根词典|用空格混传/);
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('在原生 `Grep`、shell `rg`/`grep` 或 `Read` 之前优先使用 CodeGraph');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('原生 `Read`');
     expect(CODEGRAPH_INSTRUCTIONS_BLOCK).toContain('原生 `Grep` / `rg`');
