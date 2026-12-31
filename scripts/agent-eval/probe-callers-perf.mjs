@@ -4,7 +4,7 @@
 // 只读打开，不触碰写入路径。
 import { DatabaseSync } from 'node:sqlite';
 
-const DB = process.argv[2] || 'D:/c_proj/oceanbase/.codegraph/codegraph.db';
+const DB = process.argv[2] || 'D:/c_proj/oceanbase/.codegraph-wx/codegraph.db';
 
 const t = (label, fn) => {
   const t0 = performance.now();

@@ -46,6 +46,7 @@ import {
   removeDirectory,
   validateDirectory,
 } from './directory';
+import { checkedIndexPath } from './index-path';
 import {
   ExtractionOrchestrator,
   IndexProgress,
@@ -739,6 +740,7 @@ export class CodeGraph {
   static openReadOnlySync(projectRoot: string, dataDirectory?: string): CodeGraph {
     const root = path.resolve(projectRoot);
     const dataDir = dataDirectory ? path.resolve(dataDirectory) : getCodeGraphDir(root);
+    checkedIndexPath(dataDir);
     if (path.dirname(dataDir) !== root) throw new Error('Data directory must belong to the project root');
     return CodeGraph.openCurrent(root, true, true, dataDir);
   }
@@ -749,6 +751,7 @@ export class CodeGraph {
   static openReadOnlyAtLease(projectRoot: string, dataDirectory: string, admission: GenerationLease): CodeGraph {
     const root = path.resolve(projectRoot);
     const dataDir = path.resolve(dataDirectory);
+    checkedIndexPath(dataDir);
     if (path.dirname(dataDir) !== root) throw new Error('Data directory must belong to the project root');
     const expected = admission.id === null ? path.join(dataDir, 'codegraph.db') :
       path.join(dataDir, 'generations', admission.id, 'codegraph.db');
@@ -764,7 +767,7 @@ export class CodeGraph {
     const root = path.resolve(projectRoot);
     const directory = path.dirname(path.resolve(databasePath));
     const generations = path.dirname(directory);
-    const dataDir = path.dirname(generations);
+    const dataDir = checkedIndexPath(path.dirname(generations));
     if (path.dirname(dataDir) !== root || path.basename(generations) !== 'generations' || path.basename(databasePath) !== 'codegraph.db' || existsSync(databasePath)) {
       throw new Error('Shadow database must be a new candidate inside the project generation store');
     }

@@ -4,7 +4,7 @@
 
 CodeGraph-CPP 基于开源 [CodeGraph](https://github.com/colbymchenry/codegraph) 演进，重点增强 C/C++ 大型代码仓的静态解析能力。项目针对宏、全局变量、结构体字段、`typedef`、头文件原型、`#include` 关系以及 `compile_commands.json` 编译信息等常见难点进行了专项适配，尽可能减少符号丢失、类型误判和跨文件关系断裂。所有数据 100% 留在本地，一个 `.codegraph-wx/` 目录搞定。
 
-> 新建索引默认使用 `.codegraph-wx/codegraph.db`；旧 `.codegraph/codegraph.db` 默认原地兼容，两库并存时优先新库。设置 `CODEGRAPH_LEGACY_COMPAT=0` 可关闭旧路径自动回退。CLI 和 MCP 名称不变，详见[数据库路径兼容说明](docs/database-path-compatibility.md)。
+> WX 默认使用 `.codegraph-wx/codegraph.db`。社区版的 `.codegraph/` 由社区版管理。只有社区版索引时，请运行 `codegraph init` 创建独立的 WX 索引。详见[数据库目录说明](docs/database-path-compatibility.md)。
 
 默认索引 **C/C++、Objective-C/Objective-C++、Python、Lua**。设置 `CODEGRAPH_ALL_LANGUAGES=1` 可恢复全部已有语言和格式支持（包括 JS/TS、Vue/Svelte、Java、Rust 等）；`init`、`index`、`sync` 和文件监听使用同一范围。已有索引切换范围后，下一次索引或同步会执行一次完整重建，此后的 `sync` 继续增量更新。环境变量用法及 MCP 注意事项见[语言范围配置](docs/manual/03-core-commands.md#语言范围配置)。
 
@@ -341,7 +341,7 @@ codegraph index --force            # 强制全量重建
 codegraph affected src/foo.c       # 受改动影响的测试文件
 ```
 
-自动重建的阈值和规则可以通过索引目录内的可选 `.codegraph-wx/.codegraphrc.json`（若使用 `CODEGRAPH_DIR` 或兼容旧 `.codegraph/`，则位于对应索引目录内）或项目根目录下的 `.cac/.codegraphrc.json`（当索引目录内不存在时生效）调整，CLI、MCP 和文件监听统一生效。参见[自动重建策略配置](docs/adaptive-sync.md)。
+自动重建的阈值和规则可以通过索引目录内的可选 `.codegraph-wx/.codegraphrc.json`（若使用 `CODEGRAPH_DIR` 自定义目录，则位于对应索引目录内）或项目根目录下的 `.cac/.codegraphrc.json`（当索引目录内不存在时生效）调整，CLI、MCP 和文件监听统一生效。参见[自动重建策略配置](docs/adaptive-sync.md)。
 
 
 ---

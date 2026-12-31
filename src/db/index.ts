@@ -4,6 +4,7 @@
  * Handles SQLite database initialization and connection management.
  */
 
+import { assertSupportedIndexPath } from '../index-path';
 import { SqliteDatabase, SqliteBackend, createDatabase } from './sqlite-adapter';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -80,6 +81,7 @@ function acquireDatabaseLease(databasePath: string): GenerationLease | undefined
     try { resolved = path.join(fs.realpathSync(path.dirname(resolved)), path.basename(resolved)); }
     catch (parentError) { if ((parentError as NodeJS.ErrnoException).code !== 'ENOENT') throw parentError; }
   }
+  assertSupportedIndexPath(resolved);
   const directory = path.dirname(resolved);
   if (path.basename(resolved) !== 'codegraph.db' || path.basename(path.dirname(directory)) !== 'generations' ||
       !/^g-[a-zA-Z0-9-]{1,100}$/.test(path.basename(directory))) return undefined;
@@ -148,6 +150,7 @@ export class DatabaseConnection {
    * Initialize a new database at the given path
    */
   static initialize(dbPath: string): DatabaseConnection {
+    assertSupportedIndexPath(dbPath);
     const lease = acquireDatabaseLease(dbPath);
     dbPath = lease?.databasePath ?? dbPath; // Open the same canonical target we pinned.
     let created: ReturnType<typeof createDatabase>;
@@ -176,6 +179,7 @@ export class DatabaseConnection {
    * Open an existing database
    */
   static open(dbPath: string, options: { nativeOnly?: boolean } = {}): DatabaseConnection {
+    assertSupportedIndexPath(dbPath);
     if (!fs.existsSync(dbPath)) {
       throw new Error(`Database not found: ${dbPath}`);
     }
@@ -204,6 +208,7 @@ export class DatabaseConnection {
 
   /** Native, non-migrating connection for generation-pinned readers and validation. */
   static openReadOnly(dbPath: string): DatabaseConnection {
+    assertSupportedIndexPath(dbPath);
     const lease = acquireDatabaseLease(dbPath);
     dbPath = lease?.databasePath ?? dbPath; // Open the same canonical target we pinned.
     let created: ReturnType<typeof createDatabase>;

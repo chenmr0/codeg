@@ -15,7 +15,7 @@
  * that ISN'T the workspace root AND doesn't pass `rootUri` /
  * `workspaceFolders` in the MCP initialize call. The codegraph MCP
  * server's `process.cwd()` fallback therefore misses the workspace's
- * `.codegraph/` and reports "not initialized" on every tool call.
+ * `.codegraph-wx/` and reports "not initialized" on every tool call.
  *
  * So we inject `--path` into the args ourselves:
  *

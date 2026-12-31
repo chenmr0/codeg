@@ -25,7 +25,7 @@
 
 协调 SQLite 自身也可能产生 WAL、SHM 或 journal。日志、daemon 通信文件及
 既有辅助文件不因本功能自动移入或合并到主库。`CODEGRAPH_DIR` 仍决定项目内的
-数据目录；既有 `.codegraph` 的目录发现规则继续保留。
+数据目录。WX 默认使用 `.codegraph-wx`，禁止使用社区版的 `.codegraph`。
 
 `gate.sqlite` 只保存一条当前状态记录及当前发布事务，不新增永久操作历史表。
 首次初始化在同一事务提交 schema、单例状态和就绪版本；未完成的首次建库可以重试，

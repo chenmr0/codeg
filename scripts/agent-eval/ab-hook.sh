@@ -14,7 +14,7 @@
 # not claude's init snapshot (which can read pending even when it then connects).
 #
 # Usage: ab-hook.sh <indexed-repo> "<implementation task>" [runs-per-arm]
-#   <indexed-repo>  a repo with a .codegraph index (copied per arm; never mutated)
+#   <indexed-repo>  a repo with a .codegraph-wx index (copied per arm; never mutated)
 #   "<task>"        a GENUINELY-NEW implementation task (verify it isn't already done)
 #   [runs-per-arm]  default 2 (n=1 is noisy — the doctrine says >=2)
 # Env: AGENT_EVAL_OUT (default: /tmp/ab-hook)
@@ -31,7 +31,7 @@ PARSE="$ENGINE/scripts/agent-eval/parse-run.mjs"
 
 command -v claude >/dev/null || { echo "claude CLI not on PATH"; exit 1; }
 command -v jq >/dev/null || { echo "jq not on PATH (the hook needs it)"; exit 1; }
-[ -d "$TARGET/.codegraph" ] || { echo "target not indexed: run 'codegraph init $TARGET' first"; exit 1; }
+[ -d "$TARGET/.codegraph-wx" ] || { echo "target not indexed: run 'codegraph init $TARGET' first"; exit 1; }
 chmod +x "$HOOK"
 
 cleanup() { pkill -9 -f "serve --mcp --path $OUT/" 2>/dev/null; }
@@ -53,7 +53,7 @@ jq -n --arg cmd "bash $HOOK" \
 prewarm() { # target — spawn a persistent daemon and wait for its socket
   pkill -9 -f "serve --mcp --path $1" 2>/dev/null
   CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS=1800000 node "$BIN" serve --mcp --path "$1" </dev/null >/dev/null 2>&1 &
-  node -e 'const fs=require("fs");let n=0;const t=setInterval(()=>{if(fs.existsSync(process.argv[1]+"/.codegraph/daemon.sock")){clearInterval(t);process.exit(0)}if(n++>150){clearInterval(t);process.exit(1)}},100)' "$1" \
+  node -e 'const fs=require("fs");let n=0;const t=setInterval(()=>{if(fs.existsSync(process.argv[1]+"/.codegraph-wx/daemon.sock")){clearInterval(t);process.exit(0)}if(n++>150){clearInterval(t);process.exit(1)}},100)' "$1" \
     && echo "  daemon warm: $1" || echo "  WARN: daemon never bound for $1"
 }
 
@@ -61,7 +61,7 @@ run_one() { # arm-label, run-index, use-hook(0|1)
   local label="$1" idx="$2" hook="$3"
   local tgt="$OUT/t-$label-$idx" c="$OUT/mcp-$label.json"
   rm -rf "$tgt"
-  rsync -a --exclude node_modules --exclude .git --exclude dist --exclude .codegraph "$TARGET/" "$tgt/"
+  rsync -a --exclude node_modules --exclude .git --exclude dist --exclude .codegraph --exclude .codegraph-wx "$TARGET/" "$tgt/"
   node "$BIN" init "$tgt" >/dev/null 2>&1
   printf '{"mcpServers":{"codegraph":{"command":"env","args":["CODEGRAPH_WASM_RELAUNCHED=1","node","%s","serve","--mcp","--path","%s"]}}}' "$BIN" "$tgt" > "$c"
   prewarm "$tgt"

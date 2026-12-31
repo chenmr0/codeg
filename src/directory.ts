@@ -1,26 +1,26 @@
 /**
  * Directory Management
  *
- * Manages the .codegraph/ directory structure for CodeGraph data.
+ * Manages the index directory structure for CodeGraph data.
  */
 
 import * as fs from 'fs';
 import * as path from 'path';
 import { acquireCurrentGenerationLease } from './sync/generation-store';
 import { PortableCoordinator } from './sync/portable/protocol';
-function hasPortableRuntime(directory: string): boolean { return fs.existsSync(path.join(directory, '.runtime', 'portable', 'gate.sqlite')); }
+import { checkedIndexPath, codeGraphDirName, getCodeGraphDir, validDirName } from './index-path';
+export { codeGraphDirName, getCodeGraphDir, isCodeGraphDataDir } from './index-path';
 
-/** New indexes use wx; existing indexes remain readable during the transition. */
-const DEFAULT_CODEGRAPH_DIR = '.codegraph-wx';
-const LEGACY_CODEGRAPH_DIR = '.codegraph';
+/** Public snapshot for SDK consumers. Internal code resolves overrides at use time. */
+export const CODEGRAPH_DIR = codeGraphDirName();
 
 /** Optional project-root folder that may hold fallback CodeGraph config files. */
 export const CAC_CONFIG_DIR = '.cac';
 
-let warnedBadDirName = false;
+function hasPortableRuntime(directory: string): boolean {
+  return fs.existsSync(path.join(directory, '.runtime', 'portable', 'gate.sqlite'));
+}
 
-// A dangling/symlink CURRENT still selects this directory and must fail closed
-// during resolution, rather than silently exposing a different legacy index.
 function hasCurrentManifest(directory: string): boolean {
   try { fs.lstatSync(path.join(directory, 'CURRENT')); return true; }
   catch (error) {
@@ -30,99 +30,8 @@ function hasCurrentManifest(directory: string): boolean {
 }
 
 /**
- * Resolve the per-project data directory name, honoring the `CODEGRAPH_DIR`
- * environment override (default `.codegraph-wx`). The override is a single path
- * segment that lives in the project root.
- *
- * Why this exists: two environments that share one working tree must NOT share
- * one `.codegraph/` — most concretely Windows-native and WSL (issue #636). The
- * daemon lockfile (`.codegraph/daemon.pid`) records a platform-specific pid and
- * socket path (a Windows named pipe vs a WSL Unix socket), and SQLite file
- * locking across the WSL2 ↔ Windows filesystem boundary is unreliable, so two
- * daemons sharing one index risks corruption. Setting `CODEGRAPH_DIR=.codegraph-win`
- * on one side gives each environment its own index in the same tree.
- *
- * Read live (not captured at load) so it is both process-accurate and testable.
- * An override that isn't a plain directory name — empty, containing a path
- * separator, `.`, `..`/traversal, or absolute — is ignored (we keep the
- * default) rather than risk writing the index outside the project or into the
- * project root itself; we warn once to stderr so the misconfiguration is seen.
- */
-function configuredDirName(): string | undefined {
-  const raw = process.env.CODEGRAPH_DIR?.trim();
-  if (!raw) return undefined;
-  if (!validDirName(raw)) {
-    if (!warnedBadDirName) {
-      warnedBadDirName = true;
-      // stderr only — stdout is the MCP protocol channel.
-      console.warn(
-        `[codegraph] Ignoring invalid CODEGRAPH_DIR="${raw}" — it must be a plain ` +
-          `directory name (no path separators, no "..", not absolute). Using "${DEFAULT_CODEGRAPH_DIR}".`
-      );
-    }
-    return undefined;
-  }
-  return raw;
-}
-
-function validDirName(name: string): boolean {
-  return !!name && name !== '.' && !name.includes('..') &&
-    !name.includes('/') && !name.includes('\\') && !path.isAbsolute(name);
-}
-
-/** Preferred directory for new indexes; explicit CODEGRAPH_DIR stays authoritative. */
-export function codeGraphDirName(): string {
-  return configuredDirName() ?? DEFAULT_CODEGRAPH_DIR;
-}
-
-/** Set CODEGRAPH_LEGACY_COMPAT=0 (or false) to stop automatic old-path discovery. */
-export function legacyCompatibilityEnabled(): boolean {
-  const value = process.env.CODEGRAPH_LEGACY_COMPAT?.trim().toLowerCase();
-  return value !== '0' && value !== 'false';
-}
-
-/**
- * CodeGraph directory name — a load-time snapshot of {@link codeGraphDirName}.
- * A running process's environment is fixed, so this equals the live value;
- * it's kept as a stable string export for backward compatibility. Internal code
- * resolves the name through {@link codeGraphDirName} / {@link getCodeGraphDir}
- * so the `CODEGRAPH_DIR` override always applies.
- */
-export const CODEGRAPH_DIR = codeGraphDirName();
-
-/**
- * Is `name` (a single path segment) a CodeGraph data directory? Matches the
- * default `.codegraph`, the active `CODEGRAPH_DIR` override, and any
- * `.codegraph-*` sibling. File-watching and the indexer skip ALL of these, so
- * when two environments share one working tree (Windows + WSL, issue #636)
- * neither indexes or watches the other's index directory.
- */
-export function isCodeGraphDataDir(name: string): boolean {
-  return (
-    name === LEGACY_CODEGRAPH_DIR ||
-    name === codeGraphDirName() ||
-    name.startsWith(LEGACY_CODEGRAPH_DIR + '-')
-  );
-}
-
-/**
- * Resolve the active data directory. Prefer the new database, then optionally
- * use an existing legacy database in place. An empty new directory does not
- * hide the old index; an existing but corrupt new database never falls back.
- * Explicit CODEGRAPH_DIR selects exactly that directory, without fallback.
- */
-export function getCodeGraphDir(projectRoot: string): string {
-  const configured = configuredDirName();
-  const preferred = path.join(projectRoot, configured ?? DEFAULT_CODEGRAPH_DIR);
-  if (configured || !legacyCompatibilityEnabled() ||
-      (hasPortableRuntime(preferred) || fs.existsSync(path.join(preferred, 'codegraph.db')) || hasCurrentManifest(preferred))) return preferred;
-  const legacy = path.join(projectRoot, LEGACY_CODEGRAPH_DIR);
-  return (hasPortableRuntime(legacy) || fs.existsSync(path.join(legacy, 'codegraph.db')) || hasCurrentManifest(legacy)) ? legacy : preferred;
-}
-
-/**
  * Check if a project has been initialized with CodeGraph
- * Requires both .codegraph/ directory AND codegraph.db to exist
+ * Requires both index directory AND codegraph.db to exist
  */
 export function isInitialized(projectRoot: string): boolean {
   const codegraphDir = getCodeGraphDir(projectRoot);
@@ -151,13 +60,13 @@ export function hasIndexForOpen(projectRoot: string): boolean {
 }
 
 /**
- * Find the nearest parent directory containing .codegraph/
+ * Find the nearest parent directory containing an index
  *
  * Walks up from the given path to find a CodeGraph-initialized project,
  * similar to how git finds .git/ directories.
  *
  * @param startPath - Directory to start searching from
- * @returns The project root containing .codegraph/, or null if not found
+ * @returns The project root containing an index, or null if not found
  */
 export function findNearestCodeGraphRoot(startPath: string, options: { respectGitBoundary?: boolean } = {}): string | null {
   let current = path.resolve(startPath);
@@ -191,8 +100,8 @@ export function findNearestCodeGraphRoot(startPath: string, options: { respectGi
 }
 
 /**
- * Create the .codegraph directory structure
- * Note: Only throws if codegraph.db already exists, not just if .codegraph/ exists.
+ * Create the index directory structure
+ * Note: Only throws if codegraph.db already exists, not just if index exists.
  */
 export function createDirectory(projectRoot: string): void {
   const codegraphDir = getCodeGraphDir(projectRoot);
@@ -212,22 +121,22 @@ export function createDirectory(projectRoot: string): void {
 }
 
 /**
- * Remove the .codegraph directory
+ * Remove the index directory
  */
 export function removeDirectory(projectRoot: string, directoryName?: string): void {
   // A live CodeGraph instance pins the directory it actually opened, so a
-  // newly created preferred index cannot redirect deletion of an old one.
+  // later configuration change cannot redirect deletion to another index.
   if (directoryName !== undefined && !validDirName(directoryName)) {
     throw new Error(`Invalid subdirectory name: ${directoryName}`);
   }
   const codegraphDir = directoryName === undefined
-    ? getCodeGraphDir(projectRoot) : path.join(projectRoot, directoryName);
+    ? getCodeGraphDir(projectRoot) : checkedIndexPath(path.join(projectRoot, directoryName));
 
   if (!fs.existsSync(codegraphDir)) {
     return;
   }
 
-  // Verify .codegraph is a real directory, not a symlink pointing elsewhere
+  // Verify the index is a real directory, not a symlink pointing elsewhere
   const lstat = fs.lstatSync(codegraphDir);
   if (lstat.isSymbolicLink()) {
     // Only remove the symlink itself, never follow it for recursive delete
@@ -261,7 +170,7 @@ export function removeDirectory(projectRoot: string, directoryName?: string): vo
 }
 
 /**
- * Get all files in the .codegraph directory
+ * Get all files in the index directory
  */
 export function listDirectoryContents(projectRoot: string): string[] {
   const codegraphDir = getCodeGraphDir(projectRoot);
@@ -278,7 +187,7 @@ export function listDirectoryContents(projectRoot: string): string[] {
     for (const entry of entries) {
       const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
 
-      // Skip symlinks to prevent following links outside .codegraph
+      // Skip symlinks to prevent following links outside the index
       if (entry.isSymbolicLink()) {
         continue;
       }
@@ -296,7 +205,7 @@ export function listDirectoryContents(projectRoot: string): string[] {
 }
 
 /**
- * Get the total size of the .codegraph directory in bytes
+ * Get the total size of the index directory in bytes
  */
 export function getDirectorySize(projectRoot: string): number {
   const codegraphDir = getCodeGraphDir(projectRoot);
@@ -311,7 +220,7 @@ export function getDirectorySize(projectRoot: string): number {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
 
     for (const entry of entries) {
-      // Skip symlinks to prevent following links outside .codegraph
+      // Skip symlinks to prevent following links outside the index
       if (entry.isSymbolicLink()) {
         continue;
       }
@@ -332,7 +241,7 @@ export function getDirectorySize(projectRoot: string): number {
 }
 
 /**
- * Ensure a subdirectory exists within .codegraph
+ * Ensure a subdirectory exists within the index
  */
 export function ensureSubdirectory(projectRoot: string, subdirName: string): string {
   if (subdirName.includes('..') || subdirName.includes(path.sep) || subdirName.includes('/')) {
@@ -349,7 +258,7 @@ export function ensureSubdirectory(projectRoot: string, subdirName: string): str
 }
 
 /**
- * Check if the .codegraph directory has valid structure
+ * Check if the index directory has valid structure
  */
 export function validateDirectory(projectRoot: string): {
   valid: boolean;
@@ -364,12 +273,12 @@ export function validateDirectory(projectRoot: string): {
   }
 
   if (!fs.statSync(codegraphDir).isDirectory()) {
-    errors.push('.codegraph exists but is not a directory');
+    errors.push(codegraphDir + ' exists but is not a directory');
     return { valid: false, errors };
   }
 
   // Published state is strict: malformed CURRENT/READY or a genuinely missing
-  // target is corruption, not an uninitialized project or a legacy fallback.
+  // target is corruption, not an uninitialized project or a fallback.
   // Pin before validating so normal concurrent GC cannot cause ENOENT.
   if (!hasPortableRuntime(codegraphDir) && hasCurrentManifest(codegraphDir)) {
     const lease = acquireCurrentGenerationLease(codegraphDir);

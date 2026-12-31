@@ -23,7 +23,7 @@ Use the CodeGraph tools listed by the current MCP session for indexed source. Th
 - Batch 1–8 exact symbols, container members, file outlines, or text anchors with `node(targets=[...])`. Reuse source already returned by a tool.
 - Check staleness notices before relying on recently edited source. Read the affected range directly if its index entry is stale.
 
-### If `.codegraph/` doesn't exist
+### If `.codegraph-wx/` doesn't exist
 
 The MCP server returns "not initialized." Ask the user: *"I notice this project doesn't have CodeGraph initialized. Want me to run `codegraph init -i` to build the index?"*
 <!-- CODEGRAPH_END -->

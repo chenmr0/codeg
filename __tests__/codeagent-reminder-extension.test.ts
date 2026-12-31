@@ -42,12 +42,13 @@ describe('CodeAgent CodeGraph native-tool reminder extension', () => {
   });
 
   it.each([
-    ['.codegraph-wx', '0', true],
-    ['.codegraph', '0', false],
-    ['.codegraph', '1', true],
-  ])('respects compatibility for %s with CODEGRAPH_LEGACY_COMPAT=%s', async (directory, compat, expected) => {
-    vi.stubEnv('CODEGRAPH_DIR', '');
-    vi.stubEnv('CODEGRAPH_LEGACY_COMPAT', compat as string);
+    ['.codegraph-wx', '', true],
+    ['.codegraph', '', false],
+    ['.codegraph', '.codegraph', false],
+    ['.codegraph', '.CodeGraph.', false],
+    ['.custom-index', '.custom-index', true],
+  ])('checks %s with CODEGRAPH_DIR=%s', async (directory, configured, expected) => {
+    vi.stubEnv('CODEGRAPH_DIR', configured as string);
     fs.mkdirSync(path.join(dir, directory as string));
     await afterHook({ tool: 'read', sessionID: 's1', args: { file_path: 'main.cpp' } }, toolOutput('source'));
     const messages = [userMsg('hello')];
@@ -74,7 +75,7 @@ describe('CodeAgent CodeGraph native-tool reminder extension', () => {
   });
 
   it('appends a real reminder to the last user message after indexed source read without changing tool output', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
     const first = toolOutput('int main() {}');
     await afterHook({ tool: 'read', sessionID: 's1', args: { file_path: 'main.cpp' } }, first);
     expect(first.output).toBe('int main() {}');
@@ -100,7 +101,7 @@ describe('CodeAgent CodeGraph native-tool reminder extension', () => {
   });
 
   it('appends a text block when the last user message content is an array', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
     await afterHook({ tool: 'read', sessionID: 's1', args: { file_path: 'main.cpp' } }, toolOutput('source'));
 
     const messages = [userMsg([{ type: 'text', text: 'x' }])];
@@ -112,7 +113,7 @@ describe('CodeAgent CodeGraph native-tool reminder extension', () => {
   });
 
   it('injects copy-on-write without mutating the original message object', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
     await afterHook({ tool: 'read', sessionID: 's1', args: { file_path: 'main.cpp' } }, toolOutput('source'));
 
     const original = userMsg('hello');
@@ -125,7 +126,7 @@ describe('CodeAgent CodeGraph native-tool reminder extension', () => {
   });
 
   it('does not arm the reminder for docs', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
 
     await afterHook({ tool: 'read', sessionID: 's1', args: { file_path: 'README.md' } }, toolOutput('# Guide'));
     const messages = [userMsg('hello')];
@@ -134,7 +135,7 @@ describe('CodeAgent CodeGraph native-tool reminder extension', () => {
   });
 
   it('recognizes source paths in grep output and clears or re-arms around CodeGraph use', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
     const grep = toolOutput('src/channel.cpp:42: get_dfc()');
     await afterHook({ tool: 'grep', sessionID: 's1', args: { path: 'src', pattern: 'get_dfc' } }, grep);
     const armed = [userMsg('hello')];
@@ -155,7 +156,7 @@ describe('CodeAgent CodeGraph native-tool reminder extension', () => {
   });
 
   it('recognizes Bash source discovery without intercepting build commands', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
 
     const listing = toolOutput('src/channel.cpp\nsrc/channel.h');
     await afterHook({ tool: 'bash', sessionID: 's1', args: { command: 'Get-ChildItem src' } }, listing);
@@ -178,7 +179,7 @@ describe('CodeAgent CodeGraph native-tool reminder extension', () => {
   });
 
   it('recognizes PowerShell source discovery', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
     await afterHook({ tool: 'powershell', sessionID: 's1', args: { command: 'Get-ChildItem src' } }, toolOutput('src/channel.cpp'));
     const armed = [userMsg('hello')];
     await messagesHook({}, { messages: armed });
@@ -186,7 +187,7 @@ describe('CodeAgent CodeGraph native-tool reminder extension', () => {
   });
 
   it('arms on source glob patterns but not on docs patterns', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
 
     await afterHook({ tool: 'glob', sessionID: 's1', args: { pattern: 'src/**/*.cpp' } }, toolOutput('src/channel.cpp'));
     const armed = [userMsg('hello')];
@@ -201,7 +202,7 @@ describe('CodeAgent CodeGraph native-tool reminder extension', () => {
   });
 
   it('does not redirect a read of a file edited in the same session', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
     await afterHook({ tool: 'edit', sessionID: 's1', args: { file_path: 'main.cpp' } }, toolOutput('done'));
     await afterHook({ tool: 'read', sessionID: 's1', args: { file_path: 'main.cpp' } }, toolOutput('new source'));
     const messages = [userMsg('hello')];
@@ -210,7 +211,7 @@ describe('CodeAgent CodeGraph native-tool reminder extension', () => {
   });
 
   it('clears pending reminders when implementation starts or the session ends', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
     const read = () => afterHook(
       { tool: 'read', sessionID: 's1', args: { file_path: 'main.cpp' } },
       toolOutput('source'),
@@ -243,7 +244,7 @@ describe('CodeAgent CodeGraph native-tool reminder extension', () => {
   });
 
   it('leaves messages untouched when there is no user message to append to', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
     await afterHook({ tool: 'read', sessionID: 's1', args: { file_path: 'main.cpp' } }, toolOutput('source'));
 
     const empty: unknown[] = [];
@@ -260,7 +261,7 @@ describe('CodeAgent CodeGraph native-tool reminder extension', () => {
   });
 
   it('arms the main session when a subagent falls back to native search', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
     // Subagent tool calls carry the subagent's agentId as sessionID; the
     // main session (s1, from client.getSessionId) must also be armed so the
     // orchestrator's next request sees the reminder.

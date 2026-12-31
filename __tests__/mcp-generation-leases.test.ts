@@ -320,24 +320,27 @@ describe('MCP published generation with real SQLite facades', () => {
     expect(result.isError).toBeFalsy(); expect(opened).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps a legacy data root pinned when a preferred index appears later', async () => {
-    const original = await fixture('legacy_owner_symbol');
+  it('keeps a custom data root pinned when a preferred index appears later', async () => {
+    // Create the custom index in place. Renaming an open SQLite store races
+    // background collection on Windows and is unnecessary for this test.
+    vi.stubEnv('CODEGRAPH_DIR', '.custom-index');
+    let original: Awaited<ReturnType<typeof fixture>>;
+    try { original = await fixture('custom_owner_symbol'); }
+    finally { vi.unstubAllEnvs(); }
+    const custom = original.graph;
+    expect(custom.getDataDirectory()).toBe(path.join(original.root, '.custom-index'));
     const replacement = await fixture('preferred_other_symbol');
-    original.graph.close(); graphs.splice(graphs.indexOf(original.graph), 1);
-    fs.renameSync(path.join(original.root, '.codegraph-wx'), path.join(original.root, '.codegraph'));
-    const legacy = RealCodeGraph.openSync(original.root); graphs.push(legacy);
-    expect(legacy.getDataDirectory()).toBe(path.join(original.root, '.codegraph'));
     const replacementFile = replacement.graph.getDatabaseFilePath();
     replacement.graph.close(); graphs.splice(graphs.indexOf(replacement.graph), 1);
     fs.mkdirSync(path.join(original.root, '.codegraph-wx'));
     fs.copyFileSync(replacementFile, path.join(original.root, '.codegraph-wx', 'codegraph.db'));
     expect(getCodeGraphDir(original.root)).toBe(path.join(original.root, '.codegraph-wx'));
-    const handler = new ToolHandler(legacy); handlers.push(handler);
+    const handler = new ToolHandler(custom); handlers.push(handler);
     const originalFiles = (handler as any).handleFiles.bind(handler);
     vi.spyOn(handler as any, 'handleFiles').mockImplementationOnce(async args => {
       const reader = (handler as any).getCodeGraph() as RealCodeGraph;
-      expect(reader.getDataDirectory()).toBe(path.join(original.root, '.codegraph'));
-      expect(reader.searchNodes('legacy_owner_symbol').length).toBeGreaterThan(0);
+      expect(reader.getDataDirectory()).toBe(path.join(original.root, '.custom-index'));
+      expect(reader.searchNodes('custom_owner_symbol').length).toBeGreaterThan(0);
       expect(reader.searchNodes('preferred_other_symbol')).toHaveLength(0);
       return originalFiles(args);
     });

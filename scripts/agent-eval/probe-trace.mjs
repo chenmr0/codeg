@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Probe codegraph_trace against an index using the built dist.
-// Usage: node probe-trace.mjs <repo-with-.codegraph> <from> <to>
+// Usage: node probe-trace.mjs <repo-with-.codegraph-wx> <from> <to>
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 

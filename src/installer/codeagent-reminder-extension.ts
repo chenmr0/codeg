@@ -60,9 +60,8 @@ function findIndexRoot(start) {
   const explicit = configured && configured !== "." && !configured.includes("..") &&
     !configured.includes("/") && !configured.includes(String.fromCharCode(92)) && !isAbsolute(configured)
   const preferred = explicit ? configured : ".codegraph-wx"
-  if (existsSync(join(root, preferred))) return root
-  const compat = (process.env.CODEGRAPH_LEGACY_COMPAT || "").trim().toLowerCase()
-  return !explicit && compat !== "0" && compat !== "false" && existsSync(join(root, ".codegraph")) ? root : null
+  if (/^\\.codegraph[. ]*$/i.test(preferred)) return null
+  return existsSync(join(root, preferred)) ? root : null
 }
 
 function absolutePath(value, directory) {

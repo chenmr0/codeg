@@ -3,7 +3,7 @@
 /**
  * Compare Phase 2 reference-resolution optimizations against their rollback
  * switches. Targets must be disposable snapshots: each run removes only the
- * target's `.codegraph` directory and fingerprints the complete result.
+ * target's `.codegraph-wx` directory and fingerprints the complete result.
  */
 
 import { spawn } from 'node:child_process';
@@ -64,7 +64,7 @@ const phase2Flags = [
 
 function environmentFor(mode) {
   const env = {
-    ...process.env,
+    ...process.env, CODEGRAPH_DIR: '.codegraph-wx',
     CI: '1',
     FORCE_COLOR: '0',
     NO_COLOR: '1',
@@ -80,7 +80,7 @@ function environmentFor(mode) {
 }
 
 function cleanIndex(projectDir) {
-  rmSync(path.join(projectDir, '.codegraph'), {
+  rmSync(path.join(projectDir, '.codegraph-wx'), {
     recursive: true,
     force: true,
     maxRetries: 10,
@@ -125,7 +125,7 @@ function scalar(db, sql) {
 }
 
 function fingerprint(projectDir) {
-  const dbPath = path.join(projectDir, '.codegraph', 'codegraph.db');
+  const dbPath = path.join(projectDir, '.codegraph-wx', 'codegraph.db');
   const db = new DatabaseSync(dbPath, { readOnly: true });
   const hash = createHash('sha256');
   const tables = [

@@ -64,7 +64,7 @@ in/out are confounded by subagent delegation and prompt caching. State whether
 codegraph reduced effort and whether both arms reached a correct answer.
 
 ## Notes
-- The index is rebuilt every run (`audit.sh` wipes `.codegraph`) — different
+- The index is rebuilt every run (`audit.sh` wipes `.codegraph-wx`) — different
   versions extract differently, so an index must be served by the same binary
   that built it.
 - `audit.sh` temporarily mutates the global `codegraph` install for the test,

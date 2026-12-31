@@ -4,7 +4,7 @@
  * Compare Phase 1 fresh-index optimizations against their rollback switches.
  *
  * The caller supplies disposable project snapshots. Each run deletes only the
- * snapshot's .codegraph directory, invokes the same built CLI, and fingerprints
+ * snapshot's .codegraph-wx directory, invokes the same built CLI, and fingerprints
  * the complete persisted graph after indexing.
  */
 
@@ -68,7 +68,7 @@ const rollbackValues = {
 };
 
 function cleanIndex(projectDir) {
-  const indexDir = path.join(projectDir, '.codegraph');
+  const indexDir = path.join(projectDir, '.codegraph-wx');
   rmSync(indexDir, {
     recursive: true,
     force: true,
@@ -78,7 +78,7 @@ function cleanIndex(projectDir) {
 }
 
 function environmentFor(mode) {
-  const env = { ...process.env, CI: '1', FORCE_COLOR: '0', NO_COLOR: '1' };
+  const env = { ...process.env, CODEGRAPH_DIR: '.codegraph-wx', CI: '1', FORCE_COLOR: '0', NO_COLOR: '1' };
   for (const name of phase1Flags) delete env[name];
   if (mode === 'rollback') Object.assign(env, rollbackValues);
   return env;
@@ -122,7 +122,7 @@ function scalar(db, sql) {
 }
 
 function fingerprint(projectDir) {
-  const dbPath = path.join(projectDir, '.codegraph', 'codegraph.db');
+  const dbPath = path.join(projectDir, '.codegraph-wx', 'codegraph.db');
   const db = new DatabaseSync(dbPath, { readOnly: true });
   const hash = createHash('sha256');
   const tables = [

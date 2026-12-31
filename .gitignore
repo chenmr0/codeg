@@ -46,6 +46,7 @@ npm-debug.log*
 
 # CodeGraph data directories (in test projects)
 .codegraph/
+.codegraph-wx/
 
 test_frameworks
 

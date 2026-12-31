@@ -10,6 +10,8 @@
  * and all query features needed by CodeGraph.
  */
 
+import { checkedIndexPath } from '../index-path';
+
 export interface SqliteStatement {
   run(...params: any[]): { changes: number; lastInsertRowid: number | bigint };
   get(...params: any[]): any;
@@ -445,6 +447,7 @@ export function createDatabase(
   dbPath: string,
   options?: { readOnly?: boolean; nativeOnly?: boolean }
 ): { db: SqliteDatabase; backend: SqliteBackend } {
+  if (dbPath !== ':memory:') checkedIndexPath(dbPath);
   // Try node:sqlite first (full performance, WAL, native).
   // CODEGRAPH_FORCE_WASM=1 skips node:sqlite to test the WASM fallback.
   if (!process.env.CODEGRAPH_FORCE_WASM) {

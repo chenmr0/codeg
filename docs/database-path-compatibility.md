@@ -1,54 +1,22 @@
-# 数据库路径过渡兼容
+# WX 数据库目录
 
-新项目的 `codegraph init` 默认创建 `<项目根>/.codegraph-wx/codegraph.db`。
-CLI 命令、MCP 服务配置项、MCP 工具名和调用参数保持不变。
+WX 默认使用项目根目录下的 `.codegraph-wx/`。CLI、MCP、SDK、文件监听和后台服务使用同一套目录选择规则。社区版的 `.codegraph/` 仍会被源码扫描和文件监听忽略。
 
-## 路径选择
-
-未显式设置 `CODEGRAPH_DIR` 时，CLI、MCP 和跨项目查询使用相同规则：
-
-| 项目状态 | 使用的数据库 |
+| 项目状态 | WX 的行为 |
 | --- | --- |
-| 新旧数据库都不存在 | 尚未初始化；`init` 在 `.codegraph-wx/` 创建新库 |
-| 只有 `.codegraph-wx/codegraph.db` | 新库 |
-| 只有 `.codegraph/codegraph.db` | 默认原地使用旧库，不复制、不移动 |
-| 新旧数据库同时存在 | 优先使用新库 |
-| 新目录存在，但里面没有数据库；旧库存在 | 默认使用旧库 |
-| 新库存在但打不开或已损坏 | 报告新库错误，不自动切换到旧库 |
+| 只有 `.codegraph/`，或另有一个空的 `.codegraph-wx/` | 当前项目没有 WX 索引。运行 `codegraph init` 在新目录建库 |
+| 两个目录都有索引 | 使用 `.codegraph-wx/` |
+| WX 索引损坏 | 报告 WX 索引错误，保留社区版索引 |
+| 设置 `CODEGRAPH_DIR=.codegraph` | 拒绝运行，提示取消或修改配置 |
+| 设置其他有效的 `CODEGRAPH_DIR` | 只使用指定目录，如 `.codegraph-wsl` |
 
-兼容开启时，只有旧库的项目仍属于“已初始化”：再次运行 `init` 不会额外建立一份新索引。
-原有的 `query`、`sync`、文件监听和 MCP 查询继续操作旧库。锁文件和后台状态跟随实际使用的数据库目录；新旧目录使用不同通信端点，防止复用另一份索引的后台服务。
+`CODEGRAPH_DIR` 只能指定项目根目录下的单个目录名。大小写变体和末尾加点或空格的 `.codegraph` 也会被拒绝。旧变量 `CODEGRAPH_LEGACY_COMPAT` 已失效。
 
-## 关闭旧路径自动兼容
+## 从旧项目切换
 
-环境变量 **`CODEGRAPH_LEGACY_COMPAT`** 默认开启。设置为 `0` 或 `false` 时关闭旧路径自动发现：
+1. 停止旧版 WX 后台服务。在终端和 MCP 配置中取消 `CODEGRAPH_DIR=.codegraph`。如果使用其他自定义目录，请确保 CLI 和 MCP 的设置一致。
+2. 在项目根目录运行 `codegraph status --json`，检查 `indexPath`。如果没有 WX 索引，运行 `codegraph init`。将新索引目录添加到项目的 `.gitignore`。
+3. 如需沿用旧目录中的 `glossaries/` 或 `.codegraphrc.json`，请先检查内容，再手动复制所需文件。项目的 `.cac/.codegraphrc.json` 仍作为备用配置。
+4. 如已安装 CodeAgent 或 OpenCode 的提醒插件，重新运行 `codegraph install` 更新插件，然后重启客户端。
 
-```powershell
-$env:CODEGRAPH_LEGACY_COMPAT = '0'
-codegraph init
-```
-
-```bash
-CODEGRAPH_LEGACY_COMPAT=0 codegraph init
-```
-
-关闭兼容后，如果项目只有旧库，查询会按“未初始化”处理；`init` 会在新目录建立索引，旧库保留。
-恢复默认可删除该环境变量，也可设置为 `1`。已有新库时，恢复兼容仍优先使用新库。
-
-MCP 用户应在原来的 `codegraph` 服务配置中合并以下环境设置，保留已有的 command、args 和其他 env 项：
-
-```json
-"env": {
-  "CODEGRAPH_LEGACY_COMPAT": "0"
-}
-```
-
-环境变量变更后重启 MCP 客户端和仍在运行的 CodeGraph 后台服务。提醒插件运行在客户端进程中；若需它也严格遵守关闭旧路径的设置，应将同一变量传给客户端进程。
-
-## 显式目录配置与迁移边界
-
-已有 `CODEGRAPH_DIR` 的语义保持不变：有效的显式目录始终优先，且不会自动回退到其他目录。
-`CODEGRAPH_LEGACY_COMPAT=0` 关闭的是**自动回退**；显式设置 `CODEGRAPH_DIR=.codegraph` 仍可直接选择旧目录。
-
-本功能不自动迁移索引。可关闭兼容后重新 `init`，再按自己的流程处理旧库。关闭兼容也不会自动删除旧目录。
-过渡期间仍在使用旧库的用户，仍可能与社区版共享旧数据库；切换到新库才能分开这两份索引。
+WX 不会自动迁移、覆盖或删除社区版索引。用户主目录中的安装包和模型缓存与项目索引分别管理。

@@ -268,8 +268,9 @@ describe('Query Builder', () => {
     cg = CodeGraph.initSync(tempDir);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     cg.close();
+    await cg.whenIdle();
     cleanupTempDir(tempDir);
   });
 
@@ -367,7 +368,7 @@ describe('CODEGRAPH_DIR override (#636)', () => {
   });
 
   it('two index dirs coexist in one tree and the override side skips the sibling', async () => {
-    // WSL side: default `.codegraph`, with a source file.
+    // WSL side: default `.codegraph-wx`, with a source file.
     delete process.env.CODEGRAPH_DIR;
     fs.writeFileSync(path.join(tempDir, 'app.ts'), 'export function onlyReal() {}\n');
     const wsl = await CodeGraph.init(tempDir, { index: true });

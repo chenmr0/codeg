@@ -18,7 +18,7 @@ HARNESS="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$OUT"
 
 [ -n "$CG_BIN" ] || { echo "no codegraph binary on PATH (set CG_BIN)"; exit 1; }
-[ -d "$REPO/.codegraph" ] || { echo "no .codegraph index at $REPO — index it first"; exit 1; }
+[ -d "$REPO/.codegraph-wx" ] || { echo "no .codegraph-wx index at $REPO — index it first"; exit 1; }
 case "$MODE" in headless|tmux|all) ;; *) echo "mode must be headless|tmux|all (got '$MODE')"; exit 1;; esac
 
 # MCP config files (path form avoids inline-JSON quoting through tmux).

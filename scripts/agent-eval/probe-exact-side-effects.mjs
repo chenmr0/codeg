@@ -35,7 +35,7 @@ console.log('\n--- B. 大小写变体 ---');
 both('B. "TO_STRing"        ', 'TO_STRing');
 
 console.log('\n--- C. 多级限定名 ---');
-const raw = new DatabaseSync(PROJECT + '/.codegraph/codegraph.db', { readOnly: true });
+const raw = new DatabaseSync(cg.getDatabaseFilePath(), { readOnly: true });
 const multi = raw.prepare(
   "SELECT qualified_name FROM nodes WHERE qualified_name LIKE '%::%::%' AND kind='method' AND length(qualified_name) < 50 LIMIT 1"
 ).all();
@@ -67,7 +67,7 @@ for (const [label, exact] of [['no-exact', false], ['exact  ', true]]) {
 }
 
 console.log('\n--- E. 同名节点数 top5 ---');
-const raw2 = new DatabaseSync(PROJECT + '/.codegraph/codegraph.db', { readOnly: true });
+const raw2 = new DatabaseSync(cg.getDatabaseFilePath(), { readOnly: true });
 for (const r of raw2.prepare('SELECT name, count(*) c FROM nodes GROUP BY name ORDER BY c DESC LIMIT 5').all()) {
   console.log(`   ${String(r.c).padStart(6)} × ${r.name}`);
 }

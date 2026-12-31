@@ -223,7 +223,7 @@ describe('adaptive sync real child lifecycle', () => {
     await assertRootReleased();
   }, 60_000);
 
-  it('[legacy] pins a legacy instance to its data root when a preferred index appears later', async () => {
+  it('[legacy] pins a generation instance to its custom data root when a preferred index appears later', async () => {
     const project = path.join(root, 'pinned-project'); fs.mkdirSync(project);
     const source = path.join(project, 'main.cpp');
     fs.writeFileSync(source, 'int pinned_original_symbol() { return 1; }\n');
@@ -231,7 +231,7 @@ describe('adaptive sync real child lifecycle', () => {
     let legacy: CodeGraphInstance;
     let preferred: CodeGraphInstance;
     try {
-      process.env.CODEGRAPH_DIR = '.codegraph';
+      process.env.CODEGRAPH_DIR = '.custom-index';
       legacy = await legacyFixture(project); readers.push(legacy);
       process.env.CODEGRAPH_DIR = '.codegraph-wx';
       preferred = await CodeGraph.init(project, { index: true }); readers.push(preferred);
@@ -239,7 +239,7 @@ describe('adaptive sync real child lifecycle', () => {
       if (previousDirectory === undefined) delete process.env.CODEGRAPH_DIR;
       else process.env.CODEGRAPH_DIR = previousDirectory;
     }
-    const legacyRoot = path.join(project, '.codegraph');
+    const legacyRoot = path.join(project, '.custom-index');
     const preferredRoot = path.join(project, '.codegraph-wx');
     expect(legacy!.getDataDirectory()).toBe(legacyRoot);
     expect(preferred!.getDataDirectory()).toBe(preferredRoot);

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Probe codegraph_context (with call-paths) against an index using the built dist.
-// Usage: node probe-context.mjs <repo-with-.codegraph> <task words...>
+// Usage: node probe-context.mjs <repo-with-.codegraph-wx> <task words...>
 import { pathToFileURL } from 'node:url';
 import { resolve } from 'node:path';
 

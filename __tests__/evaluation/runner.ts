@@ -15,7 +15,7 @@ if (!codebasePath) {
 
 const resolvedPath = path.resolve(codebasePath);
 if (!CodeGraph.isInitialized(resolvedPath)) {
-  console.error(`No .codegraph/codegraph.db found at ${resolvedPath}`);
+  console.error(`No CodeGraph WX index found at ${resolvedPath}`);
   process.exit(1);
 }
 

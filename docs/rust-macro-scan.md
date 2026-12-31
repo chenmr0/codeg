@@ -100,7 +100,7 @@ CODEGRAPH_SYNC_NAME_LOOKUP=0 codegraph sync -v
 也可在 Node 22.5+ 上运行只读阶段基准（不运行 sync，不读业务源码、不改数据库）：
 
 ```bash
-node scripts/benchmark-reference-name-lookup.mjs /usr1/518C10/HERT_BBU/.codegraph/codegraph.db 3
+node scripts/benchmark-reference-name-lookup.mjs /usr1/518C10/HERT_BBU/.codegraph-wx/codegraph.db 3
 ```
 
 该脚本只对比“文件/名称缓存准备 + 3 次精确名称检查”，每轮独立进程，答案哈希必须一致；并非完整引用解析或完整 sync 的测速。请保持数据库不被其他索引进程修改。

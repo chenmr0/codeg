@@ -11,21 +11,27 @@ const CodeGraph = require('../dist/index').default as typeof CodeGraphType;
 const StoreWriter = require('../dist/extraction/store-writer').StoreWriter as typeof StoreWriterType;
 let graph: CodeGraphType | undefined;
 let directory: string | undefined;
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks();
-  graph?.close(); graph = undefined;
+  graph?.close(); await graph?.whenIdle(); graph = undefined;
   if (directory) fs.rmSync(directory, { recursive: true, force: true });
   vi.unstubAllEnvs();
 });
 const callers = 2100;
-async function fixture(count = callers) {
+async function fixture(count = callers, needsSql = false) {
   directory = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-sync-store-worker-'));
   fs.writeFileSync(path.join(directory, 'provider.c'), 'int worker_target(void) { return 1; }\n');
   fs.writeFileSync(path.join(directory, 'caller.c'), Array.from({ length: count }, (_, i) =>
     `int caller_${i}(void) { return worker_target(); }`).join('\n'));
-  graph = CodeGraph.initSync(directory);
-  // Once the legacy fixture exists, use automatic discovery for all writes.
-  vi.stubEnv('CODEGRAPH_DIR', '');
+  // Exercise the worker on its owning raw connection, including the SQL
+  // trigger and transaction assertions below. Close the facade first.
+  const initial = CodeGraph.initSync(directory);
+  graph = initial;
+  if (needsSql) {
+    const file = initial.getDatabaseFilePath();
+    initial.close(); await initial.whenIdle();
+    graph = CodeGraph.openPortableRaw(directory, file, false);
+  }
   expect((await graph.indexAll()).success).toBe(true);
   return graph;
 }
@@ -36,10 +42,9 @@ function calls() {
   return target ? graph!.getIncomingEdges(target.id).filter(e => e.kind === 'calls').length : 0;
 }
 
-describe.each(['.codegraph', '.codegraph-wx'])('incremental store worker with %s', directoryName => {
+describe.each(['.custom-index', '.codegraph-wx'])('incremental store worker with %s', directoryName => {
   beforeEach(() => {
-    vi.stubEnv('CODEGRAPH_DIR', directoryName === '.codegraph' ? directoryName : '');
-    vi.stubEnv('CODEGRAPH_LEGACY_COMPAT', '1');
+    vi.stubEnv('CODEGRAPH_DIR', directoryName === '.custom-index' ? directoryName : '');
   });
 
   it('serves MCP searches on the owning graph while a replacement is in flight', async () => {
@@ -72,7 +77,7 @@ describe.each(['.codegraph', '.codegraph-wx'])('incremental store worker with %s
       expect(concurrentRequests).toBeGreaterThan(0);
       expect(calls()).toBe(callers);
       expect(fs.existsSync(path.join(directory!, directoryName, 'codegraph.lock'))).toBe(false);
-      const otherDirectory = directoryName === '.codegraph' ? '.codegraph-wx' : '.codegraph';
+      const otherDirectory = directoryName === '.custom-index' ? '.codegraph-wx' : '.custom-index';
       expect(fs.existsSync(path.join(directory!, otherDirectory, 'codegraph.db'))).toBe(false);
     } finally {
       await sync;
@@ -81,7 +86,7 @@ describe.each(['.codegraph', '.codegraph-wx'])('incremental store worker with %s
   }, 60_000);
 
   it('retains high-fan-in edge rows on a body edit through the real worker', async () => {
-    const cg = await fixture();
+    const cg = await fixture(callers, true);
     const before = raw().prepare("SELECT id,source,target FROM edges WHERE kind='calls' ORDER BY id").all();
     expect(before).toHaveLength(callers);
     const replace = vi.spyOn(StoreWriter.prototype, 'replace');
@@ -92,7 +97,7 @@ describe.each(['.codegraph', '.codegraph-wx'])('incremental store worker with %s
   }, 60_000);
 
   it('preserves moved targets and retains capped failures until callers are reindexed', async () => {
-    const cg = await fixture();
+    const cg = await fixture(callers, true);
     expect(calls()).toBe(callers);
     const replace = vi.spyOn(StoreWriter.prototype, 'replace');
     const previous = cg.getNodesByName('worker_target')[0]!;
@@ -134,7 +139,7 @@ describe.each(['.codegraph', '.codegraph-wx'])('incremental store worker with %s
   }, 60_000);
 
   it('rolls back a failed worker replacement and leaves the journal retryable', async () => {
-    const cg = await fixture();
+    const cg = await fixture(callers, true);
     const originalHash = cg.getFile('provider.c')!.contentHash;
     raw().exec("CREATE TRIGGER fail_worker_store BEFORE INSERT ON nodes WHEN NEW.name = 'worker_target' BEGIN SELECT RAISE(ABORT, 'injected store failure'); END");
     write('\nint worker_target(void) { return 2; }\n');

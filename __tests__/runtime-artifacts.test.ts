@@ -36,18 +36,20 @@ describe('user-managed Git exclusions', () => {
     expect(validateDirectory(project).valid).toBe(true);
     for (const dir of [project, data]) expect(fs.readFileSync(path.join(dir, '.gitignore'))).toEqual(bytes);
   });
-  it('does not repair a missing ignore file in a legacy data directory', () => {
-    vi.stubEnv('CODEGRAPH_DIR', ''); vi.stubEnv('CODEGRAPH_LEGACY_COMPAT', '1');
+  it('leaves a community index untouched during WX validation', () => {
+    vi.stubEnv('CODEGRAPH_DIR', '');
     const project = root(), data = path.join(project, '.codegraph');
     fs.mkdirSync(data); fs.writeFileSync(path.join(data, 'codegraph.db'), '');
-    expect(getCodeGraphDir(project)).toBe(data);
+    expect(getCodeGraphDir(project)).toBe(path.join(project, '.codegraph-wx'));
+    expect(validateDirectory(project).valid).toBe(false);
+    createDirectory(project);
     expect(validateDirectory(project)).toEqual({ valid: true, errors: [] });
     expect(fs.existsSync(path.join(data, '.gitignore'))).toBe(false);
   });
 });
 
 describe('runtime-only adaptive diagnostics', () => {
-  it.each(['.codegraph-wx', '.codegraph', '.custom-index'])('writes and rotates inside runtime, retaining old logs (%s)', name => {
+  it.each(['.codegraph-wx', '.custom-index'])('writes and rotates inside runtime, retaining old logs (%s)', name => {
     const data = path.join(root(), name); fs.mkdirSync(data);
     for (const suffix of ['', '.1']) fs.writeFileSync(path.join(data, 'adaptive-sync.log' + suffix), 'old' + suffix);
     appendAdaptiveLog(data, 'decision');

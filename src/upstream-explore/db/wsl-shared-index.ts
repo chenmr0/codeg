@@ -2,16 +2,11 @@
  * Windows + WSL sharing one index on a Windows drive (issue #995).
  *
  * A repo under `/mnt/<drive>/` can be used from both sides: Windows-native
- * CodeGraph and WSL CodeGraph then open the same `.codegraph/codegraph.db`
+ * CodeGraph and WSL CodeGraph then open the same `.codegraph-wx/codegraph.db`
  * across the 9p/DrvFs bridge, where SQLite's file locking and its `-shm`
  * shared memory don't hold between the two OSes. WSL's connection fails with a
  * bare "disk I/O error" (SQLITE_IOERR). A private WSL index on the same drive
- * works fine, so a fresh WSL project there already gets its own
- * `.codegraph-wsl` (`codeGraphDirNameFor`). An index already in `.codegraph` —
- * built by Windows first, or by WSL before that default — is kept as it is,
- * and when it fails this way the SQLite adapter rewrites the error into the
- * `CODEGRAPH_DIR=.codegraph-wsl` instruction instead of letting it reach the
- * user as an unexplained I/O failure.
+ * works fine. Suggest an explicit CODEGRAPH_DIR for WSL in this case.
  */
 
 import * as path from 'path';
@@ -77,7 +72,7 @@ export interface WslSharedIndexProbe {
  * SQLite I/O error hit the default-named index of a project on a Windows drive
  * under WSL, else `null` (throw `err` unchanged).
  *
- * Only the default `.codegraph` counts: it is the directory Windows CodeGraph
+ * Only the default `.codegraph-wx` counts: it is the directory Windows CodeGraph
  * opens too. A WSL that already has its own directory (`.codegraph-wsl`, or
  * any `CODEGRAPH_DIR`) hit some other I/O failure, and pointing it at
  * `CODEGRAPH_DIR` would mislead.

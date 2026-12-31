@@ -20,7 +20,7 @@ BIN="$ENGINE/dist/bin/codegraph.js"
 OUT="${AGENT_EVAL_OUT:-/tmp/ab-sufficiency}"
 TGT="$OUT/target"
 command -v claude >/dev/null || { echo "claude CLI not on PATH"; exit 1; }
-[ -d "$REPO/.codegraph" ] || { echo "no .codegraph index at $REPO"; exit 1; }
+[ -d "$REPO/.codegraph-wx" ] || { echo "no .codegraph-wx index at $REPO"; exit 1; }
 cleanup(){ pkill -9 -f "serve --mcp --path $TGT" 2>/dev/null; }
 trap cleanup EXIT
 mkdir -p "$OUT"
@@ -29,7 +29,7 @@ mkdir -p "$OUT"
 # Throwaway copy + fresh index (the agent works here; a read-only question won't
 # edit, but isolate anyway). Excludes the source repo's index/build/vcs.
 rm -rf "$TGT"
-rsync -a --exclude node_modules --exclude .git --exclude dist --exclude .codegraph "$REPO/" "$TGT/"
+rsync -a --exclude node_modules --exclude .git --exclude dist --exclude .codegraph --exclude .codegraph-wx "$REPO/" "$TGT/"
 node "$BIN" init "$TGT" >/dev/null 2>&1 && echo "indexed copy ($(node "$BIN" status --json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).fileCount+" files")}catch{console.log("?")}})' 2>/dev/null || echo '?'))"
 
 echo "###### repo=$REPO  runs/arm=$RUNS"
@@ -40,7 +40,7 @@ printf '{"mcpServers":{"codegraph":{"command":"env","args":["CODEGRAPH_WASM_RELA
 prewarm(){
   pkill -9 -f "serve --mcp --path $TGT" 2>/dev/null
   CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS=1800000 node "$BIN" serve --mcp --path "$TGT" </dev/null >/dev/null 2>&1 &
-  node -e 'const fs=require("fs");let n=0;const t=setInterval(()=>{if(fs.existsSync(process.argv[1]+"/.codegraph/daemon.sock")){clearInterval(t);process.exit(0)}if(n++>150){clearInterval(t);process.exit(1)}},100)' "$TGT" >/dev/null 2>&1
+  node -e 'const fs=require("fs");let n=0;const t=setInterval(()=>{if(fs.existsSync(process.argv[1]+"/.codegraph-wx/daemon.sock")){clearInterval(t);process.exit(0)}if(n++>150){clearInterval(t);process.exit(1)}},100)' "$TGT" >/dev/null 2>&1
 }
 
 analyze(){

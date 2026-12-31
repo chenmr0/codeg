@@ -1,130 +1,26 @@
 /**
  * Directory Management
  *
- * Manages the .codegraph/ directory structure for CodeGraph data.
+ * Manages the .codegraph-wx/ directory structure for CodeGraph data.
  */
 
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { isWslWindowsDrive } from './sync/watch-policy';
-
-/** The default per-project data directory name. */
-export const DEFAULT_CODEGRAPH_DIR = '.codegraph';
-
-/**
- * The data directory name WSL gives a fresh project on a Windows drive, so it
- * never shares one index with CodeGraph on Windows (issue #995). Indexing and
- * watching skip every `.codegraph-*` sibling on both sides (#636).
- */
+// Share project directory selection with the CLI, MCP and SDK.
+import { getCodeGraphDir, codeGraphDirName } from '../index-path';
+export { DEFAULT_CODEGRAPH_DIR, codeGraphDirName, getCodeGraphDir, isCodeGraphDataDir } from '../index-path';
+export const CODEGRAPH_DIR = codeGraphDirName();
 export const WSL_CODEGRAPH_DIR = '.codegraph-wsl';
 
-let warnedBadDirName = false;
-
-/**
- * Resolve the per-project data directory name, honoring the `CODEGRAPH_DIR`
- * environment override (default `.codegraph`). The override is a single path
- * segment that lives in the project root.
- *
- * Why this exists: two environments that share one working tree must NOT share
- * one `.codegraph/` — most concretely Windows-native and WSL (issue #636). The
- * daemon lockfile (`.codegraph/daemon.pid`) records a platform-specific pid and
- * socket path (a Windows named pipe vs a WSL Unix socket), and SQLite file
- * locking across the WSL2 ↔ Windows filesystem boundary is unreliable, so two
- * daemons sharing one index risks corruption. Setting `CODEGRAPH_DIR=.codegraph-win`
- * on one side gives each environment its own index in the same tree.
- *
- * Read live (not captured at load) so it is both process-accurate and testable.
- * An override that isn't a plain directory name — empty, containing a path
- * separator, `.`, `..`/traversal, or absolute — is ignored (we keep the
- * default) rather than risk writing the index outside the project or into the
- * project root itself; we warn once to stderr so the misconfiguration is seen.
- */
-export function codeGraphDirName(): string {
-  const raw = process.env.CODEGRAPH_DIR?.trim();
-  if (!raw) return DEFAULT_CODEGRAPH_DIR;
-  const invalid =
-    raw === '.' ||
-    raw.includes('..') ||
-    raw.includes('/') ||
-    raw.includes('\\') ||
-    path.isAbsolute(raw);
-  if (invalid) {
-    if (!warnedBadDirName) {
-      warnedBadDirName = true;
-      // stderr only — stdout is the MCP protocol channel.
-      console.warn(
-        `[codegraph] Ignoring invalid CODEGRAPH_DIR="${raw}" — it must be a plain ` +
-          `directory name (no path separators, no "..", not absolute). Using "${DEFAULT_CODEGRAPH_DIR}".`
-      );
-    }
-    return DEFAULT_CODEGRAPH_DIR;
-  }
-  return raw;
-}
-
-/**
- * CodeGraph directory name — a load-time snapshot of {@link codeGraphDirName}.
- * A running process's environment is fixed, so this equals the live value;
- * it's kept as a stable string export for backward compatibility. Internal code
- * resolves the name through {@link codeGraphDirName} / {@link getCodeGraphDir}
- * so the `CODEGRAPH_DIR` override always applies.
- */
-export const CODEGRAPH_DIR = codeGraphDirName();
-
-/**
- * Is `name` (a single path segment) a CodeGraph data directory? Matches the
- * default `.codegraph`, the active `CODEGRAPH_DIR` override, and any
- * `.codegraph-*` sibling. File-watching and the indexer skip ALL of these, so
- * when two environments share one working tree (Windows + WSL, issue #636)
- * neither indexes or watches the other's index directory.
- */
-export function isCodeGraphDataDir(name: string): boolean {
-  return (
-    name === DEFAULT_CODEGRAPH_DIR ||
-    name === codeGraphDirName() ||
-    name.startsWith(DEFAULT_CODEGRAPH_DIR + '-')
-  );
-}
-
-/**
- * The data directory name for one project: {@link codeGraphDirName}, except
- * for a project on a Windows drive under WSL (`/mnt/c/...`) with no
- * `CODEGRAPH_DIR` set. Windows-native CodeGraph opens `.codegraph` in that
- * same tree, and SQLite's locking doesn't hold across the 9p/DrvFs bridge, so
- * the two sharing one index fails with "disk I/O error" (issue #995). There:
- *
- *   1. `.codegraph-wsl/` exists → it. Once WSL has its own index it keeps it,
- *      even after Windows builds a `.codegraph` beside it.
- *   2. `.codegraph/codegraph.db` exists → `.codegraph`. An index built before
- *      this default is kept rather than silently rebuilt somewhere else.
- *   3. neither → `.codegraph-wsl`, so a fresh WSL index never shares.
- *
- * Every other host keeps the plain name without a stat: the WSL check is
- * cached per process.
- */
-export function codeGraphDirNameFor(projectRoot: string): string {
-  if (process.env.CODEGRAPH_DIR?.trim() || !isWslWindowsDrive(projectRoot)) return codeGraphDirName();
-  try {
-    if (fs.statSync(path.join(projectRoot, WSL_CODEGRAPH_DIR)).isDirectory()) return WSL_CODEGRAPH_DIR;
-  } catch {
-    // absent — fall through
-  }
-  if (fs.existsSync(path.join(projectRoot, DEFAULT_CODEGRAPH_DIR, 'codegraph.db'))) return DEFAULT_CODEGRAPH_DIR;
-  return WSL_CODEGRAPH_DIR;
-}
-
-/**
- * Get the .codegraph directory path for a project
- */
-export function getCodeGraphDir(projectRoot: string): string {
-  return path.join(projectRoot, codeGraphDirNameFor(projectRoot));
+export function codeGraphDirNameFor(_projectRoot: string): string {
+  return codeGraphDirName();
 }
 
 /**
  * Check if a project has been initialized with CodeGraph.
  *
- * Requires `.codegraph/codegraph.db` to exist AND to carry the codegraph
+ * Requires `.codegraph-wx/codegraph.db` to exist AND to carry the codegraph
  * schema. A file that merely exists — empty, or a SQLite database with no
  * tables, as an interrupted `init` or a stray `touch` leaves behind — used to
  * count as initialized, so one such file in an ANCESTOR directory (worst
@@ -143,7 +39,7 @@ export function isInitialized(projectRoot: string): boolean {
   if (!fs.existsSync(codegraphDir) || !fs.statSync(codegraphDir).isDirectory()) {
     return false;
   }
-  // Must have codegraph.db, not just .codegraph folder
+  // Must have codegraph.db, not just .codegraph-wx folder
   const dbPath = path.join(codegraphDir, 'codegraph.db');
   let st: fs.Stats;
   try {
@@ -230,13 +126,13 @@ function probeSchema(dbPath: string): 'schema' | 'no-schema' | 'not-sqlite' | 'u
 }
 
 /**
- * Find the nearest parent directory containing .codegraph/
+ * Find the nearest parent directory containing .codegraph-wx/
  *
  * Walks up from the given path to find a CodeGraph-initialized project,
  * similar to how git finds .git/ directories.
  *
  * @param startPath - Directory to start searching from
- * @returns The project root containing .codegraph/, or null if not found
+ * @returns The project root containing .codegraph-wx/, or null if not found
  */
 /**
  * Reason a directory is unsafe to use as an index ROOT, or null when it's fine.
@@ -331,7 +227,7 @@ export function canonicalProjectRoot(projectRoot: string): string {
   try {
     canonical = fs.realpathSync.native(resolved);
   } catch {
-    // ENOENT/EACCES/ELOOP — the root is normally there (`.codegraph/` lives in
+    // ENOENT/EACCES/ELOOP — the root is normally there (`.codegraph-wx/` lives in
     // it), so this is a fallback rather than a path we expect to take.
   }
   return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
@@ -407,7 +303,7 @@ function escapeRegExp(s: string): string {
 /**
  * Indexed sub-project roots beneath `root` (bounded breadth-first scan). For
  * the monorepo case behind #964: the index lives in a CHILD
- * (`packages/x/.codegraph/`), not at the workspace root the agent's cwd points
+ * (`packages/x/.codegraph-wx/`), not at the workspace root the agent's cwd points
  * at. Descent stops at the first indexed directory on a branch (a project's
  * own sub-dirs aren't separate projects) and is bounded by depth + count so it
  * never turns into a full-tree crawl on a large repo.
@@ -820,7 +716,7 @@ export interface FrontloadPlan {
 
 /**
  * Decide what the front-load hook injects for a `prompt` issued from `cwd`,
- * shaped by where the `.codegraph/` index(es) actually are:
+ * shaped by where the `.codegraph-wx/` index(es) actually are:
  *   1. **cwd (or an ancestor) is indexed** → front-load that project. The
  *      normal single-project / nested-file case.
  *   2. **cwd isn't indexed but looks like a workspace root** → the indexes live
@@ -874,7 +770,7 @@ export function planFrontload(cwd: string, prompt: string): FrontloadPlan {
 }
 
 /**
- * Contents of `.codegraph/.gitignore`. A single wildcard ignore keeps every
+ * Contents of `.codegraph-wx/.gitignore`. A single wildcard ignore keeps every
  * transient file in the index dir — the database, `daemon.pid`, the socket,
  * logs, cache, and anything future versions add — out of git, without having
  * to enumerate each name (issues #788, #492, #484). Older versions wrote an
@@ -882,7 +778,7 @@ export function planFrontload(cwd: string, prompt: string): FrontloadPlan {
  * runtime files were silently committed.
  */
 const GITIGNORE_CONTENT = `# CodeGraph data files — local to each machine, not for committing.
-# Ignore everything in .codegraph/ except this file itself, so transient
+# Ignore everything in .codegraph-wx/ except this file itself, so transient
 # files (the database, daemon.pid, sockets, logs) never show up in git.
 *
 !.gitignore
@@ -907,7 +803,7 @@ function isStaleDefaultGitignore(content: string): boolean {
 }
 
 /**
- * Write `.codegraph/.gitignore` if it's absent, or upgrade a stale
+ * Write `.codegraph-wx/.gitignore` if it's absent, or upgrade a stale
  * CodeGraph-generated default in place; a user-customized file is left alone.
  * Best-effort — returns `false` only if a needed write failed.
  */
@@ -929,14 +825,14 @@ function ensureGitignore(gitignorePath: string): boolean {
 }
 
 /**
- * Create the .codegraph directory structure
- * Note: Only throws if codegraph.db already exists, not just if .codegraph/ exists.
+ * Create the .codegraph-wx directory structure
+ * Note: Only throws if codegraph.db already exists, not just if .codegraph-wx/ exists.
  */
 export function createDirectory(projectRoot: string): void {
   const codegraphDir = getCodeGraphDir(projectRoot);
 
   // Only throw if CodeGraph is actually initialized (db with a schema).
-  // .codegraph/ folder alone — or a schema-less codegraph.db left by an
+  // .codegraph-wx/ folder alone — or a schema-less codegraph.db left by an
   // interrupted init (#1895) — is fine: initialize() adds the schema to it.
   if (isInitialized(projectRoot)) {
     throw new Error(`CodeGraph already initialized in ${projectRoot}`);
@@ -945,13 +841,13 @@ export function createDirectory(projectRoot: string): void {
   // Create main directory (if it doesn't exist)
   fs.mkdirSync(codegraphDir, { recursive: true });
 
-  // Write .gitignore inside .codegraph (create if absent, upgrade a stale
+  // Write .gitignore inside .codegraph-wx (create if absent, upgrade a stale
   // pre-wildcard default left by an older version — issue #788).
   ensureGitignore(path.join(codegraphDir, '.gitignore'));
 }
 
 /**
- * Remove the .codegraph directory
+ * Remove the .codegraph-wx directory
  */
 export function removeDirectory(projectRoot: string): void {
   const codegraphDir = getCodeGraphDir(projectRoot);
@@ -960,7 +856,7 @@ export function removeDirectory(projectRoot: string): void {
     return;
   }
 
-  // Verify .codegraph is a real directory, not a symlink pointing elsewhere
+  // Verify .codegraph-wx is a real directory, not a symlink pointing elsewhere
   const lstat = fs.lstatSync(codegraphDir);
   if (lstat.isSymbolicLink()) {
     // Only remove the symlink itself, never follow it for recursive delete
@@ -979,7 +875,7 @@ export function removeDirectory(projectRoot: string): void {
 }
 
 /**
- * Get all files in the .codegraph directory
+ * Get all files in the .codegraph-wx directory
  */
 export function listDirectoryContents(projectRoot: string): string[] {
   const codegraphDir = getCodeGraphDir(projectRoot);
@@ -996,7 +892,7 @@ export function listDirectoryContents(projectRoot: string): string[] {
     for (const entry of entries) {
       const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
 
-      // Skip symlinks to prevent following links outside .codegraph
+      // Skip symlinks to prevent following links outside .codegraph-wx
       if (entry.isSymbolicLink()) {
         continue;
       }
@@ -1014,7 +910,7 @@ export function listDirectoryContents(projectRoot: string): string[] {
 }
 
 /**
- * Get the total size of the .codegraph directory in bytes
+ * Get the total size of the .codegraph-wx directory in bytes
  */
 export function getDirectorySize(projectRoot: string): number {
   const codegraphDir = getCodeGraphDir(projectRoot);
@@ -1029,7 +925,7 @@ export function getDirectorySize(projectRoot: string): number {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
 
     for (const entry of entries) {
-      // Skip symlinks to prevent following links outside .codegraph
+      // Skip symlinks to prevent following links outside .codegraph-wx
       if (entry.isSymbolicLink()) {
         continue;
       }
@@ -1050,7 +946,7 @@ export function getDirectorySize(projectRoot: string): number {
 }
 
 /**
- * Ensure a subdirectory exists within .codegraph
+ * Ensure a subdirectory exists within .codegraph-wx
  */
 export function ensureSubdirectory(projectRoot: string, subdirName: string): string {
   if (subdirName.includes('..') || subdirName.includes(path.sep) || subdirName.includes('/')) {
@@ -1067,7 +963,7 @@ export function ensureSubdirectory(projectRoot: string, subdirName: string): str
 }
 
 /**
- * Check if the .codegraph directory has valid structure
+ * Check if the .codegraph-wx directory has valid structure
  */
 export function validateDirectory(projectRoot: string): {
   valid: boolean;
@@ -1082,7 +978,7 @@ export function validateDirectory(projectRoot: string): {
   }
 
   if (!fs.statSync(codegraphDir).isDirectory()) {
-    errors.push('.codegraph exists but is not a directory');
+    errors.push('.codegraph-wx exists but is not a directory');
     return { valid: false, errors };
   }
 
@@ -1094,7 +990,7 @@ export function validateDirectory(projectRoot: string): {
   if (!ensureGitignore(gitignorePath) && !existedBefore) {
     // Only a missing-and-uncreatable file is surfaced; a failed in-place
     // upgrade of an existing file is non-fatal — the index still works.
-    errors.push('.gitignore missing in .codegraph directory and could not be created');
+    errors.push('.gitignore missing in .codegraph-wx directory and could not be created');
   }
 
   return {

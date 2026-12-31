@@ -139,8 +139,10 @@ describe('worktree mismatch surfaces on hot read tools (issue #155)', () => {
     handler = new ToolHandler(cg);
   });
 
-  afterEach(() => {
-    try { cg.destroy(); } catch { /* best effort */ }
+  afterEach(async () => {
+    handler?.closeAll();
+    cg?.destroy();
+    await cg?.whenIdle();
     try { git(mainRepo, 'worktree', 'remove', '--force', worktree); } catch { /* best effort */ }
     fs.rmSync(mainRepo, { recursive: true, force: true });
   });

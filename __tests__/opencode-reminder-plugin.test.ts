@@ -28,12 +28,13 @@ describe('OpenCode CodeGraph native-tool reminder plugin', () => {
   });
 
   it.each([
-    ['.codegraph-wx', '0', true],
-    ['.codegraph', '0', false],
-    ['.codegraph', '1', true],
-  ])('respects compatibility for %s with CODEGRAPH_LEGACY_COMPAT=%s', async (directory, compat, expected) => {
-    vi.stubEnv('CODEGRAPH_DIR', '');
-    vi.stubEnv('CODEGRAPH_LEGACY_COMPAT', compat as string);
+    ['.codegraph-wx', '', true],
+    ['.codegraph', '', false],
+    ['.codegraph', '.codegraph', false],
+    ['.codegraph', '.CodeGraph.', false],
+    ['.custom-index', '.custom-index', true],
+  ])('checks %s with CODEGRAPH_DIR=%s', async (directory, configured, expected) => {
+    vi.stubEnv('CODEGRAPH_DIR', configured as string);
     fs.mkdirSync(path.join(dir, directory as string));
     await afterHook({ tool: 'read', sessionID: 's1', args: { filePath: 'main.cpp' } }, { output: 'source' });
     const system = { system: ['base'] };
@@ -51,7 +52,7 @@ describe('OpenCode CodeGraph native-tool reminder plugin', () => {
   });
 
   it('injects a real system reminder after indexed source read without changing tool output', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
     const first = { output: 'int main() {}', title: '', metadata: {} };
     await afterHook({ tool: 'read', sessionID: 's1', args: { filePath: 'main.cpp' } }, first);
     expect(first.output).toBe('int main() {}');
@@ -75,7 +76,7 @@ describe('OpenCode CodeGraph native-tool reminder plugin', () => {
   });
 
   it('does not arm the reminder for docs', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
 
     const docs = { output: '# Guide', title: '', metadata: {} };
     await afterHook({ tool: 'read', sessionID: 's1', args: { filePath: 'README.md' } }, docs);
@@ -85,7 +86,7 @@ describe('OpenCode CodeGraph native-tool reminder plugin', () => {
   });
 
   it('recognizes source paths in grep output and clears or re-arms around CodeGraph use', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
     const grep = { output: 'src/channel.cpp:42: get_dfc()', title: '', metadata: {} };
     await afterHook({ tool: 'grep', sessionID: 's1', args: { path: 'src', pattern: 'get_dfc' } }, grep);
     const armed = { system: ['base'] };
@@ -106,7 +107,7 @@ describe('OpenCode CodeGraph native-tool reminder plugin', () => {
   });
 
   it('recognizes Bash source discovery without intercepting build commands', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
 
     const listing = { output: 'src/channel.cpp\nsrc/channel.h', title: '', metadata: {} };
     await afterHook({ tool: 'bash', sessionID: 's1', args: { command: 'Get-ChildItem src' } }, listing);
@@ -129,7 +130,7 @@ describe('OpenCode CodeGraph native-tool reminder plugin', () => {
   });
 
   it('does not redirect a read of a file edited in the same session', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
     await afterHook({ tool: 'edit', sessionID: 's1', args: { filePath: 'main.cpp' } }, { output: 'done' });
     const output = { output: 'new source', title: '', metadata: {} };
     await afterHook({ tool: 'read', sessionID: 's1', args: { filePath: 'main.cpp' } }, output);
@@ -139,7 +140,7 @@ describe('OpenCode CodeGraph native-tool reminder plugin', () => {
   });
 
   it('clears pending reminders when implementation starts or the session ends', async () => {
-    fs.mkdirSync(path.join(dir, '.codegraph'));
+    fs.mkdirSync(path.join(dir, '.codegraph-wx'));
     const read = () => afterHook(
       { tool: 'read', sessionID: 's1', args: { filePath: 'main.cpp' } },
       { output: 'source', title: '', metadata: {} },

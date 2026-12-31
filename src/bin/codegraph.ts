@@ -66,6 +66,14 @@ relaunchWithWasmRuntimeFlagsIfNeeded(__filename);
 import { Command } from 'commander';
 import * as path from 'path';
 import * as fs from 'fs';
+import { codeGraphDirName } from '../index-path';
+// Validate before the SDK captures the environment in its public directory constant.
+try { codeGraphDirName(); }
+catch (error) {
+  console.error('[codegraph]', error instanceof Error ? error.message : error);
+  process.exit(1);
+}
+
 import { getCodeGraphDir, isInitialized } from '../directory';
 import { canonicalFilePath } from '../utils';
 import { removeOfflineLock } from '../cli/offline-unlock';
@@ -203,7 +211,7 @@ program
 /**
  * Resolve project path from argument or current directory
  * Walks up parent directories to find nearest initialized CodeGraph project
- * (must have .codegraph/codegraph.db, not just .codegraph/lessons.db)
+ * (must have .codegraph-wx/codegraph.db, not just .codegraph-wx/lessons.db)
  */
 function resolveProjectPath(pathArg?: string): string {
   const absolutePath = path.resolve(pathArg || process.cwd());
@@ -214,7 +222,6 @@ function resolveProjectPath(pathArg?: string): string {
   }
 
   // Walk up to find nearest parent with CodeGraph initialized
-  // Note: findNearestCodeGraphRoot finds any .codegraph folder, but we need one with codegraph.db
   let current = absolutePath;
   const root = path.parse(current).root;
 
@@ -514,7 +521,7 @@ function printIndexResult(clack: typeof import('@clack/prompts'), result: IndexR
 
     if (projectPath) {
       writeErrorLog(projectPath, result.errors);
-      clack.log.info('See .codegraph/errors.log for details');
+      clack.log.info(`See ${codeGraphDirName()}/errors.log for details`);
     }
 
     if (result.success && result.filesIndexed > 0 && result.complete !== false) {
@@ -522,7 +529,7 @@ function printIndexResult(clack: typeof import('@clack/prompts'), result: IndexR
     }
   } else if (warningCount > 0 && projectPath) {
     writeErrorLog(projectPath, result.errors);
-    clack.log.info('See .codegraph/errors.log for warning details');
+    clack.log.info(`See ${codeGraphDirName()}/errors.log for warning details`);
   } else if (projectPath) {
     const logPath = path.join(getCodeGraphDir(projectPath), 'errors.log');
     if (fs.existsSync(logPath)) {
@@ -532,7 +539,7 @@ function printIndexResult(clack: typeof import('@clack/prompts'), result: IndexR
 }
 
 /**
- * Write detailed error log to .codegraph/errors.log
+ * Write detailed error log to .codegraph-wx/errors.log
  */
 function writeErrorLog(projectPath: string, errors: Array<{ message: string; filePath?: string; severity: string; code?: string }>): void {
   const cgDir = getCodeGraphDir(projectPath);
@@ -2438,7 +2445,7 @@ program
  * Inverse of `install`. Removes the codegraph MCP server entry,
  * instructions block, and permissions from every agent (or a
  * `--target` subset). Prompts global-vs-local when not given. Does NOT
- * delete the `.codegraph/` index — that's `codegraph uninit`.
+ * delete the `.codegraph-wx/` index — that's `codegraph uninit`.
  */
 program
   .command('uninstall')

@@ -356,7 +356,8 @@ describe('Installer targets — partial-state idempotency', () => {
     expect(body).toContain('"tool.execute.after"');
     expect(body).toContain('const directSourceTool = tool === "grep" || tool === "read"');
     expect(body).toContain('tool === "bash" || tool === "shell"');
-    expect(body).toContain('existsSync(join(root, ".codegraph"))');
+    expect(body).toContain('existsSync(join(root, preferred))');
+    expect(body).not.toContain('CODEGRAPH_LEGACY_COMPAT');
     expect(body).toContain('experimental.chat.system.transform');
     expect(body).toContain('CODEGRAPH_DYNAMIC_SYSTEM_REMINDER');
     expect(body).not.toContain('output.output +=');
@@ -1215,7 +1216,8 @@ describe('Installer targets — partial-state idempotency', () => {
     expect(body).toContain('executeAfter');
     expect(body).toContain('messagesTransform');
     expect(body).toContain('mcp__codegraph__');
-    expect(body).toContain('existsSync(join(root, ".codegraph"))');
+    expect(body).toContain('existsSync(join(root, preferred))');
+    expect(body).not.toContain('CODEGRAPH_LEGACY_COMPAT');
     expect(body).toContain('CODEGRAPH_DYNAMIC_SYSTEM_REMINDER');
     expect(body).not.toContain('output.output +=');
     expect(body).toContain('优先使用 CodeGraph系列工具，而不是read、grep、Bash源码搜索等。');

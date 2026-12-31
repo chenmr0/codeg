@@ -21,7 +21,7 @@ CG_BIN="${CG_BIN:-$(command -v codegraph)}"
 OUT="${ARMS_OUT:-/tmp/arms}/$(basename "$REPO")"
 mkdir -p "$OUT"
 [ -n "$CG_BIN" ] || { echo "no codegraph binary (set CG_BIN)"; exit 1; }
-[ -d "$REPO/.codegraph" ] || { echo "no .codegraph index at $REPO"; exit 1; }
+[ -d "$REPO/.codegraph-wx" ] || { echo "no .codegraph-wx index at $REPO"; exit 1; }
 
 STEER='Flow questions ("how does X reach/become Y", "trace the flow", request to handler, state to render): call codegraph_trace(from,to) FIRST — one call returns the whole path. Use codegraph_context/search only to locate the two endpoint symbols if you do not know them. Do NOT reconstruct the path with repeated search/callers/explore.'
 KEEP_NO_EXPLORE="trace,search,node,context,callers,callees,impact,files,status"

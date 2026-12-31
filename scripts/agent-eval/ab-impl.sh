@@ -18,7 +18,7 @@ ENGINE="$(cd "$(dirname "$0")/../.." && pwd)"
 BIN="$ENGINE/dist/bin/codegraph.js"
 OUT="${AGENT_EVAL_OUT:-/tmp/ab-impl}"
 command -v claude >/dev/null || { echo "claude CLI not on PATH"; exit 1; }
-[ -d "$REPO/.codegraph" ] || { echo "no .codegraph index at $REPO"; exit 1; }
+[ -d "$REPO/.codegraph-wx" ] || { echo "no .codegraph-wx index at $REPO"; exit 1; }
 cleanup(){ pkill -9 -f "serve --mcp --path $OUT/" 2>/dev/null; }
 trap cleanup EXIT
 mkdir -p "$OUT"
@@ -30,7 +30,7 @@ echo '{"mcpServers":{}}' > "$OUT/mcp-empty.json"
 prewarm(){
   pkill -9 -f "serve --mcp --path $1" 2>/dev/null
   CODEGRAPH_DAEMON_IDLE_TIMEOUT_MS=1800000 node "$BIN" serve --mcp --path "$1" </dev/null >/dev/null 2>&1 &
-  node -e 'const fs=require("fs");let n=0;const t=setInterval(()=>{if(fs.existsSync(process.argv[1]+"/.codegraph/daemon.sock")){clearInterval(t);process.exit(0)}if(n++>150){clearInterval(t);process.exit(1)}},100)' "$1" >/dev/null 2>&1
+  node -e 'const fs=require("fs");let n=0;const t=setInterval(()=>{if(fs.existsSync(process.argv[1]+"/.codegraph-wx/daemon.sock")){clearInterval(t);process.exit(0)}if(n++>150){clearInterval(t);process.exit(1)}},100)' "$1" >/dev/null 2>&1
 }
 
 analyze(){
@@ -57,7 +57,7 @@ run(){ # label, withCodegraph(0/1)
   for i in $(seq 1 "$RUNS"); do
     local tgt="$OUT/t-$label-$i" cfg="$OUT/mcp-$label.json"
     rm -rf "$tgt"
-    rsync -a --exclude node_modules --exclude .git --exclude dist --exclude .codegraph "$REPO/" "$tgt/"
+    rsync -a --exclude node_modules --exclude .git --exclude dist --exclude .codegraph --exclude .codegraph-wx "$REPO/" "$tgt/"
     node "$BIN" init "$tgt" >/dev/null 2>&1
     if [ "$wcg" = "1" ]; then
       printf '{"mcpServers":{"codegraph":{"command":"env","args":["CODEGRAPH_WASM_RELAUNCHED=1","node","%s","serve","--mcp","--path","%s"]}}}' "$BIN" "$tgt" > "$cfg"

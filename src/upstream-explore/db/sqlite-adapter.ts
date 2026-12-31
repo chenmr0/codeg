@@ -12,6 +12,8 @@
 
 import { toWslSharedIndexError } from './wsl-shared-index';
 
+import { checkedIndexPath } from '../../index-path';
+
 export interface SqliteStatement {
   run(...params: any[]): { changes: number; lastInsertRowid: number | bigint };
   get(...params: any[]): any;
@@ -197,6 +199,7 @@ class NodeSqliteAdapter implements SqliteDatabase {
  * a process-global would race.
  */
 export function createDatabase(dbPath: string, opts?: { readOnly?: boolean }): { db: SqliteDatabase; backend: SqliteBackend } {
+  if (dbPath !== ':memory:') checkedIndexPath(dbPath);
   try {
     return { db: new NodeSqliteAdapter(dbPath, opts), backend: 'node-sqlite' };
   } catch (error) {

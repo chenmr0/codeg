@@ -8,7 +8,7 @@
  *   - `daemon.sock` — Unix domain socket / named pipe the daemon listens on.
  *   - `daemon.pid` — atomic-create lockfile holding the daemon's pid + version.
  *
- * Both live under `.codegraph/` so the project-scoped uninstall (`codegraph
+ * Both live under `.codegraph-wx/` so the project-scoped uninstall (`codegraph
  * uninit`) sweeps them up for free.
  *
  * Special-case: Unix domain socket paths have a hard length limit (~104 on
@@ -31,10 +31,7 @@ const POSIX_SOCKET_PATH_LIMIT = 100;
 function projectHash(projectRoot: string): string {
   const root = path.resolve(projectRoot);
   const directory = path.resolve(getCodeGraphDir(root));
-  // Keep old-index endpoints compatible with running legacy daemons, while
-  // different database directories in the same project get different endpoints.
-  const identity = directory === path.join(root, '.codegraph') ? root : directory;
-  return crypto.createHash('sha256').update(projectPathIdentity(identity)).digest('hex').slice(0, 16);
+  return crypto.createHash('sha256').update(projectPathIdentity(directory)).digest('hex').slice(0, 16);
 }
 
 /**

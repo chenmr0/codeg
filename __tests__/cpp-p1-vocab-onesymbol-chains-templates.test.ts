@@ -19,7 +19,6 @@ describe('P1: persistent vocab, one-symbol explore, C++ member/return chains, an
     vi.stubEnv('CODEGRAPH_EXPLORE_DEDUP', '0');
     vi.stubEnv('CODEGRAPH_ALL_LANGUAGES', '1');
     vi.stubEnv('CODEGRAPH_DIR', '.codegraph-wx');
-    vi.stubEnv('CODEGRAPH_LEGACY_COMPAT', '0');
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-cpp-p1-'));
   });
 
